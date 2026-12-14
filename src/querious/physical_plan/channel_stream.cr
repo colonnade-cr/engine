@@ -1,0 +1,122 @@
+require "./execution_plan"
+
+module Querious
+  # Producer-side handle for writing `StreamMessage`s into a bounded channel
+  # with automatic backpressure and leak-free early cancellation.
+  class StreamSender
+    getter channel : Channel(StreamMessage)
+    getter cancellation : CancellationToken
+
+    def initialize(@channel : Channel(StreamMessage), @cancellation : CancellationToken)
+    end
+
+    @[AlwaysInline]
+    def cancelled? : Bool
+      @cancellation.cancelled?
+    end
+
+    # Sends `msg` downstream, blocking if the bounded channel is full
+    # (backpressure). If the consumer closed or cancelled early, releases any
+    # `RecordBatch` payload and returns `false` so the producer can stop cleanly.
+    def send(msg : StreamMessage) : Bool
+      if @cancellation.cancelled?
+        msg.release if msg.is_a?(Columnar::RecordBatch)
+        return false
+      end
+
+      begin
+        @channel.send(msg)
+        true
+      rescue Channel::ClosedError
+        msg.release if msg.is_a?(Columnar::RecordBatch)
+        false
+      end
+    end
+  end
+
+  # Bounded-channel-backed `RecordBatchStream` running its producer on a
+  # `Fiber::ExecutionContext` (`Parallel` or `default`).
+  #
+  # Guarantees:
+  # - Backpressure via bounded `Channel(StreamMessage)`
+  # - Exception propagation via `StreamError`
+  # - Zero leaked off-GC buffers on early `#close` / cancellation (drains and
+  #   releases all queued `RecordBatch`es and unblocks any waiting producer)
+  class ChannelBatchStream < RecordBatchStream
+    getter schema : Columnar::Schema
+
+    @channel : Channel(StreamMessage)
+    @cancellation : CancellationToken
+    @closed = Atomic(Bool).new(false)
+
+    # Spawns a producer fiber on `context.execution_context` feeding this stream.
+    def self.spawn(
+      schema : Columnar::Schema,
+      context : TaskContext,
+      capacity : Int32 = context.channel_capacity,
+      &producer : StreamSender -> Nil
+    ) : ChannelBatchStream
+      ch = Channel(StreamMessage).new(capacity)
+      cancel = context.cancellation
+      sender = StreamSender.new(ch, cancel)
+      stream = new(schema, ch, cancel)
+
+      context.execution_context.spawn do
+        begin
+          producer.call(sender)
+          begin
+            ch.send(EndOfStream.new) unless cancel.cancelled?
+          rescue Channel::ClosedError
+          end
+        rescue ex
+          begin
+            ch.send(StreamError.new(ex))
+          rescue Channel::ClosedError
+          end
+        ensure
+          ch.close
+        end
+      end
+
+      stream
+    end
+
+    def initialize(
+      @schema : Columnar::Schema,
+      @channel : Channel(StreamMessage),
+      @cancellation : CancellationToken = CancellationToken.new,
+    )
+    end
+
+    def next_message : StreamMessage
+      return EndOfStream.new if @closed.get
+
+      msg = @channel.receive?
+      return EndOfStream.new if msg.nil?
+
+      if msg.is_a?(StreamError)
+        close
+        raise msg.exception
+      end
+
+      if msg.is_a?(EndOfStream)
+        @closed.set(true)
+      end
+
+      msg
+    end
+
+    # Closes the channel, cancels upstream work, and drains/releases any
+    # already-buffered `RecordBatch`es so no off-GC memory is leaked.
+    def close : Nil
+      prev = @closed.swap(true)
+      return if prev
+
+      @cancellation.cancel
+      @channel.close
+      while (queued = @channel.receive?)
+        queued.release if queued.is_a?(Columnar::RecordBatch)
+      end
+    end
+  end
+end

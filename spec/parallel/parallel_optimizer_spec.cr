@@ -1,0 +1,155 @@
+require "../spec_helper"
+
+describe "Querious Parallel Execution & PhysicalOptimizer" do
+  sales_schema = Querious::Columnar::Schema.new([
+    Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp, nullable: false),
+    Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
+    Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
+  ])
+
+  it "validates streaming plans at plan time (rejects blocking Sort and unwindowed Agg on unbounded streams)" do
+    with_checked_pool do |pool|
+      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      ch = Channel(Querious::StreamMessage).new(4)
+      session.register_stream("live", sales_schema, ch)
+
+      expect_raises(Querious::UnsupportedError, /blocking SortExec/) do
+        session.create_physical_plan(session.sql("SELECT * FROM live ORDER BY ts"))
+      end
+
+      expect_raises(Querious::UnsupportedError, /unwindowed HashAggregateExec/) do
+        session.create_physical_plan(session.sql("SELECT region, SUM(amount) FROM live GROUP BY region"))
+      end
+
+      ch.close
+    end
+  end
+
+  it "inserts RepartitionExec(Hash) and CoalescePartitionsExec automatically and runs 4-partition SQL GROUP BY" do
+    with_checked_pool do |pool|
+      ctx = Fiber::ExecutionContext::Parallel.new("parallel-sql", maximum: 4)
+      env = Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx, target_partitions: 4)
+      session = Querious::Session.new(env)
+
+      # 4 batches x 2,500 rows = 10,000 rows across 10 regions
+      batches = Array(Querious::Columnar::RecordBatch).new(4) do |b|
+        n = 2_500
+        ts = Querious::Columnar::Int64Array.from_values(Array(Int64).new(n) { |i| (b * n + i).to_i64 }, pool: pool, data_type: Querious::Columnar::DataType.timestamp)
+        regs = Querious::Columnar::Utf8ViewArray.from_values(Array(String).new(n) { |i| "r#{i % 10}" }, pool: pool)
+        amts = Querious::Columnar::Float64Array.from_values(Array(Float64).new(n) { |i| ((i % 10) + 1).to_f64 }, pool: pool)
+        Querious::Columnar::RecordBatch.new(sales_schema, [ts, regs, amts] of Querious::Columnar::ColumnArray)
+      end
+      tbl = session.register_batches("sales", sales_schema, batches)
+
+      sql = <<-SQL
+        SELECT region, SUM(amount) AS total, AVG(amount) AS avg_amt, COUNT(*) AS cnt
+        FROM sales
+        GROUP BY region
+        ORDER BY total DESC
+      SQL
+
+      phys = session.create_physical_plan(session.sql(sql))
+      explained = phys.explain
+      explained.should contain("HashAggregateExec: mode=Partial")
+      explained.should contain("HashAggregateExec: mode=Final")
+      explained.should contain("RepartitionExec: partitioning=Hash([region@0], 4)")
+      explained.should contain("CoalescePartitionsExec")
+
+      out = session.collect(session.sql(sql))
+      out.size.should eq(1)
+      b = out[0]
+      b.row_count.should eq(10)
+      # r9 has 1,000 rows * 10.0 = 10,000.0 (avg=10.0); r0 has 1,000 rows * 1.0 = 1,000.0 (avg=1.0)
+      b["region"].as(Querious::Columnar::Utf8ViewArray)[0].should eq("r9")
+      b["total"].as(Querious::Columnar::Float64Array)[0].should eq(10_000.0)
+      b["avg_amt"].as(Querious::Columnar::Float64Array)[0].should eq(10.0)
+      b["cnt"].as(Querious::Columnar::Int64Array)[0].should eq(1_000_i64)
+      b["region"].as(Querious::Columnar::Utf8ViewArray)[9].should eq("r0")
+      b["total"].as(Querious::Columnar::Float64Array)[9].should eq(1_000.0)
+      b["avg_amt"].as(Querious::Columnar::Float64Array)[9].should eq(1.0)
+
+      out.each(&.release)
+      tbl.release
+    end
+  end
+
+  it "runs 4-partition parallel streaming TUMBLE window SQL with watermark broadcast and merging" do
+    with_checked_pool do |pool|
+      ctx = Fiber::ExecutionContext::Parallel.new("parallel-tumble", maximum: 4)
+      env = Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx, target_partitions: 4)
+      session = Querious::Session.new(env)
+
+      ch = Channel(Querious::StreamMessage).new(8)
+      session.register_stream("events", sales_schema, ch)
+
+      ctx.spawn do
+        # Window [0, 10) and [10, 20) across 4 regions
+        b1 = Querious::Columnar::RecordBatch.new(sales_schema, [
+          Querious::Columnar::Int64Array.from_values([1_i64, 2_i64, 3_i64, 4_i64, 5_i64], pool: pool, data_type: Querious::Columnar::DataType.timestamp),
+          Querious::Columnar::Utf8ViewArray.from_values(["east", "west", "north", "south", "east"], pool: pool),
+          Querious::Columnar::Float64Array.from_values([10.0, 20.0, 30.0, 40.0, 15.0], pool: pool),
+        ] of Querious::Columnar::ColumnArray)
+        ch.send(b1)
+        ch.send(Querious::Watermark.new(10_i64))
+        ch.send(Querious::CheckpointBarrier.new(1_u64))
+
+        b2 = Querious::Columnar::RecordBatch.new(sales_schema, [
+          Querious::Columnar::Int64Array.from_values([12_i64, 15_i64], pool: pool, data_type: Querious::Columnar::DataType.timestamp),
+          Querious::Columnar::Utf8ViewArray.from_values(["west", "north"], pool: pool),
+          Querious::Columnar::Float64Array.from_values([50.0, 60.0], pool: pool),
+        ] of Querious::Columnar::ColumnArray)
+        ch.send(b2)
+        ch.send(Querious::Watermark.new(20_i64))
+        ch.send(Querious::EndOfStream.new)
+      end
+
+      sql = <<-SQL
+        SELECT window_start, window_end, region, SUM(amount) AS rev
+        FROM TUMBLE(TABLE events, DESCRIPTOR(ts), INTERVAL '10' NANOSECOND)
+        GROUP BY window_start, window_end, region
+      SQL
+
+      rows = [] of {Int64, String, Float64}
+      barriers = [] of UInt64
+      watermarks = [] of Int64
+
+      session.execute_stream(session.sql(sql)).each_message do |msg|
+        case msg
+        when Querious::Columnar::RecordBatch
+          ws = msg["window_start"].as(Querious::Columnar::Int64Array)
+          reg = msg["region"].as(Querious::Columnar::Utf8ViewArray)
+          rev = msg["rev"].as(Querious::Columnar::Float64Array)
+          msg.row_count.times { |i| rows << {ws[i].not_nil!, reg[i].not_nil!, rev[i].not_nil!} }
+          msg.release
+        when Querious::CheckpointBarrier
+          barriers << msg.epoch
+        when Querious::Watermark
+          watermarks << msg.timestamp
+        end
+      end
+
+      rows.sort_by! { |r| {r[0], r[1]} }
+      rows.should eq([
+        {0_i64, "east", 25.0},
+        {0_i64, "north", 30.0},
+        {0_i64, "south", 40.0},
+        {0_i64, "west", 20.0},
+        {10_i64, "north", 60.0},
+        {10_i64, "west", 50.0},
+      ])
+      barriers.should eq([1_u64])
+      watermarks.should contain(10_i64)
+      watermarks.should contain(20_i64)
+    end
+  end
+
+  it "eliminates redundant SortExec in EnforceSorting" do
+    empty_src = Querious::Physical::EmptyExec.new(sales_schema)
+    col_ts = Querious::PhysicalColumn.new("ts", 0, Querious::Columnar::DataType.timestamp, false)
+    s1 = Querious::Physical::SortExec.new(empty_src, [Querious::Physical::PhysicalSortExpr.new(col_ts, asc: true)])
+    s2 = Querious::Physical::SortExec.new(s1, [Querious::Physical::PhysicalSortExpr.new(col_ts, asc: true)])
+
+    opt = Querious::PhysicalOptimizer.default.optimize(s2, Querious::PhysicalOptimizerConfig.new)
+    opt.should be(s1)
+  end
+end

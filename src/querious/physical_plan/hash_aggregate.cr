@@ -1,0 +1,999 @@
+require "./execution_plan"
+require "querious-columnar"
+require "../physical_expr/physical_expr"
+require "../physical_expr/accumulator"
+require "../physical_expr/retractable_accumulator"
+require "../expr/aggregate_expr"
+
+module Querious
+  module Physical
+    enum AggregateMode : UInt8
+      Single
+      Partial
+      Final
+    end
+
+    # Compiled aggregate specification inside `HashAggregateExec`.
+    struct PhysicalAggregateSpec
+      getter func : AggregateFunc
+      getter arg_expr : PhysicalExpr?
+      getter arg_type : Columnar::DataType?
+      getter output_name : String
+      getter output_type : Columnar::DataType
+      getter state_indices : Array(Int32)
+      getter quantile : Float64
+
+      def initialize(
+        @func : AggregateFunc,
+        @arg_expr : PhysicalExpr?,
+        @output_name : String,
+        @arg_type : Columnar::DataType? = nil,
+        @state_indices : Array(Int32) = [] of Int32,
+        @quantile : Float64 = 0.5,
+      )
+        @arg_type ||= @arg_expr.try(&.data_type)
+        @output_type = AccumulatorFactory.output_type(@func, @arg_type)
+      end
+
+      def state_types : Array(Columnar::DataType)
+        AccumulatorFactory.state_types(@func, @arg_type)
+      end
+
+      def supports_partial_merge? : Bool
+        AccumulatorFactory.supports_partial_merge?(@func)
+      end
+
+      def create_accumulator(pool : Columnar::MemoryPool) : GroupsAccumulator
+        AccumulatorFactory.create(@func, @arg_type, pool, @quantile)
+      end
+    end
+
+    # Streaming and bounded Hash Aggregate operator powered by off-GC
+    # `FlatGroupTable` and vectorized `GroupsAccumulator`s.
+    #
+    # Modes:
+    # - **Single / Bounded (`window == nil`):** streams input batches and emits
+    #   final aggregated results on `EndOfStream`.
+    # - **Two-Phase (`Partial` -> `Repartition(Hash)` -> `Final`):** reduces rows
+    #   locally on each input partition before shuffling only compact group states.
+    # - **Event-time Windowed (`TumbleWindow` / `HopWindow`):** maintains
+    #   per-window off-GC state; when a `Watermark` passes `window_end`, emits
+    #   the window's batch and immediately evicts & releases its memory.
+    class HashAggregateExec < ExecutionPlan
+      getter input : ExecutionPlan
+      getter group_exprs : Array(PhysicalExpr)
+      getter aggr_specs : Array(PhysicalAggregateSpec)
+      getter schema : Columnar::Schema
+      getter window : WindowSpec?
+      getter mode : AggregateMode
+      getter emit_mode : EmitMode
+      getter time_col_index : Int32?
+
+      def initialize(
+        @input : ExecutionPlan,
+        @group_exprs : Array(PhysicalExpr),
+        @aggr_specs : Array(PhysicalAggregateSpec),
+        @schema : Columnar::Schema,
+        @window : WindowSpec? = nil,
+        @mode : AggregateMode = AggregateMode::Single,
+        @emit_mode : EmitMode = @window ? EmitMode::OnWatermark : EmitMode::Final,
+      )
+        @time_col_index = if w = @window
+                            @input.schema.index_of(w.time_column)
+                          else
+                            nil
+                          end
+      end
+
+      def boundedness : Boundedness
+        @input.boundedness
+      end
+
+      def output_partitioning : Partitioning
+        @input.output_partitioning
+      end
+
+      def estimated_row_count : Int64?
+        return 1_i64 if @group_exprs.empty? && @window.nil?
+        @input.estimated_row_count.try { |n| n > 0 ? Math.max(1_i64, n // 10) : 0_i64 }
+      end
+
+      def required_input_distribution : Array(Distribution)
+        if @mode.partial?
+          [Distribution::Unspecified.new] of Distribution
+        elsif @group_exprs.empty?
+          [Distribution::SinglePartition.new] of Distribution
+        else
+          [Distribution::HashPartitioned.new(@group_exprs)] of Distribution
+        end
+      end
+
+      def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
+        HashAggregateExec.new(children[0], @group_exprs, @aggr_specs, @schema, @window, @mode, @emit_mode)
+      end
+
+      def children : Array(ExecutionPlan)
+        [@input] of ExecutionPlan
+      end
+
+      def execute(partition : Int32, context : TaskContext) : RecordBatchStream
+        upstream = @input.execute(partition, context)
+        if @emit_mode.changes?
+          ChangelogHashAggStream.new(
+            upstream,
+            @group_exprs,
+            @aggr_specs,
+            @schema,
+            context.memory_pool
+          )
+        elsif w = @window
+          WindowedHashAggStream.new(
+            upstream,
+            @group_exprs,
+            @aggr_specs,
+            @schema,
+            w,
+            @time_col_index.not_nil!,
+            context.memory_pool
+          )
+        else
+          BoundedHashAggStream.new(
+            upstream,
+            @group_exprs,
+            @aggr_specs,
+            @schema,
+            @mode,
+            context.memory_pool
+          )
+        end
+      end
+
+      def describe(io : IO, indent : Int32 = 0) : Nil
+        parts = ["HashAggregateExec: mode=#{@mode} emit=#{@emit_mode}"]
+        if w = @window
+          parts << "window=#{w.describe}"
+        end
+        parts << "groupBy=[#{@group_exprs.map(&.to_s).join(", ")}]"
+        parts << "aggr=[#{@aggr_specs.map { |a| "#{a.func.sql_name}(#{a.arg_expr || "*"}) AS #{a.output_name}" }.join(", ")}]"
+        write_line(io, indent, parts.join(' '))
+        @input.describe(io, indent + 1)
+      end
+
+      # Shared floor-division rounding toward -infinity (safe for pre-epoch timestamps).
+      @[AlwaysInline]
+      protected def self.floor_div(a : Int64, b : Int64) : Int64
+        q = a.tdiv(b)
+        r = a.remainder(b)
+        (r != 0 && (r < 0) != (b < 0)) ? q - 1 : q
+      end
+
+      # ------------------------------------------------------------------
+      # Bounded Hash Aggregation Stream
+      # ------------------------------------------------------------------
+      private class BoundedHashAggStream < RecordBatchStream
+        getter schema : Columnar::Schema
+
+        @input : RecordBatchStream
+        @group_exprs : Array(PhysicalExpr)
+        @aggr_specs : Array(PhysicalAggregateSpec)
+        @mode : AggregateMode
+        @pool : Columnar::MemoryPool
+        @table : Columnar::FlatGroupTable?
+        @accumulators : Array(GroupsAccumulator)
+        @group_types : Array(Columnar::DataType)
+        @ready = Deque(StreamMessage).new
+        @finished = false
+        @closed = false
+
+        def initialize(@input, @group_exprs, @aggr_specs, @schema, @mode, @pool)
+          @group_types = @group_exprs.map(&.data_type)
+          @table = @group_exprs.empty? ? nil : Columnar::FlatGroupTable.new(pool: @pool)
+          @accumulators = @aggr_specs.map(&.create_accumulator(@pool))
+        end
+
+        def next_message : StreamMessage
+          return @ready.shift unless @ready.empty?
+          return EndOfStream.new if @closed || @finished
+
+          consume_all
+          @ready.empty? ? EndOfStream.new : @ready.shift
+        end
+
+        def close : Nil
+          return if @closed
+          @closed = true
+          release_state
+          until @ready.empty?
+            msg = @ready.shift
+            msg.release if msg.is_a?(Columnar::RecordBatch)
+          end
+          @input.close
+        end
+
+        private def consume_all : Nil
+          loop do
+            msg = @input.next_message
+            case msg
+            when EndOfStream
+              emit_final
+              @finished = true
+              return
+            when Columnar::RecordBatch
+              begin
+                accumulate_batch(msg) unless msg.empty?
+              ensure
+                msg.release
+              end
+            else
+              # Bounded aggregate ignores intermediate watermarks; emits Watermark::MAX at end.
+            end
+          end
+        end
+
+        private def accumulate_batch(batch : Columnar::RecordBatch) : Nil
+          row_count = batch.row_count
+          group_ids_buf = Columnar::AlignedBuffer.allocate(row_count * sizeof(Int32), pool: @pool, zero: false)
+          gids_ptr = group_ids_buf.as_ptr(Int32)
+
+          total_groups = 1
+          begin
+            if tbl = @table
+              group_cols = Array(Columnar::ColumnArray).new(@group_exprs.size)
+              begin
+                @group_exprs.each do |ge|
+                  raw = ge.evaluate(batch, @pool)
+                  if raw.is_a?(Columnar::ConstantArray)
+                    begin
+                      group_cols << Querious.materialize_if_constant(raw, @pool)
+                    ensure
+                      raw.release
+                    end
+                  else
+                    group_cols << raw
+                  end
+                end
+
+                if group_cols.size == 1 && assign_single_group_ids(group_cols[0], row_count, tbl, gids_ptr)
+                  # Handled via zero-allocation single-key fast path
+                else
+                  encoded = Columnar::RowEncoder.encode(group_cols, row_count, @pool)
+                  begin
+                    row_count.times do |r|
+                      ptr = encoded.row_ptr(r)
+                      len = encoded.row_len(r)
+                      h = Columnar::RowEncoder.hash_bytes(ptr, len)
+                      gid, _ = tbl.find_or_insert(ptr, len, h)
+                      gids_ptr[r] = gid
+                    end
+                  ensure
+                    encoded.release
+                  end
+                end
+              ensure
+                group_cols.each(&.release)
+              end
+              total_groups = tbl.group_count
+            else
+              # Global 0-key aggregation: all rows map to group 0
+              row_count.times { |r| gids_ptr[r] = 0 }
+              total_groups = 1
+            end
+
+            @aggr_specs.each_with_index do |spec, idx|
+              acc = @accumulators[idx]
+              if @mode.final?
+                state_cols = spec.state_indices.map do |si|
+                  if sel = batch.selection
+                    Columnar::Kernels.take(batch[si], sel, @pool)
+                  else
+                    batch[si].retain
+                  end
+                end
+                begin
+                  acc.merge_batch(state_cols, gids_ptr, row_count, total_groups)
+                ensure
+                  state_cols.each(&.release)
+                end
+              elsif arg_expr = spec.arg_expr
+                raw_arg = arg_expr.evaluate(batch, @pool)
+                begin
+                  arg_arr = Querious.materialize_if_constant(raw_arg, @pool)
+                  begin
+                    acc.update_batch(arg_arr, gids_ptr, row_count, total_groups)
+                  ensure
+                    arg_arr.release unless arg_arr.same?(raw_arg)
+                  end
+                ensure
+                  raw_arg.release
+                end
+              else
+                acc.update_batch(nil, gids_ptr, row_count, total_groups)
+              end
+            end
+          ensure
+            group_ids_buf.release
+          end
+        end
+
+        private def assign_single_group_ids(
+          col : Columnar::ColumnArray,
+          row_count : Int32,
+          tbl : Columnar::FlatGroupTable,
+          gids_ptr : Pointer(Int32),
+        ) : Bool
+          case col
+          when Columnar::Utf8ViewArray
+            assign_single_utf8_groups(col, row_count, tbl, gids_ptr)
+            true
+          when Columnar::Int64Array
+            assign_single_prim_groups(col, row_count, tbl, gids_ptr)
+            true
+          when Columnar::UInt64Array
+            assign_single_prim_groups(col, row_count, tbl, gids_ptr)
+            true
+          when Columnar::Int32Array
+            assign_single_prim_groups(col, row_count, tbl, gids_ptr)
+            true
+          when Columnar::UInt32Array
+            assign_single_prim_groups(col, row_count, tbl, gids_ptr)
+            true
+          else
+            false
+          end
+        end
+
+        private def assign_single_prim_groups(
+          col : Columnar::PrimitiveArray(T),
+          row_count : Int32,
+          tbl : Columnar::FlatGroupTable,
+          gids_ptr : Pointer(Int32),
+        ) : Nil forall T
+          stack = uninitialized StaticArray(UInt8, 16)
+          sptr = stack.to_unsafe
+          null_byte = 0_u8
+          null_hash = Columnar::RowEncoder.hash_bytes(pointerof(null_byte), 1)
+          has_nulls = col.null_count > 0
+          vptr = col.values_ptr
+          key_len = 1 + sizeof(T)
+
+          row_count.times do |r|
+            if has_nulls && col.null?(r)
+              gid, _ = tbl.find_or_insert(pointerof(null_byte), 1, null_hash)
+              gids_ptr[r] = gid
+            else
+              sptr[0] = 1_u8
+              (sptr + 1).as(Pointer(T)).value = vptr[r]
+              h = Columnar::RowEncoder.hash_bytes(sptr, key_len)
+              gid, _ = tbl.find_or_insert(sptr, key_len, h)
+              gids_ptr[r] = gid
+            end
+          end
+        end
+
+        private def assign_single_utf8_groups(
+          col : Columnar::Utf8ViewArray,
+          row_count : Int32,
+          tbl : Columnar::FlatGroupTable,
+          gids_ptr : Pointer(Int32),
+        ) : Nil
+          stack = uninitialized StaticArray(UInt8, 256)
+          sptr = stack.to_unsafe
+          heap_scratch = Bytes.empty
+          null_byte = 0_u8
+          null_hash = Columnar::RowEncoder.hash_bytes(pointerof(null_byte), 1)
+          has_nulls = col.null_count > 0
+
+          # 1-entry MRU cache: checks 16-byte StringView identity first (2 register compares,
+          # zero string buffer reads for zero-copy dictionary/take outputs!), then memcmp fallback.
+          vptr = col.views_ptr
+          has_last = false
+          last_v = Columnar::StringView.new
+          last_len = -1
+          last_ptr = Pointer(UInt8).null
+          last_gid = 0
+
+          row_count.times do |r|
+            if has_nulls && col.null?(r)
+              gid, _ = tbl.find_or_insert(pointerof(null_byte), 1, null_hash)
+              gids_ptr[r] = gid
+              has_last = false
+              next
+            end
+
+            sv = vptr[r]
+            if has_last && sv.length == last_v.length && sv.prefix == last_v.prefix && sv.word_a == last_v.word_a && sv.word_b == last_v.word_b
+              gids_ptr[r] = last_gid
+              next
+            end
+
+            raw = col.raw_bytes(r)
+            slen = raw.size
+            rptr = raw.to_unsafe
+            if has_last && slen == last_len && (slen == 0 || Columnar::AlignedLibC.memcmp(rptr.as(Void*), last_ptr.as(Void*), slen.to_u64) == 0)
+              gids_ptr[r] = last_gid
+              last_v = sv
+              next
+            end
+
+            key_len = 5 + slen
+            kptr = if key_len <= 256
+                     sptr
+                   else
+                     heap_scratch = Bytes.new(key_len) if heap_scratch.size < key_len
+                     heap_scratch.to_unsafe
+                   end
+            kptr[0] = 1_u8
+            (kptr + 1).as(Pointer(UInt32)).value = slen.to_u32
+            Columnar::AlignedLibC.memcpy((kptr + 5).as(Void*), rptr.as(Void*), slen.to_u64) if slen > 0
+            h = Columnar::RowEncoder.hash_bytes(kptr, key_len)
+            gid, _ = tbl.find_or_insert(kptr, key_len, h)
+            gids_ptr[r] = gid
+            has_last = true
+            last_v = sv
+            last_len = slen
+            last_ptr = rptr
+            last_gid = gid
+          end
+        end
+
+        private def emit_final : Nil
+          total_groups = if tbl = @table
+                           tbl.group_count
+                         else
+                           1 # Global aggregate always emits 1 row even on empty input
+                         end
+
+          if total_groups > 0
+            cols = [] of Columnar::ColumnArray
+            begin
+              if tbl = @table
+                cols.concat(tbl.decode_keys(@group_types, @pool))
+              end
+              @accumulators.each do |acc|
+                if @mode.partial?
+                  cols.concat(acc.state(total_groups, @pool))
+                else
+                  cols << acc.evaluate(total_groups, @pool)
+                end
+              end
+              @ready << Columnar::RecordBatch.new(@schema, cols, total_groups, nil)
+            rescue ex
+              cols.each(&.release)
+              raise ex
+            end
+          end
+
+          release_state
+          @ready << Watermark::MAX
+          @ready << EndOfStream.new
+        end
+
+        private def release_state : Nil
+          @table.try(&.release)
+          @table = nil
+          @accumulators.each(&.release)
+          @accumulators.clear
+        end
+      end
+
+      # ------------------------------------------------------------------
+      # Event-Time Windowed Streaming Hash Aggregation (`TUMBLE` / `HOP`)
+      # ------------------------------------------------------------------
+      private class WindowState
+        getter window_start : Int64
+        getter window_end : Int64
+        getter table : Columnar::FlatGroupTable?
+        getter accumulators : Array(GroupsAccumulator)
+        property? has_rows : Bool = false
+
+        def initialize(
+          @window_start : Int64,
+          @window_end : Int64,
+          has_group_keys : Bool,
+          aggr_specs : Array(PhysicalAggregateSpec),
+          pool : Columnar::MemoryPool,
+        )
+          @table = has_group_keys ? Columnar::FlatGroupTable.new(16, pool: pool) : nil
+          @accumulators = aggr_specs.map(&.create_accumulator(pool))
+        end
+
+        def group_count : Int32
+          if tbl = @table
+            tbl.group_count
+          else
+            @has_rows ? 1 : 0
+          end
+        end
+
+        def release : Nil
+          @table.try(&.release)
+          @table = nil
+          @accumulators.each(&.release)
+          @accumulators.clear
+        end
+      end
+
+      private class WindowedHashAggStream < RecordBatchStream
+        getter schema : Columnar::Schema
+        getter dropped_late_rows : Int64 = 0_i64
+
+        @input : RecordBatchStream
+        @group_exprs : Array(PhysicalExpr)
+        @aggr_specs : Array(PhysicalAggregateSpec)
+        @window : WindowSpec
+        @time_col_index : Int32
+        @ts_data_type : Columnar::DataType
+        @pool : Columnar::MemoryPool
+        @group_types : Array(Columnar::DataType)
+        @windows = {} of Int64 => WindowState # keyed by window_end
+        @current_watermark : Int64 = Int64::MIN
+        @ready = Deque(StreamMessage).new
+        @closed = false
+
+        def initialize(
+          @input,
+          @group_exprs,
+          @aggr_specs,
+          @schema,
+          @window,
+          @time_col_index,
+          @pool,
+        )
+          @group_types = @group_exprs.map(&.data_type)
+          @ts_data_type = @schema[0].data_type
+        end
+
+        def next_message : StreamMessage
+          return @ready.shift unless @ready.empty?
+          return EndOfStream.new if @closed
+
+          loop do
+            msg = @input.next_message
+            case msg
+            when Columnar::RecordBatch
+              begin
+                ingest_batch(msg) unless msg.empty?
+              ensure
+                msg.release
+              end
+            when Watermark
+              handle_watermark(msg)
+              return @ready.shift unless @ready.empty?
+            when CheckpointBarrier
+              return msg
+            when EndOfStream
+              # Flush any remaining open windows on clean EOS
+              flush_closed_windows(Int64::MAX)
+              @ready << EndOfStream.new
+              return @ready.shift
+            else
+              return msg
+            end
+          end
+        end
+
+        def close : Nil
+          return if @closed
+          @closed = true
+          @windows.each_value(&.release)
+          @windows.clear
+          until @ready.empty?
+            msg = @ready.shift
+            msg.release if msg.is_a?(Columnar::RecordBatch)
+          end
+          @input.close
+        end
+
+        private def ingest_batch(batch : Columnar::RecordBatch) : Nil
+          row_count = batch.row_count
+
+          # Extract logical-row timestamps (honoring any SelectionVector)
+          ts_raw = if sel = batch.selection
+                     Columnar::Kernels.take(batch[@time_col_index], sel, @pool)
+                   else
+                     batch[@time_col_index].retain
+                   end
+
+          group_cols = Array(Columnar::ColumnArray).new(@group_exprs.size)
+          arg_cols = Array(Columnar::ColumnArray?).new(@aggr_specs.size, nil)
+          encoded : Columnar::EncodedRows? = nil
+
+          begin
+            ts_arr = ts_raw.as(Columnar::Int64Array)
+            ts_ptr = ts_arr.values_ptr
+            ts_valid = ts_arr.validity
+
+            # Evaluate group key expressions and aggregate operands ONCE per batch
+            @group_exprs.each do |ge|
+              raw = ge.evaluate(batch, @pool)
+              if raw.is_a?(Columnar::ConstantArray)
+                begin
+                  group_cols << Querious.materialize_if_constant(raw, @pool)
+                ensure
+                  raw.release
+                end
+              else
+                group_cols << raw
+              end
+            end
+
+            unless group_cols.empty?
+              encoded = Columnar::RowEncoder.encode(group_cols, row_count, @pool)
+            end
+
+            @aggr_specs.each_with_index do |spec, idx|
+              if arg_expr = spec.arg_expr
+                raw = arg_expr.evaluate(batch, @pool)
+                if raw.is_a?(Columnar::ConstantArray)
+                  begin
+                    arg_cols[idx] = Querious.materialize_if_constant(raw, @pool)
+                  ensure
+                    raw.release
+                  end
+                else
+                  arg_cols[idx] = raw
+                end
+              end
+            end
+
+            # Partition rows by target window_end -> {row_indices, group_ids}
+            per_window_rows = {} of Int64 => Array(Int32)
+            per_window_gids = {} of Int64 => Array(Int32)
+
+            row_count.times do |r|
+              next if ts_valid && ts_valid.null?(r)
+              ts = ts_ptr[r]
+
+              each_window_for(ts) do |w_start, w_end|
+                if w_end <= @current_watermark
+                  @dropped_late_rows += 1
+                  next
+                end
+
+                state = @windows[w_end] ||= WindowState.new(
+                  w_start, w_end, !@group_exprs.empty?, @aggr_specs, @pool
+                )
+                state.has_rows = true
+
+                gid = if (tbl = state.table) && (enc = encoded)
+                        ptr = enc.row_ptr(r)
+                        len = enc.row_len(r)
+                        h = Columnar::RowEncoder.hash_bytes(ptr, len)
+                        g, _ = tbl.find_or_insert(ptr, len, h)
+                        g
+                      else
+                        0
+                      end
+
+                (per_window_rows[w_end] ||= [] of Int32) << r
+                (per_window_gids[w_end] ||= [] of Int32) << gid
+              end
+            end
+
+            # Vectorized per-window accumulator updates
+            per_window_rows.each do |w_end, rows|
+              state = @windows[w_end]
+              gids = per_window_gids[w_end]
+              cnt = rows.size
+              total_groups = state.group_count
+
+              @aggr_specs.each_with_index do |_, idx|
+                state.accumulators[idx].update_batch_indexed(
+                  arg_cols[idx],
+                  rows.to_unsafe,
+                  gids.to_unsafe,
+                  cnt,
+                  total_groups
+                )
+              end
+            end
+          ensure
+            encoded.try(&.release)
+            arg_cols.each { |c| c.try(&.release) }
+            group_cols.each(&.release)
+            ts_raw.release
+          end
+        end
+
+        private def each_window_for(ts : Int64, &) : Nil
+          case w = @window
+          when TumbleWindow
+            w_start = HashAggregateExec.floor_div(ts, w.size_ns) * w.size_ns
+            yield w_start, w_start + w.size_ns
+          when HopWindow
+            last_start = HashAggregateExec.floor_div(ts, w.slide_ns) * w.slide_ns
+            first_start = HashAggregateExec.floor_div(ts - w.size_ns + w.slide_ns, w.slide_ns) * w.slide_ns
+            s = first_start
+            while s <= last_start
+              yield s, s + w.size_ns
+              s += w.slide_ns
+            end
+          end
+        end
+
+        private def handle_watermark(wm : Watermark) : Nil
+          return if wm.timestamp <= @current_watermark
+          @current_watermark = wm.timestamp
+          flush_closed_windows(@current_watermark)
+          @ready << wm
+        end
+
+        private def flush_closed_windows(cutoff : Int64) : Nil
+          closed_ends = [] of Int64
+          @windows.each_key do |w_end|
+            closed_ends << w_end if w_end <= cutoff
+          end
+          return if closed_ends.empty?
+
+          closed_ends.sort!
+          closed_ends.each do |w_end|
+            state = @windows.delete(w_end).not_nil!
+            begin
+              groups = state.group_count
+              next if groups == 0
+
+              cols = Array(Columnar::ColumnArray).new(@schema.size)
+              begin
+                cols << filled_ts_array(state.window_start, groups)
+                cols << filled_ts_array(state.window_end, groups)
+                if tbl = state.table
+                  cols.concat(tbl.decode_keys(@group_types, @pool))
+                end
+                state.accumulators.each do |acc|
+                  cols << acc.evaluate(groups, @pool)
+                end
+                @ready << Columnar::RecordBatch.new(@schema, cols, groups, nil)
+              rescue ex
+                cols.each(&.release)
+                raise ex
+              end
+            ensure
+              state.release
+            end
+          end
+        end
+
+        private def filled_ts_array(value : Int64, count : Int32) : Columnar::Int64Array
+          buf = Columnar::AlignedBuffer.allocate(count * sizeof(Int64), pool: @pool, zero: false)
+          ptr = buf.as_ptr(Int64)
+          count.times { |i| ptr[i] = value }
+          Columnar::Int64Array.new(buf, count, nil, @ts_data_type)
+        end
+      end
+
+      # ------------------------------------------------------------------
+      # Incremental Changelog / Retraction Aggregation Stream (`EMIT CHANGES`)
+      #
+      # Emits `+I` on first group appearance, `-U` + `+U` on updates, and `-D`
+      # when all rows for a group have been retracted. Composes across chained
+      # `EMIT CHANGES` operators via `RecordBatch#ops`.
+      # ------------------------------------------------------------------
+      private class ChangelogHashAggStream < RecordBatchStream
+        getter schema : Columnar::Schema
+
+        @input : RecordBatchStream
+        @group_exprs : Array(PhysicalExpr)
+        @aggr_specs : Array(PhysicalAggregateSpec)
+        @pool : Columnar::MemoryPool
+        @group_types : Array(Columnar::DataType)
+        @table : Columnar::FlatGroupTable?
+        @accumulators : Array(RetractableAccumulator)
+        @group_row_counts = [] of Int64
+        @group_active = [] of Bool
+        @emitted_values = [] of Array(ScalarValue)
+        @closed = false
+
+        def initialize(@input, @group_exprs, @aggr_specs, @schema, @pool)
+          @group_types = @group_exprs.map(&.data_type)
+          @table = @group_exprs.empty? ? nil : Columnar::FlatGroupTable.new(64, pool: @pool)
+          @accumulators = @aggr_specs.map { |s| RetractableAccumulatorFactory.create(s.func, s.arg_type) }
+        end
+
+        def next_message : StreamMessage
+          return EndOfStream.new if @closed
+
+          loop do
+            msg = @input.next_message
+            case msg
+            when Columnar::RecordBatch
+              delta = begin
+                msg.empty? ? nil : process_changelog_batch(msg)
+              ensure
+                msg.release
+              end
+              return delta if delta
+            when EndOfStream
+              release_state
+              return msg
+            else
+              # Forward Watermark & CheckpointBarrier immediately
+              return msg
+            end
+          end
+        end
+
+        def close : Nil
+          return if @closed
+          @closed = true
+          release_state
+          @input.close
+        end
+
+        private def process_changelog_batch(batch : Columnar::RecordBatch) : Columnar::RecordBatch?
+          row_count = batch.row_count
+          group_ids_buf = Columnar::AlignedBuffer.allocate(row_count * sizeof(Int32), pool: @pool, zero: false)
+          gids_ptr = group_ids_buf.as_ptr(Int32)
+
+          # Extract logical-row ops (if input is itself a changelog stream)
+          ops_arr : Columnar::Int8Array? = if o = batch.ops
+            if sel = batch.selection
+              Columnar::Kernels.take_primitive(o, sel, @pool)
+            else
+              o.retain
+            end
+          else
+            nil
+          end
+
+          touched = [] of Int32
+          touched_set = Set(Int32).new
+
+          begin
+            total_groups = 1
+            if tbl = @table
+              group_cols = Array(Columnar::ColumnArray).new(@group_exprs.size)
+              begin
+                @group_exprs.each do |ge|
+                  raw = ge.evaluate(batch, @pool)
+                  dense = Querious.materialize_if_constant(raw, @pool)
+                  raw.release unless dense.same?(raw)
+                  group_cols << dense
+                end
+
+                encoded = Columnar::RowEncoder.encode(group_cols, row_count, @pool)
+                begin
+                  row_count.times do |r|
+                    ptr = encoded.row_ptr(r)
+                    len = encoded.row_len(r)
+                    h = Columnar::RowEncoder.hash_bytes(ptr, len)
+                    gid, _ = tbl.find_or_insert(ptr, len, h)
+                    gids_ptr[r] = gid
+                    if touched_set.add?(gid)
+                      touched << gid
+                    end
+                  end
+                ensure
+                  encoded.release
+                end
+              ensure
+                group_cols.each(&.release)
+              end
+              total_groups = tbl.group_count
+            else
+              row_count.times { |r| gids_ptr[r] = 0 }
+              touched << 0
+              total_groups = 1
+            end
+
+            while @group_row_counts.size < total_groups
+              @group_row_counts << 0_i64
+              @group_active << false
+              @emitted_values << [] of ScalarValue
+            end
+
+            # Update per-group active row counts using changelog signs (+1 / -1)
+            ops_ptr = ops_arr.try(&.values_ptr)
+            row_count.times do |r|
+              sign = (ops_ptr && ops_ptr[r] < 0_i8) ? -1_i64 : 1_i64
+              @group_row_counts[gids_ptr[r]] += sign
+            end
+
+            # Apply batch updates/retractions to each retractable accumulator
+            @aggr_specs.each_with_index do |spec, idx|
+              acc = @accumulators[idx]
+              if arg_expr = spec.arg_expr
+                raw = arg_expr.evaluate(batch, @pool)
+                begin
+                  dense = Querious.materialize_if_constant(raw, @pool)
+                  begin
+                    acc.apply_batch(dense, ops_arr, gids_ptr, row_count, total_groups)
+                  ensure
+                    dense.release unless dense.same?(raw)
+                  end
+                ensure
+                  raw.release
+                end
+              else
+                acc.apply_batch(nil, ops_arr, gids_ptr, row_count, total_groups)
+              end
+            end
+
+            emit_delta_for(touched)
+          ensure
+            ops_arr.try(&.release)
+            group_ids_buf.release
+          end
+        end
+
+        private def emit_delta_for(touched : Array(Int32)) : Columnar::RecordBatch?
+          emit_gids = [] of Int32
+          emit_ops = [] of Int8
+          emit_agg_vals = Array(Array(ScalarValue)).new(@aggr_specs.size) { [] of ScalarValue }
+
+          touched.each do |gid|
+            was_active = @group_active[gid]
+            now_active = @group_row_counts[gid] > 0
+            new_vals = now_active ? @accumulators.map(&.value_for_group(gid)) : [] of ScalarValue
+
+            if !was_active && now_active
+              emit_gids << gid
+              emit_ops << ChangelogOp::Insert.value
+              new_vals.each_with_index { |v, i| emit_agg_vals[i] << v }
+              @group_active[gid] = true
+              @emitted_values[gid] = new_vals
+            elsif was_active && now_active
+              prev_vals = @emitted_values[gid]
+              if prev_vals != new_vals
+                # Emit -U (retract old) then +U (insert new)
+                emit_gids << gid
+                emit_ops << ChangelogOp::UpdateBefore.value
+                prev_vals.each_with_index { |v, i| emit_agg_vals[i] << v }
+
+                emit_gids << gid
+                emit_ops << ChangelogOp::UpdateAfter.value
+                new_vals.each_with_index { |v, i| emit_agg_vals[i] << v }
+                @emitted_values[gid] = new_vals
+              end
+            elsif was_active && !now_active
+              prev_vals = @emitted_values[gid]
+              emit_gids << gid
+              emit_ops << ChangelogOp::Delete.value
+              prev_vals.each_with_index { |v, i| emit_agg_vals[i] << v }
+              @group_active[gid] = false
+              @emitted_values[gid] = [] of ScalarValue
+            end
+          end
+
+          return nil if emit_gids.empty?
+
+          out_len = emit_gids.size
+          cols = Array(Columnar::ColumnArray).new(@schema.size)
+          out_ops = Columnar::Int8Array.from_values(emit_ops, pool: @pool)
+
+          begin
+            if tbl = @table
+              all_keys = tbl.decode_keys(@group_types, @pool)
+              begin
+                sel = Columnar::SelectionVector.from_indices(emit_gids.map(&.to_u32), pool: @pool)
+                begin
+                  all_keys.each { |kc| cols << Columnar::Kernels.take(kc, sel, @pool) }
+                ensure
+                  sel.release
+                end
+              ensure
+                all_keys.each(&.release)
+              end
+            end
+
+            @accumulators.each_with_index do |acc, idx|
+              cols << acc.build_array(emit_agg_vals[idx], @pool)
+            end
+
+            Columnar::RecordBatch.new(@schema, cols, out_len, nil, out_ops)
+          rescue ex
+            cols.each(&.release)
+            out_ops.release
+            raise ex
+          end
+        end
+
+        private def release_state : Nil
+          @table.try(&.release)
+          @table = nil
+          @accumulators.each(&.release)
+          @accumulators.clear
+        end
+      end
+    end
+  end
+end

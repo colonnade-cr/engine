@@ -1,0 +1,449 @@
+require "../physical_plan/execution_plan"
+require "../physical_plan/repartition"
+require "../physical_plan/hash_aggregate"
+require "../physical_plan/hash_join"
+require "../physical_plan/sort"
+
+module Querious
+  struct PhysicalOptimizerConfig
+    getter target_partitions : Int32
+
+    def initialize(@target_partitions : Int32 = 1)
+      raise ArgumentError.new("target_partitions must be >= 1") if @target_partitions < 1
+    end
+  end
+
+  # Extensible physical optimization rule contract.
+  module PhysicalOptimizerRule
+    abstract def name : String
+    abstract def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
+  end
+
+  class PhysicalOptimizer
+    getter rules : Array(PhysicalOptimizerRule)
+
+    def self.default : PhysicalOptimizer
+      new([
+        PhysicalOptimizerRules::StreamingPlanValidator.new,
+        PhysicalOptimizerRules::EliminateIdentityProjection.new,
+        PhysicalOptimizerRules::PushLimitIntoSort.new,
+        PhysicalOptimizerRules::OptimizeJoinBuildSide.new,
+        PhysicalOptimizerRules::CombinePartialFinalAggregate.new,
+        PhysicalOptimizerRules::EnforceDistribution.new,
+        PhysicalOptimizerRules::EnforceSorting.new,
+      ] of PhysicalOptimizerRule)
+    end
+
+    def initialize(@rules : Array(PhysicalOptimizerRule))
+    end
+
+    def add_rule(rule : PhysicalOptimizerRule) : Nil
+      @rules << rule
+    end
+
+    def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
+      current = plan
+      @rules.each do |rule|
+        current = rule.optimize(current, config)
+      end
+      current
+    end
+  end
+
+  module PhysicalOptimizerRules
+    # 1. Rejects invalid blocking operators over unbounded streams at plan time.
+    struct StreamingPlanValidator
+      include PhysicalOptimizerRule
+
+      def name : String
+        "streaming_plan_validator"
+      end
+
+      def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
+        validate(plan)
+        plan
+      end
+
+      private def validate(node : ExecutionPlan) : Nil
+        node.children.each { |c| validate(c) }
+
+        case node
+        when Physical::SortExec
+          if node.input.boundedness.unbounded?
+            raise UnsupportedError.new(
+              "StreamingPlanValidator: blocking SortExec cannot run over an unbounded stream"
+            )
+          end
+        when Physical::HashAggregateExec
+          if node.input.boundedness.unbounded? && node.window.nil? && !node.emit_mode.changes?
+            raise UnsupportedError.new(
+              "StreamingPlanValidator: unwindowed HashAggregateExec cannot run over an unbounded stream; use TUMBLE, HOP, or EMIT CHANGES"
+            )
+          end
+        end
+      end
+    end
+
+    # 1a. Removes no-op identity `ProjectionExec` operators (e.g. `SELECT *`)
+    #     where output columns match input indices 0..N-1 with identical schema.
+    struct EliminateIdentityProjection
+      include PhysicalOptimizerRule
+
+      def name : String
+        "eliminate_identity_projection"
+      end
+
+      def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
+        rewrite(plan)
+      end
+
+      private def rewrite(node : ExecutionPlan) : ExecutionPlan
+        kids = node.children
+        current = if kids.empty?
+                    node
+                  else
+                    changed = false
+                    new_kids = Array(ExecutionPlan).new(kids.size)
+                    kids.each do |c|
+                      opt_c = rewrite(c)
+                      changed = true unless opt_c.same?(c)
+                      new_kids << opt_c
+                    end
+                    changed ? node.with_new_children(new_kids) : node
+                  end
+
+        if current.is_a?(Physical::ProjectionExec)
+          if idxs = current.pure_column_indices
+            in_schema = current.input.schema
+            if idxs.size == in_schema.size && current.schema == in_schema
+              is_ident = true
+              idxs.each_with_index do |col_idx, i|
+                if col_idx != i
+                  is_ident = false
+                  break
+                end
+              end
+              return current.input if is_ident
+            end
+          end
+        end
+
+        current
+      end
+    end
+
+    # 1a2. Folds `LimitExec(skip, fetch) -> SortExec` into bounded Top-K `SortExec(fetch: skip + fetch)`.
+    struct PushLimitIntoSort
+      include PhysicalOptimizerRule
+
+      def name : String
+        "push_limit_into_sort"
+      end
+
+      def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
+        rewrite(plan)
+      end
+
+      private def rewrite(node : ExecutionPlan) : ExecutionPlan
+        kids = node.children
+        current = if kids.empty?
+                    node
+                  else
+                    changed = false
+                    new_kids = Array(ExecutionPlan).new(kids.size)
+                    kids.each do |c|
+                      opt_c = rewrite(c)
+                      changed = true unless opt_c.same?(c)
+                      new_kids << opt_c
+                    end
+                    changed ? node.with_new_children(new_kids) : node
+                  end
+
+        if current.is_a?(Physical::LimitExec) && (fetch = current.fetch) && current.input.is_a?(Physical::SortExec)
+          sort = current.input.as(Physical::SortExec)
+          total_k = current.skip + fetch
+          eff_k = if existing = sort.fetch
+                    Math.min(existing, total_k)
+                  else
+                    total_k
+                  end
+          topk = Physical::SortExec.new(sort.input, sort.exprs, eff_k)
+          if current.skip == 0_i64
+            return topk
+          else
+            return Physical::LimitExec.new(topk, current.skip, fetch)
+          end
+        end
+
+        current
+      end
+    end
+
+    # 1a3. Builds the hash table on the smaller input of an `Inner` `HashJoinExec`
+    #      based on `estimated_row_count` (preserving output column order).
+    struct OptimizeJoinBuildSide
+      include PhysicalOptimizerRule
+
+      def name : String
+        "optimize_join_build_side"
+      end
+
+      def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
+        rewrite(plan)
+      end
+
+      private def rewrite(node : ExecutionPlan) : ExecutionPlan
+        kids = node.children
+        current = if kids.empty?
+                    node
+                  else
+                    changed = false
+                    new_kids = Array(ExecutionPlan).new(kids.size)
+                    kids.each do |c|
+                      opt_c = rewrite(c)
+                      changed = true unless opt_c.same?(c)
+                      new_kids << opt_c
+                    end
+                    changed ? node.with_new_children(new_kids) : node
+                  end
+
+        if current.is_a?(Physical::HashJoinExec) &&
+           current.join_type.inner? &&
+           !current.build_left? &&
+           current.left.boundedness.bounded?
+          left_est = current.left.estimated_row_count
+          right_est = current.right.estimated_row_count
+          if left_est && right_est && left_est < right_est
+            return Physical::HashJoinExec.new(
+              current.left,
+              current.right,
+              current.left_key_indices,
+              current.right_key_indices,
+              current.join_type,
+              current.schema,
+              build_left: true,
+            )
+          end
+        end
+
+        current
+      end
+    end
+
+    # 1b. Rewrites single-stage bounded `HashAggregateExec` into two-phase
+    #     `Partial -> (Repartition) -> Final` when `target_partitions > 1`
+    #     and the input has multiple partitions (or shards `MemorySourceExec`
+    #     across `target_partitions` first), shrinking shuffle volume by orders
+    #     of magnitude!
+    struct CombinePartialFinalAggregate
+      include PhysicalOptimizerRule
+
+      def name : String
+        "combine_partial_final_aggregate"
+      end
+
+      def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
+        return plan if config.target_partitions <= 1
+        rewrite(plan, config.target_partitions)
+      end
+
+      private def rewrite(node : ExecutionPlan, target_partitions : Int32) : ExecutionPlan
+        # Shard multi-batch MemorySourceExec across target_partitions when no fetch limit
+        if node.is_a?(Physical::MemorySourceExec) && node.partitions == 1 && node.fetch.nil? && node.batches.size > 1
+          # Reconstruct with multi-partition scanning using full schema from batches[0]
+          full_schema = node.batches[0].schema
+          return Physical::MemorySourceExec.new(
+            full_schema, node.batches, node.projection, node.fetch, partitions: target_partitions
+          )
+        end
+
+        kids = node.children
+        current = if kids.empty?
+                    node
+                  else
+                    changed = false
+                    new_kids = Array(ExecutionPlan).new(kids.size)
+                    kids.each do |c|
+                      opt_c = rewrite(c, target_partitions)
+                      changed = true unless opt_c.same?(c)
+                      new_kids << opt_c
+                    end
+                    changed ? node.with_new_children(new_kids) : node
+                  end
+
+        if current.is_a?(Physical::HashAggregateExec) &&
+           current.mode.single? &&
+           current.emit_mode.final? &&
+           current.window.nil? &&
+           current.input.boundedness.bounded? &&
+           current.input.output_partitions > 1 &&
+           current.aggr_specs.all?(&.supports_partial_merge?)
+          return split_partial_final(current)
+        end
+
+        current
+      end
+
+      private def split_partial_final(agg : Physical::HashAggregateExec) : ExecutionPlan
+        # Build intermediate Partial schema: [group_keys..., state_cols...]
+        partial_fields = [] of Columnar::Field
+        final_groups = [] of PhysicalExpr
+
+        agg.group_exprs.each_with_index do |ge, idx|
+          f = agg.schema[idx]
+          partial_fields << f
+          final_groups << PhysicalColumn.new(f.name, idx, f.data_type, f.nullable?)
+        end
+
+        final_specs = [] of Physical::PhysicalAggregateSpec
+        agg.aggr_specs.each_with_index do |spec, a_idx|
+          st_indices = [] of Int32
+          spec.state_types.each_with_index do |st_dt, s_idx|
+            col_idx = partial_fields.size
+            st_indices << col_idx
+            partial_fields << Columnar::Field.new("__state_#{a_idx}_#{s_idx}", st_dt, nullable: true)
+          end
+          final_specs << Physical::PhysicalAggregateSpec.new(
+            spec.func, nil, spec.output_name, arg_type: spec.arg_type, state_indices: st_indices
+          )
+        end
+
+        partial_schema = Columnar::Schema.new(partial_fields)
+        partial_exec = Physical::HashAggregateExec.new(
+          agg.input,
+          agg.group_exprs,
+          agg.aggr_specs,
+          partial_schema,
+          nil,
+          Physical::AggregateMode::Partial
+        )
+        Physical::HashAggregateExec.new(
+          partial_exec,
+          final_groups,
+          final_specs,
+          agg.schema,
+          nil,
+          Physical::AggregateMode::Final
+        )
+      end
+    end
+
+    # 2. Enforces operator `required_input_distribution` by inserting
+    #    `RepartitionExec` (Hash) and `CoalescePartitionsExec` (SinglePartition)
+    #    only where needed.
+    struct EnforceDistribution
+      include PhysicalOptimizerRule
+
+      def name : String
+        "enforce_distribution"
+      end
+
+      def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
+        enforce(plan, config)
+      end
+
+      private def enforce(node : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
+        kids = node.children
+        return node if kids.empty?
+
+        reqs = node.required_input_distribution
+        changed = false
+        new_kids = Array(ExecutionPlan).new(kids.size)
+
+        kids.each_with_index do |child, idx|
+          opt_child = enforce(child, config)
+          req = reqs[idx]
+
+          adjusted = case req
+                     when Distribution::SinglePartition
+                       if opt_child.output_partitions > 1
+                         Physical::CoalescePartitionsExec.new(opt_child)
+                       else
+                         opt_child
+                       end
+                     when Distribution::HashPartitioned
+                       if config.target_partitions > 1 && !same_hash_partitioning?(opt_child.output_partitioning, req.exprs, config.target_partitions)
+                         Physical::RepartitionExec.new(
+                           opt_child,
+                           Partitioning::Hash.new(req.exprs, config.target_partitions)
+                         )
+                       else
+                         opt_child
+                       end
+                     else
+                       opt_child
+                     end
+
+          changed = true unless adjusted.same?(child)
+          new_kids << adjusted
+        end
+
+        changed ? node.with_new_children(new_kids) : node
+      end
+
+      private def same_hash_partitioning?(
+        part : Partitioning,
+        exprs : Array(PhysicalExpr),
+        target_partitions : Int32,
+      ) : Bool
+        return false unless part.is_a?(Partitioning::Hash)
+        part.partition_count == target_partitions &&
+          part.exprs.map(&.to_s) == exprs.map(&.to_s)
+      end
+    end
+
+    # 3. Eliminates redundant `SortExec` operators when input ordering already
+    #    satisfies the required sort keys.
+    struct EnforceSorting
+      include PhysicalOptimizerRule
+
+      def name : String
+        "enforce_sorting"
+      end
+
+      def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
+        rewrite(plan)
+      end
+
+      private def rewrite(node : ExecutionPlan) : ExecutionPlan
+        kids = node.children
+        current = if kids.empty?
+                    node
+                  else
+                    changed = false
+                    new_kids = Array(ExecutionPlan).new(kids.size)
+                    kids.each do |c|
+                      opt_c = rewrite(c)
+                      changed = true unless opt_c.same?(c)
+                      new_kids << opt_c
+                    end
+                    changed ? node.with_new_children(new_kids) : node
+                  end
+
+        if current.is_a?(Physical::SortExec)
+          if existing = current.input.output_ordering
+            if satisfies?(existing, current.exprs)
+              return current.input
+            end
+          end
+        end
+
+        current
+      end
+
+      private def satisfies?(
+        existing : Array(Physical::PhysicalSortExpr),
+        required : Array(Physical::PhysicalSortExpr),
+      ) : Bool
+        return false if existing.size < required.size
+        required.each_with_index do |req, i|
+          ex = existing[i]
+          return false unless ex.expr.to_s == req.expr.to_s &&
+                              ex.asc? == req.asc? &&
+                              ex.nulls_first? == req.nulls_first?
+        end
+        true
+      end
+    end
+  end
+end

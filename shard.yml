@@ -1,0 +1,23 @@
+name: querious-engine
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Core streaming & analytical SQL query engine, logical/physical optimizers,
+  stateful operators, changelog/EMIT CHANGES, catalogs, CSV/QIPC I/O, and typed streams for Querious.
+
+crystal: '>= 1.22.0'
+license: MIT
+
+dependencies:
+  querious-columnar:
+    github: querious-cr/columnar
+    branch: main
+  querious-object-store:
+    github: querious-cr/object-store
+    branch: main
+  querious-sqlparser:
+    github: querious-cr/sqlparser
+    branch: main
