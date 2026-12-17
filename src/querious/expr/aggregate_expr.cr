@@ -7,8 +7,14 @@ module Querious
     getter func : AggregateFunc
     getter expr : LogicalExpr?
     getter quantile : Float64
+    getter delimiter : String
 
-    def initialize(@func : AggregateFunc, @expr : LogicalExpr? = nil, @quantile : Float64 = 0.5)
+    def initialize(
+      @func : AggregateFunc,
+      @expr : LogicalExpr? = nil,
+      @quantile : Float64 = 0.5,
+      @delimiter : String = ",",
+    )
       if @func.count_all?
         raise ArgumentError.new("COUNT(*) takes no operand") if @expr
       else
@@ -26,7 +32,7 @@ module Querious
 
     def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
       if @expr
-        AggregateExpr.new(@func, children[0], @quantile)
+        AggregateExpr.new(@func, children[0], @quantile, @delimiter)
       else
         self
       end
@@ -38,7 +44,7 @@ module Querious
     end
 
     def nullable?(schema : Columnar::Schema) : Bool
-      !(@func.count_all? || @func.count?)
+      !(@func.count_all? || @func.count? || @func.count_distinct? || @func.approx_count_distinct?)
     end
 
     def output_name : String
@@ -46,14 +52,19 @@ module Querious
     end
 
     def ==(other : LogicalExpr) : Bool
-      other.is_a?(AggregateExpr) && @func == other.func && @expr == other.expr && @quantile == other.quantile
+      other.is_a?(AggregateExpr) && @func == other.func && @expr == other.expr &&
+        @quantile == other.quantile && @delimiter == other.delimiter
     end
 
     def to_s(io : IO) : Nil
       io << @func.sql_name << '('
+      if @func.count_distinct?
+        io << "DISTINCT "
+      end
       if e = @expr
         e.to_s(io)
-        io << ", " << @quantile if @func.percentile?
+        io << ", " << @quantile if @func.percentile? || @func.approx_percentile?
+        io << ", " << @delimiter.inspect if @func.string_agg?
       else
         io << '*'
       end

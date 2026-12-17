@@ -41,6 +41,22 @@ module Querious
           end
         end
 
+        def merge_cross_join(left_scope : RelationScope, right_scope : RelationScope, cross_plan : Plan::CrossJoin) : Nil
+          left_scope.aliases.each { |k, v| @aliases[k] = v.dup }
+          right_fields = cross_plan.right.schema.fields
+          right_remap = {} of String => String
+          right_fields.each_with_index do |rf, idx|
+            right_remap[rf.name] = cross_plan.right_output_names[idx]
+          end
+          right_scope.aliases.each do |k, v|
+            mapped = {} of String => String
+            v.each do |orig, cur|
+              mapped[orig] = right_remap[cur]? || cur
+            end
+            @aliases[k] = mapped
+          end
+        end
+
         def resolve_qualified(qualifier : String, col_name : String) : String
           table_map = @aliases[qualifier]? || raise SchemaError.new("Unknown table alias #{qualifier.inspect}")
           table_map[col_name]? || raise SchemaError.new("Column #{col_name.inspect} not found in #{qualifier.inspect}")
@@ -52,8 +68,11 @@ module Querious
         end
       end
 
+      @@next_cte_id = Atomic(UInt64).new(1_u64)
+
       @session : Session
       @ctes = {} of String => LogicalPlan
+      @subq_counter = 0
 
       def initialize(@session : Session)
       end
@@ -87,55 +106,284 @@ module Querious
       def plan_query(query : Query) : LogicalPlan
         saved_ctes = @ctes.dup
         begin
-          query.ctes.each do |cte|
-            planned = plan_query(cte.query)
-            @ctes[cte.name] = planned
+          unless query.ctes.empty?
+            cte_refs = count_cte_references(query)
+            query.ctes.each do |cte|
+              planned = plan_query(cte.query)
+              refs = cte_refs[cte.name]? || 0
+              if refs >= 2
+                cid = @@next_cte_id.add(1_u64)
+                @ctes[cte.name] = Plan::SharedCte.new(cte.name, planned, cid, refs)
+              else
+                @ctes[cte.name] = planned
+              end
+            end
           end
+
+          unless query.set_ops.empty?
+            plan = plan_set_op_query(query)
+            return apply_order_and_limit(plan, query, nil, RelationScope.new, is_aggregate: true)
+          end
+
+          if lq = query.left_query
+            plan = plan_query(lq)
+            return apply_order_and_limit(plan, query, nil, RelationScope.new, is_aggregate: true)
+          end
+
           plan_select_with_modifiers(query)
         ensure
           @ctes = saved_ctes
         end
       end
 
-      private def plan_select_with_modifiers(query : Query) : LogicalPlan
-        sel = query.select
-        from_factor = sel.from || raise UnsupportedError.new("SELECT without FROM is not supported yet")
+      private def count_cte_references(query : Query) : Hash(String, Int32)
+        counts = Hash(String, Int32).new(0)
+        cte_names = query.ctes.map(&.name).to_set
+        query.ctes.each_with_index do |cte, i|
+          # Only earlier CTEs can be referenced by later CTEs
+          earlier = query.ctes[0...i].map(&.name).to_set
+          count_refs_in_query(cte.query, earlier, counts) unless earlier.empty?
+        end
+        if lq = query.left_query
+          count_refs_in_query(lq, cte_names, counts)
+        else
+          count_refs_in_select(query.select, cte_names, counts)
+        end
+        query.set_ops.each do |br|
+          count_refs_in_query(br.right, cte_names, counts)
+        end
+        counts
+      end
 
-        plan, scope, window_spec = plan_table_factor(from_factor)
+      private def count_refs_in_query(q : Query, names : Set(String), counts : Hash(String, Int32)) : Nil
+        shadowed = names - q.ctes.map(&.name).to_set
+        q.ctes.each { |c| count_refs_in_query(c.query, shadowed, counts) }
+        if lq = q.left_query
+          count_refs_in_query(lq, shadowed, counts)
+        else
+          count_refs_in_select(q.select, shadowed, counts)
+        end
+        q.set_ops.each { |br| count_refs_in_query(br.right, shadowed, counts) }
+      end
 
-        # Apply JOINs
+      private def count_refs_in_select(sel : Select, names : Set(String), counts : Hash(String, Int32)) : Nil
+        if f = sel.from
+          count_refs_in_factor(f, names, counts)
+        end
         sel.joins.each do |jc|
-          right_plan, right_scope, right_win = plan_table_factor(jc.relation)
-          raise UnsupportedError.new("Window TVF on right side of JOIN is not supported") if right_win
+          count_refs_in_factor(jc.relation, names, counts)
+          if c = jc.condition
+            count_refs_in_expr(c, names, counts)
+          end
+        end
+        if w = sel.selection
+          count_refs_in_expr(w, names, counts)
+        end
+        sel.projection.each do |item|
+          count_refs_in_expr(item.expr, names, counts) if item.is_a?(ExprItem)
+        end
+        if h = sel.having
+          count_refs_in_expr(h, names, counts)
+        end
+      end
 
-          plan, scope = plan_join(plan, scope, right_plan, right_scope, jc)
+      private def count_refs_in_factor(factor : TableFactor, names : Set(String), counts : Hash(String, Int32)) : Nil
+        case factor
+        when NamedTable
+          if factor.reference.catalog.nil? && factor.reference.schema.nil? && names.includes?(factor.reference.table)
+            counts[factor.reference.table] += 1
+          end
+        when SubqueryTable
+          count_refs_in_query(factor.query, names, counts)
+        when WindowTvf
+          count_refs_in_factor(factor.table, names, counts)
+        end
+      end
+
+      private def count_refs_in_expr(expr : SqlExpr, names : Set(String), counts : Hash(String, Int32)) : Nil
+        case expr
+        when SqlSubquery
+          count_refs_in_query(expr.query, names, counts)
+        when SqlExists
+          count_refs_in_query(expr.subquery, names, counts)
+        when SqlInSubquery
+          count_refs_in_expr(expr.expr, names, counts)
+          count_refs_in_query(expr.subquery, names, counts)
+        when SqlInList
+          count_refs_in_expr(expr.expr, names, counts)
+          expr.list.each { |e| count_refs_in_expr(e, names, counts) }
+        when SqlBinary
+          count_refs_in_expr(expr.left, names, counts)
+          count_refs_in_expr(expr.right, names, counts)
+        when SqlUnary  then count_refs_in_expr(expr.expr, names, counts)
+        when SqlCast   then count_refs_in_expr(expr.expr, names, counts)
+        when SqlIsNull then count_refs_in_expr(expr.expr, names, counts)
+        when SqlLike
+          count_refs_in_expr(expr.expr, names, counts)
+          count_refs_in_expr(expr.pattern, names, counts)
+        when SqlBetween
+          count_refs_in_expr(expr.expr, names, counts)
+          count_refs_in_expr(expr.low, names, counts)
+          count_refs_in_expr(expr.high, names, counts)
+        when SqlCase
+          expr.branches.each do |c, v|
+            count_refs_in_expr(c, names, counts)
+            count_refs_in_expr(v, names, counts)
+          end
+          if e = expr.else_expr
+            count_refs_in_expr(e, names, counts)
+          end
+        when SqlFunction
+          expr.args.each { |a| count_refs_in_expr(a, names, counts) }
+        end
+      end
+
+      private def plan_set_op_query(query : Query) : LogicalPlan
+        # Respect SQL precedence: INTERSECT binds tighter than UNION / EXCEPT
+        terms = [] of LogicalPlan
+        ops = [] of {SetOpKind, Bool}
+
+        first_plan = if lq = query.left_query
+                       plan_query(lq)
+                     else
+                       plan_select_with_modifiers(Query.new(query.select, emit_mode: query.emit_mode))
+                     end
+        terms << first_plan
+
+        query.set_ops.each do |br|
+          rhs = plan_query(br.right)
+          if br.kind.intersect?
+            lhs = terms.pop
+            terms << Plan::SetOp.new(lhs, rhs, SetOpKind::Intersect, all: br.all?)
+          else
+            ops << {br.kind, br.all?}
+            terms << rhs
+          end
         end
 
-        # Apply WHERE
+        acc = terms[0]
+        ops.each_with_index do |(kind, all), i|
+          acc = Plan::SetOp.new(acc, terms[i + 1], kind, all: all)
+        end
+        acc
+      end
+
+      private def plan_select_with_modifiers(query : Query) : LogicalPlan
+        sel = query.select
+        plan, scope, window_spec = if from_factor = sel.from
+                                     plan_table_factor(from_factor)
+                                   else
+                                     {
+                                       Plan::EmptyRelation.new(Columnar::Schema.new([] of Columnar::Field), produce_one_row: true).as(LogicalPlan),
+                                       RelationScope.new,
+                                       nil.as(WindowSpec?),
+                                     }
+                                   end
+
+        # Apply JOINs (including CROSS JOIN and CROSS JOIN UNNEST(...))
+        sel.joins.each do |jc|
+          if jc.cross?
+            if (ut = jc.relation).is_a?(UnnestTable)
+              plan, scope = plan_cross_unnest(plan, scope, ut)
+            else
+              right_plan, right_scope, right_win = plan_table_factor(jc.relation)
+              raise UnsupportedError.new("Window TVF on right side of CROSS JOIN is not supported") if right_win
+              cross_plan = Plan::CrossJoin.new(plan, right_plan)
+              merged = RelationScope.new
+              merged.merge_cross_join(scope, right_scope, cross_plan)
+              plan = cross_plan
+              scope = merged
+            end
+          else
+            right_plan, right_scope, right_win = plan_table_factor(jc.relation)
+            raise UnsupportedError.new("Window TVF on right side of JOIN is not supported") if right_win
+            plan, scope = plan_join(plan, scope, right_plan, right_scope, jc)
+          end
+        end
+
+        # Apply WHERE (including IN subquery, EXISTS subquery, and scalar subqueries)
         if where_expr = sel.selection
-          pred = plan_expr(where_expr, plan.schema, scope)
-          plan = Plan::Filter.new(plan, pred)
+          plan = apply_where_with_subqueries(plan, scope, where_expr)
+        end
+
+        # Rewrite any scalar subqueries in SELECT projection into LEFT JOINed columns
+        proj_items = sel.projection.map do |item|
+          if item.is_a?(ExprItem) && contains_scalar_subquery?(item.expr)
+            rewritten, new_plan = rewrite_scalar_subqueries(item.expr, plan, scope)
+            plan = new_plan
+            ExprItem.new(rewritten, item.alias_name).as(SelectItem)
+          else
+            item
+          end
+        end
+        effective_sel = if proj_items == sel.projection
+                          sel
+                        else
+                          Select.new(proj_items, sel.from, sel.joins, sel.selection, sel.group_by, sel.having, distinct: sel.distinct?)
+                        end
+
+        # Support `SELECT ..., UNNEST(col) [AS alias], ... FROM t`
+        unnest_items = effective_sel.projection.select do |item|
+          item.is_a?(ExprItem) && item.expr.is_a?(SqlFunction) && item.expr.as(SqlFunction).name.upcase == "UNNEST"
+        end
+        unless unnest_items.empty?
+          rewritten_items = effective_sel.projection.map do |item|
+            if item.is_a?(ExprItem) && item.expr.is_a?(SqlFunction) && item.expr.as(SqlFunction).name.upcase == "UNNEST"
+              fn = item.expr.as(SqlFunction)
+              raise ParseError.new("UNNEST expects 1 argument", Span.new(1, 1, 0)) unless fn.args.size == 1
+              arg_expr = plan_expr(fn.args[0], plan.schema, scope)
+              list_col_name = if arg_expr.is_a?(ColumnExpr)
+                                arg_expr.name
+                              else
+                                tmp = "__unnest_src_#{@subq_counter += 1}"
+                                keep_exprs = plan.schema.fields.map { |f| ColumnExpr.new(f.name).as(LogicalExpr) }
+                                keep_exprs << arg_expr.alias(tmp)
+                                plan = Plan::Projection.new(plan, keep_exprs)
+                                tmp
+                              end
+              out_col = item.alias_name || list_col_name
+              plan = Plan::Unnest.new(plan, list_col_name, out_col)
+              ExprItem.new(SqlIdent.new([out_col]), item.alias_name).as(SelectItem)
+            else
+              item
+            end
+          end
+          effective_sel = Select.new(rewritten_items, effective_sel.from, effective_sel.joins, effective_sel.selection, effective_sel.group_by, effective_sel.having, distinct: effective_sel.distinct?)
         end
 
         # Determine whether this query performs aggregation / windowing
-        is_aggregate = !sel.group_by.empty? || !window_spec.nil? || !sel.having.nil? ||
-                       sel.projection.any? { |item| item.is_a?(ExprItem) && contains_aggregate?(item.expr) }
+        is_aggregate = !effective_sel.group_by.empty? || !window_spec.nil? || !effective_sel.having.nil? ||
+                       effective_sel.projection.any? { |item| item.is_a?(ExprItem) && contains_aggregate?(item.expr) }
 
         pre_proj_plan = plan
         if is_aggregate
-          plan = plan_aggregate_select(plan, scope, sel, window_spec, query.emit_mode)
-        elsif sel.projection.any? { |item| item.is_a?(ExprItem) && contains_window?(item.expr) }
-          plan = plan_window_select(plan, scope, sel)
+          plan = plan_aggregate_select(plan, scope, effective_sel, window_spec, query.emit_mode)
+        elsif effective_sel.projection.any? { |item| item.is_a?(ExprItem) && contains_window?(item.expr) }
+          plan = plan_window_select(plan, scope, effective_sel)
         else
-          proj_exprs = build_projection_list(sel.projection, plan.schema, scope)
+          proj_exprs = build_projection_list(effective_sel.projection, plan.schema, scope)
           plan = Plan::Projection.new(plan, proj_exprs)
         end
 
+        if effective_sel.distinct?
+          plan = Plan::Distinct.new(plan)
+        end
+
+        apply_order_and_limit(plan, query, effective_sel.distinct? ? nil : pre_proj_plan, scope, is_aggregate: is_aggregate || effective_sel.distinct?)
+      end
+
+      private def apply_order_and_limit(
+        plan : LogicalPlan,
+        query : Query,
+        pre_proj_plan : LogicalPlan?,
+        scope : RelationScope,
+        is_aggregate : Bool,
+      ) : LogicalPlan
         # Apply ORDER BY (resolving against output schema first, including 1-based positional ordinals;
         # for non-aggregate projections, also allow sorting by columns from the pre-projection FROM scope).
         unless query.order_by.empty?
           empty_scope = RelationScope.new
-          if !is_aggregate && plan.is_a?(Plan::Projection)
+          if !is_aggregate && plan.is_a?(Plan::Projection) && pre_proj_plan
             extra_exprs = [] of LogicalExpr
             extra_names = Set(String).new
             plan.schema.fields.each { |f| extra_names.add(f.name) }
@@ -189,6 +437,317 @@ module Querious
         plan
       end
 
+      private def plan_cross_unnest(
+        left : LogicalPlan,
+        scope : RelationScope,
+        ut : UnnestTable,
+      ) : {LogicalPlan, RelationScope}
+        arg_expr = plan_expr(ut.expr, left.schema, scope)
+        plan = left
+        list_col_name = if arg_expr.is_a?(ColumnExpr)
+                          arg_expr.name
+                        else
+                          tmp = "__unnest_src_#{@subq_counter += 1}"
+                          exprs = plan.schema.fields.map { |f| ColumnExpr.new(f.name).as(LogicalExpr) }
+                          exprs << arg_expr.alias(tmp)
+                          plan = Plan::Projection.new(plan, exprs)
+                          tmp
+                        end
+        out_name = ut.alias_name || list_col_name
+        unnested = Plan::Unnest.new(plan, list_col_name, out_name)
+        new_scope = RelationScope.new
+        scope.aliases.each do |al, map|
+          updated = {} of String => String
+          map.each { |k, v| updated[k] = (v == list_col_name ? out_name : v) }
+          new_scope.aliases[al] = updated
+        end
+        if al = ut.alias_name
+          new_scope.aliases[al] = {al => out_name, out_name => out_name}
+        end
+        {unnested, new_scope}
+      end
+
+      private def apply_where_with_subqueries(
+        plan : LogicalPlan,
+        scope : RelationScope,
+        where_expr : SqlExpr,
+      ) : LogicalPlan
+        conjuncts = split_sql_and(where_expr)
+        regular = [] of LogicalExpr
+
+        conjuncts.each do |conj|
+          if conj.is_a?(SqlInSubquery)
+            plan = apply_in_subquery(plan, scope, conj)
+          elsif conj.is_a?(SqlExists)
+            plan = apply_exists_subquery(plan, scope, conj.subquery, conj.negated?)
+          elsif conj.is_a?(SqlUnary) && conj.op.not? && conj.expr.is_a?(SqlExists)
+            ex = conj.expr.as(SqlExists)
+            plan = apply_exists_subquery(plan, scope, ex.subquery, !ex.negated?)
+          else
+            eff_conj = if contains_scalar_subquery?(conj)
+                         rewritten, plan = rewrite_scalar_subqueries(conj, plan, scope)
+                         rewritten
+                       else
+                         conj
+                       end
+            regular << plan_expr(eff_conj, plan.schema, scope)
+          end
+        end
+
+        if combined = LogicalExpr.combine_conjuncts(regular)
+          plan = Plan::Filter.new(plan, combined)
+        end
+        plan
+      end
+
+      private def apply_in_subquery(
+        outer : LogicalPlan,
+        scope : RelationScope,
+        in_sub : SqlInSubquery,
+      ) : LogicalPlan
+        orig_cols = outer.schema.column_names
+        lhs_expr = plan_expr(in_sub.expr, outer.schema, scope)
+        sub_plan = plan_query(in_sub.subquery)
+        unless sub_plan.schema.size == 1
+          raise SchemaError.new("IN subquery must return exactly 1 column, got #{sub_plan.schema.size}")
+        end
+
+        sub_col = sub_plan.schema[0].name
+        lhs_dt = lhs_expr.data_type(outer.schema)
+        rhs_dt = sub_plan.schema[0].data_type
+        common_dt = lhs_dt == rhs_dt ? lhs_dt : TypeCoercion.common_type(lhs_dt, rhs_dt)
+
+        work_outer = outer
+        lhs_key_col : String
+        added_temp_lhs = false
+        if lhs_expr.is_a?(ColumnExpr) && lhs_dt == common_dt
+          lhs_key_col = lhs_expr.name
+        else
+          lhs_key_col = "__in_lhs_#{@subq_counter += 1}"
+          added_temp_lhs = true
+          exprs = outer.schema.fields.map { |f| ColumnExpr.new(f.name).as(LogicalExpr) }
+          casted_lhs = lhs_dt == common_dt ? lhs_expr : CastExpr.new(lhs_expr, common_dt)
+          exprs << casted_lhs.alias(lhs_key_col)
+          work_outer = Plan::Projection.new(outer, exprs)
+        end
+
+        work_sub = if rhs_dt == common_dt
+                     sub_plan
+                   else
+                     Plan::Projection.new(sub_plan, [CastExpr.new(ColumnExpr.new(sub_col), common_dt).alias(sub_col).as(LogicalExpr)])
+                   end
+
+        result : LogicalPlan = if in_sub.negated?
+          # SQL NOT IN semantics: NULL lhs never matches; if subquery contains any NULL, NOT IN returns 0 rows.
+          filtered_outer = Plan::Filter.new(work_outer, IsNullExpr.new(ColumnExpr.new(lhs_key_col), negated: true))
+          anti = Plan::Join.new(filtered_outer, work_sub, [{lhs_key_col, sub_col}], JoinType::LeftAnti)
+          if sub_plan.schema[0].nullable?
+            null_cnt_col = "__notin_nulls_#{@subq_counter += 1}"
+            null_check = Plan::Aggregate.new(
+              Plan::Filter.new(work_sub, IsNullExpr.new(ColumnExpr.new(sub_col), negated: false)),
+              [] of LogicalExpr,
+              [AggregateExpr.new(AggregateFunc::CountAll, nil).alias(null_cnt_col).as(LogicalExpr)]
+            )
+            crossed = Plan::CrossJoin.new(anti, null_check)
+            Plan::Filter.new(crossed, BinaryExpr.new(ColumnExpr.new(null_cnt_col), BinaryOp::Eq, LiteralExpr.new(ScalarValue.from(0_i64))))
+          else
+            anti
+          end
+        else
+          Plan::Join.new(work_outer, work_sub, [{lhs_key_col, sub_col}], JoinType::LeftSemi)
+        end
+
+        if added_temp_lhs || result.schema.column_names != orig_cols
+          trim = orig_cols.map { |c| ColumnExpr.new(c).as(LogicalExpr) }
+          result = Plan::Projection.new(result, trim)
+        end
+        result
+      end
+
+      private def apply_exists_subquery(
+        outer : LogicalPlan,
+        outer_scope : RelationScope,
+        subquery : Query,
+        negated : Bool,
+      ) : LogicalPlan
+        # Try correlated EXISTS decorrelation when subquery is a simple SELECT with WHERE referencing outer scope
+        if subquery.set_ops.empty? && subquery.ctes.empty? && subquery.limit.nil? && subquery.offset.nil?
+          sub_sel = subquery.select
+          if (sub_from = sub_sel.from) && (sub_where = sub_sel.selection)
+            inner_plan, inner_scope, inner_win = plan_table_factor(sub_from)
+            if inner_win.nil? && sub_sel.joins.empty? && sub_sel.group_by.empty?
+              corr_pairs = [] of {String, String}
+              inner_only = [] of SqlExpr
+              can_decorrelate = true
+
+              split_sql_and(sub_where).each do |piece|
+                if pair = try_extract_equi_pair(piece, outer.schema, outer_scope, inner_plan.schema, inner_scope)
+                  corr_pairs << pair
+                elsif references_outer_only?(piece, outer.schema, outer_scope, inner_plan.schema, inner_scope)
+                  can_decorrelate = false
+                else
+                  inner_only << piece
+                end
+              end
+
+              if can_decorrelate && !corr_pairs.empty?
+                unless inner_only.empty?
+                  inner_preds = inner_only.map { |e| plan_expr(e, inner_plan.schema, inner_scope) }
+                  if combined = LogicalExpr.combine_conjuncts(inner_preds)
+                    inner_plan = Plan::Filter.new(inner_plan, combined)
+                  end
+                end
+                jtype = negated ? JoinType::LeftAnti : JoinType::LeftSemi
+                return Plan::Join.new(outer, inner_plan, corr_pairs, jtype)
+              end
+            end
+          end
+        end
+
+        # Uncorrelated EXISTS: check if subquery produces >= 1 row
+        orig_cols = outer.schema.column_names
+        sub_plan = plan_query(subquery)
+        cnt_col = "__exists_cnt_#{@subq_counter += 1}"
+        exists_agg = Plan::Aggregate.new(
+          Plan::Limit.new(sub_plan, 0_i64, 1_i64),
+          [] of LogicalExpr,
+          [AggregateExpr.new(AggregateFunc::CountAll, nil).alias(cnt_col).as(LogicalExpr)]
+        )
+        crossed = Plan::CrossJoin.new(outer, exists_agg)
+        cond = if negated
+                 BinaryExpr.new(ColumnExpr.new(cnt_col), BinaryOp::Eq, LiteralExpr.new(ScalarValue.from(0_i64)))
+               else
+                 BinaryExpr.new(ColumnExpr.new(cnt_col), BinaryOp::Gt, LiteralExpr.new(ScalarValue.from(0_i64)))
+               end
+        filtered = Plan::Filter.new(crossed, cond)
+        trim = orig_cols.map { |c| ColumnExpr.new(c).as(LogicalExpr) }
+        Plan::Projection.new(filtered, trim)
+      end
+
+      private def references_outer_only?(
+        expr : SqlExpr,
+        outer_schema : Columnar::Schema,
+        outer_scope : RelationScope,
+        inner_schema : Columnar::Schema,
+        inner_scope : RelationScope,
+      ) : Bool
+        case expr
+        when SqlIdent
+          resolve_ident_in_side(expr, inner_schema, inner_scope).nil? &&
+            !resolve_ident_in_side(expr, outer_schema, outer_scope).nil?
+        when SqlBinary
+          references_outer_only?(expr.left, outer_schema, outer_scope, inner_schema, inner_scope) ||
+            references_outer_only?(expr.right, outer_schema, outer_scope, inner_schema, inner_scope)
+        when SqlUnary  then references_outer_only?(expr.expr, outer_schema, outer_scope, inner_schema, inner_scope)
+        when SqlCast   then references_outer_only?(expr.expr, outer_schema, outer_scope, inner_schema, inner_scope)
+        when SqlIsNull then references_outer_only?(expr.expr, outer_schema, outer_scope, inner_schema, inner_scope)
+        else                false
+        end
+      end
+
+      private def contains_scalar_subquery?(expr : SqlExpr) : Bool
+        case expr
+        when SqlSubquery then true
+        when SqlBinary   then contains_scalar_subquery?(expr.left) || contains_scalar_subquery?(expr.right)
+        when SqlUnary    then contains_scalar_subquery?(expr.expr)
+        when SqlCast     then contains_scalar_subquery?(expr.expr)
+        when SqlIsNull   then contains_scalar_subquery?(expr.expr)
+        when SqlLike     then contains_scalar_subquery?(expr.expr) || contains_scalar_subquery?(expr.pattern)
+        when SqlBetween  then contains_scalar_subquery?(expr.expr) || contains_scalar_subquery?(expr.low) || contains_scalar_subquery?(expr.high)
+        when SqlInList   then contains_scalar_subquery?(expr.expr) || expr.list.any? { |e| contains_scalar_subquery?(e) }
+        when SqlCase
+          expr.branches.any? { |c, v| contains_scalar_subquery?(c) || contains_scalar_subquery?(v) } ||
+            (expr.else_expr ? contains_scalar_subquery?(expr.else_expr.not_nil!) : false)
+        when SqlFunction then expr.args.any? { |a| contains_scalar_subquery?(a) }
+        else                  false
+        end
+      end
+
+      private def rewrite_scalar_subqueries(
+        expr : SqlExpr,
+        plan : LogicalPlan,
+        scope : RelationScope,
+      ) : {SqlExpr, LogicalPlan}
+        case expr
+        when SqlSubquery
+          sub_plan = plan_query(expr.query)
+          unless sub_plan.schema.size == 1
+            raise SchemaError.new("Scalar subquery must return exactly 1 column, got #{sub_plan.schema.size}")
+          end
+          id = @subq_counter += 1
+          val_col = "__subq_val_#{id}"
+          key_col = "__subq_key_#{id}"
+          sub_src_col = sub_plan.schema[0].name
+
+          # Add dummy constant key = 1 to both sides and LEFT JOIN so 0 rows -> NULL, 1 row -> scalar value
+          outer_cols = plan.schema.fields.map { |f| ColumnExpr.new(f.name).as(LogicalExpr) }
+          outer_cols << LiteralExpr.new(ScalarValue.from(1_i64)).alias(key_col)
+          outer_with_key = Plan::Projection.new(plan, outer_cols)
+
+          sub_limited = Plan::Limit.new(sub_plan, 0_i64, 1_i64)
+          sub_with_key = Plan::Projection.new(sub_limited, [
+            ColumnExpr.new(sub_src_col).alias(val_col).as(LogicalExpr),
+            LiteralExpr.new(ScalarValue.from(1_i64)).alias(key_col).as(LogicalExpr),
+          ])
+
+          joined = Plan::Join.new(outer_with_key, sub_with_key, [{key_col, key_col}], JoinType::Left)
+          keep = plan.schema.fields.map { |f| ColumnExpr.new(f.name).as(LogicalExpr) }
+          keep << ColumnExpr.new(val_col)
+          new_plan = Plan::Projection.new(joined, keep)
+          {SqlIdent.new([val_col]).as(SqlExpr), new_plan.as(LogicalPlan)}
+        when SqlBinary
+          nl, plan = rewrite_scalar_subqueries(expr.left, plan, scope)
+          nr, plan = rewrite_scalar_subqueries(expr.right, plan, scope)
+          {SqlBinary.new(nl, expr.op, nr).as(SqlExpr), plan}
+        when SqlUnary
+          ni, plan = rewrite_scalar_subqueries(expr.expr, plan, scope)
+          {SqlUnary.new(expr.op, ni).as(SqlExpr), plan}
+        when SqlCast
+          ni, plan = rewrite_scalar_subqueries(expr.expr, plan, scope)
+          {SqlCast.new(ni, expr.data_type).as(SqlExpr), plan}
+        when SqlIsNull
+          ni, plan = rewrite_scalar_subqueries(expr.expr, plan, scope)
+          {SqlIsNull.new(ni, expr.negated?).as(SqlExpr), plan}
+        when SqlLike
+          ne, plan = rewrite_scalar_subqueries(expr.expr, plan, scope)
+          np, plan = rewrite_scalar_subqueries(expr.pattern, plan, scope)
+          {SqlLike.new(ne, np, expr.case_insensitive?, expr.negated?, expr.escape).as(SqlExpr), plan}
+        when SqlBetween
+          ne, plan = rewrite_scalar_subqueries(expr.expr, plan, scope)
+          nl, plan = rewrite_scalar_subqueries(expr.low, plan, scope)
+          nh, plan = rewrite_scalar_subqueries(expr.high, plan, scope)
+          {SqlBetween.new(ne, nl, nh, expr.negated?).as(SqlExpr), plan}
+        when SqlInList
+          ne, plan = rewrite_scalar_subqueries(expr.expr, plan, scope)
+          new_list = expr.list.map do |it|
+            ni, plan = rewrite_scalar_subqueries(it, plan, scope)
+            ni
+          end
+          {SqlInList.new(ne, new_list, expr.negated?).as(SqlExpr), plan}
+        when SqlCase
+          new_branches = expr.branches.map do |c, v|
+            nc, plan = rewrite_scalar_subqueries(c, plan, scope)
+            nv, plan = rewrite_scalar_subqueries(v, plan, scope)
+            {nc, nv}
+          end
+          new_else = if e = expr.else_expr
+                       ne, plan = rewrite_scalar_subqueries(e, plan, scope)
+                       ne
+                     else
+                       nil
+                     end
+          {SqlCase.new(new_branches, new_else).as(SqlExpr), plan}
+        when SqlFunction
+          new_args = expr.args.map do |a|
+            na, plan = rewrite_scalar_subqueries(a, plan, scope)
+            na
+          end
+          {SqlFunction.new(expr.name, new_args, expr.wildcard?, expr.over, expr.distinct?).as(SqlExpr), plan}
+        else
+          {expr, plan}
+        end
+      end
+
       private def plan_table_factor(factor : TableFactor) : {LogicalPlan, RelationScope, WindowSpec?}
         scope = RelationScope.new
         case factor
@@ -231,7 +790,7 @@ module Querious
         right_scope : RelationScope,
         jc : JoinClause,
       ) : {LogicalPlan, RelationScope}
-        conjuncts = split_sql_and(jc.condition)
+        conjuncts = split_sql_and(jc.condition.not_nil!)
         equi_keys = [] of {String, String}
         residual = [] of SqlExpr
         interval : IntervalBound? = nil
@@ -551,6 +1110,12 @@ module Querious
           extract_aggregates(expr.expr, schema, scope, agg_exprs, agg_by_key)
         when SqlIsNull
           extract_aggregates(expr.expr, schema, scope, agg_exprs, agg_by_key)
+        when SqlLike
+          extract_aggregates(expr.expr, schema, scope, agg_exprs, agg_by_key)
+          extract_aggregates(expr.pattern, schema, scope, agg_exprs, agg_by_key)
+        when SqlInList
+          extract_aggregates(expr.expr, schema, scope, agg_exprs, agg_by_key)
+          expr.list.each { |e| extract_aggregates(e, schema, scope, agg_exprs, agg_by_key) }
         when SqlBetween
           extract_aggregates(expr.expr, schema, scope, agg_exprs, agg_by_key)
           extract_aggregates(expr.low, schema, scope, agg_exprs, agg_by_key)
@@ -624,6 +1189,14 @@ module Querious
         when SqlIsNull
           inner = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key)
           IsNullExpr.new(inner, expr.negated?)
+        when SqlLike
+          e = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key)
+          p = plan_post_agg_expr(expr.pattern, in_schema, agg_schema, scope, group_names, agg_by_key)
+          LikeExpr.new(e, p, expr.case_insensitive?, expr.negated?, expr.escape)
+        when SqlInList
+          e = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key)
+          list = expr.list.map { |it| plan_post_agg_expr(it, in_schema, agg_schema, scope, group_names, agg_by_key).as(LogicalExpr) }
+          InListExpr.new(e, list, expr.negated?)
         when SqlBetween
           val = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key)
           lo = plan_post_agg_expr(expr.low, in_schema, agg_schema, scope, group_names, agg_by_key)
@@ -690,6 +1263,11 @@ module Querious
           BinaryExpr.new(plan_expr(expr.left, schema, scope), expr.op, plan_expr(expr.right, schema, scope))
         when SqlIsNull
           IsNullExpr.new(plan_expr(expr.expr, schema, scope), expr.negated?)
+        when SqlLike
+          LikeExpr.new(plan_expr(expr.expr, schema, scope), plan_expr(expr.pattern, schema, scope), expr.case_insensitive?, expr.negated?, expr.escape)
+        when SqlInList
+          list = expr.list.map { |it| plan_expr(it, schema, scope).as(LogicalExpr) }
+          InListExpr.new(plan_expr(expr.expr, schema, scope), list, expr.negated?)
         when SqlBetween
           val = plan_expr(expr.expr, schema, scope)
           lo = plan_expr(expr.low, schema, scope)
@@ -745,6 +1323,8 @@ module Querious
         when SqlUnary   then contains_aggregate?(expr.expr)
         when SqlCast    then contains_aggregate?(expr.expr)
         when SqlIsNull  then contains_aggregate?(expr.expr)
+        when SqlLike    then contains_aggregate?(expr.expr) || contains_aggregate?(expr.pattern)
+        when SqlInList  then contains_aggregate?(expr.expr) || expr.list.any? { |e| contains_aggregate?(e) }
         when SqlBetween then contains_aggregate?(expr.expr) || contains_aggregate?(expr.low) || contains_aggregate?(expr.high)
         when SqlCase
           expr.branches.any? { |c, v| contains_aggregate?(c) || contains_aggregate?(v) } ||
@@ -763,6 +1343,8 @@ module Querious
         when SqlUnary   then contains_window?(expr.expr)
         when SqlCast    then contains_window?(expr.expr)
         when SqlIsNull  then contains_window?(expr.expr)
+        when SqlLike    then contains_window?(expr.expr) || contains_window?(expr.pattern)
+        when SqlInList  then contains_window?(expr.expr) || expr.list.any? { |e| contains_window?(e) }
         when SqlBetween then contains_window?(expr.expr) || contains_window?(expr.low) || contains_window?(expr.high)
         when SqlCase
           expr.branches.any? { |c, v| contains_window?(c) || contains_window?(v) } ||
@@ -910,7 +1492,7 @@ module Querious
           SortExpr.new(plan_expr(ob.expr, schema, scope), asc: ob.asc?, nulls_first: ob.nulls_first?)
         end
 
-        WindowExpr.new(wfunc, args, parts, orders)
+        WindowExpr.new(wfunc, args, parts, orders, frame: over.frame)
       end
 
       private def plan_scalar_function(name : String, args : Array(LogicalExpr)) : LogicalExpr
@@ -929,10 +1511,34 @@ module Querious
 
       private def aggregate_name?(name : String) : Bool
         case name.upcase
-        when "COUNT", "SUM", "AVG", "MIN", "MAX", "FIRST", "LAST", "MEDIAN", "PERCENTILE", "PERCENTILE_CONT", "APPROX_PERCENTILE_CONT"
+        when "COUNT", "SUM", "AVG", "MIN", "MAX", "FIRST", "LAST",
+             "MEDIAN", "PERCENTILE", "PERCENTILE_CONT",
+             "APPROX_PERCENTILE", "APPROX_PERCENTILE_CONT",
+             "APPROX_COUNT_DISTINCT",
+             "STDDEV", "STDDEV_POP", "STDDEV_SAMP",
+             "VARIANCE", "VAR_POP", "VAR_SAMP", "VARIANCE_POP", "VARIANCE_SAMP",
+             "STRING_AGG", "ARRAY_AGG"
           true
         else
           false
+        end
+      end
+
+      private def extract_quantile_literal(fn : SqlFunction) : Float64
+        raise ParseError.new("#{fn.name.upcase} expects 2 arguments (expr, quantile)", Span.new(1, 1, 0)) unless fn.args.size == 2
+        q_arg = fn.args[1]
+        case q_arg
+        when SqlLiteral
+          v = q_arg.value.value
+          case v
+          when Float64 then v
+          when Float32 then v.to_f64
+          when Int64   then v.to_f64
+          when Int32   then v.to_f64
+          else              raise ParseError.new("#{fn.name.upcase} quantile must be a numeric literal", Span.new(1, 1, 0))
+          end
+        else
+          raise ParseError.new("#{fn.name.upcase} quantile must be a numeric literal", Span.new(1, 1, 0))
         end
       end
 
@@ -945,10 +1551,16 @@ module Querious
         when "COUNT"
           if fn.wildcard?
             AggregateExpr.new(AggregateFunc::CountAll, nil)
+          elsif fn.distinct?
+            raise ParseError.new("COUNT(DISTINCT ...) expects 1 argument", Span.new(1, 1, 0)) unless fn.args.size == 1
+            AggregateExpr.new(AggregateFunc::CountDistinct, plan_expr(fn.args[0], schema, scope))
           else
             raise ParseError.new("COUNT expects 1 argument", Span.new(1, 1, 0)) unless fn.args.size == 1
             AggregateExpr.new(AggregateFunc::Count, plan_expr(fn.args[0], schema, scope))
           end
+        when "APPROX_COUNT_DISTINCT"
+          raise ParseError.new("APPROX_COUNT_DISTINCT expects 1 argument", Span.new(1, 1, 0)) unless fn.args.size == 1
+          AggregateExpr.new(AggregateFunc::ApproxCountDistinct, plan_expr(fn.args[0], schema, scope))
         when "SUM"
           raise ParseError.new("SUM expects 1 argument", Span.new(1, 1, 0)) unless fn.args.size == 1
           AggregateExpr.new(AggregateFunc::Sum, plan_expr(fn.args[0], schema, scope))
@@ -970,23 +1582,42 @@ module Querious
         when "MEDIAN"
           raise ParseError.new("MEDIAN expects 1 argument", Span.new(1, 1, 0)) unless fn.args.size == 1
           AggregateExpr.new(AggregateFunc::Percentile, plan_expr(fn.args[0], schema, scope), quantile: 0.5)
-        when "PERCENTILE", "PERCENTILE_CONT", "APPROX_PERCENTILE_CONT"
-          raise ParseError.new("#{fn.name.upcase} expects 2 arguments (expr, quantile)", Span.new(1, 1, 0)) unless fn.args.size == 2
-          q_arg = fn.args[1]
-          q = case q_arg
-              when SqlLiteral
-                v = q_arg.value.value
-                case v
-                when Float64 then v
-                when Float32 then v.to_f64
-                when Int64   then v.to_f64
-                when Int32   then v.to_f64
-                else              raise ParseError.new("#{fn.name.upcase} quantile must be a numeric literal", Span.new(1, 1, 0))
-                end
-              else
-                raise ParseError.new("#{fn.name.upcase} quantile must be a numeric literal", Span.new(1, 1, 0))
-              end
+        when "PERCENTILE", "PERCENTILE_CONT"
+          q = extract_quantile_literal(fn)
           AggregateExpr.new(AggregateFunc::Percentile, plan_expr(fn.args[0], schema, scope), quantile: q)
+        when "APPROX_PERCENTILE", "APPROX_PERCENTILE_CONT"
+          q = extract_quantile_literal(fn)
+          AggregateExpr.new(AggregateFunc::ApproxPercentile, plan_expr(fn.args[0], schema, scope), quantile: q)
+        when "STDDEV", "STDDEV_SAMP"
+          raise ParseError.new("#{fn.name.upcase} expects 1 argument", Span.new(1, 1, 0)) unless fn.args.size == 1
+          AggregateExpr.new(AggregateFunc::StddevSamp, plan_expr(fn.args[0], schema, scope))
+        when "STDDEV_POP"
+          raise ParseError.new("STDDEV_POP expects 1 argument", Span.new(1, 1, 0)) unless fn.args.size == 1
+          AggregateExpr.new(AggregateFunc::StddevPop, plan_expr(fn.args[0], schema, scope))
+        when "VARIANCE", "VAR_SAMP", "VARIANCE_SAMP"
+          raise ParseError.new("#{fn.name.upcase} expects 1 argument", Span.new(1, 1, 0)) unless fn.args.size == 1
+          AggregateExpr.new(AggregateFunc::VarianceSamp, plan_expr(fn.args[0], schema, scope))
+        when "VAR_POP", "VARIANCE_POP"
+          raise ParseError.new("#{fn.name.upcase} expects 1 argument", Span.new(1, 1, 0)) unless fn.args.size == 1
+          AggregateExpr.new(AggregateFunc::VariancePop, plan_expr(fn.args[0], schema, scope))
+        when "STRING_AGG"
+          unless fn.args.size == 1 || fn.args.size == 2
+            raise ParseError.new("STRING_AGG expects 1 or 2 arguments (expr, delimiter?)", Span.new(1, 1, 0))
+          end
+          delim = if fn.args.size == 2
+                    d_arg = fn.args[1]
+                    if d_arg.is_a?(SqlLiteral) && d_arg.value.value.is_a?(String)
+                      d_arg.value.value.as(String)
+                    else
+                      raise ParseError.new("STRING_AGG delimiter must be a string literal", Span.new(1, 1, 0))
+                    end
+                  else
+                    ","
+                  end
+          AggregateExpr.new(AggregateFunc::StringAgg, plan_expr(fn.args[0], schema, scope), delimiter: delim)
+        when "ARRAY_AGG"
+          raise ParseError.new("ARRAY_AGG expects 1 argument", Span.new(1, 1, 0)) unless fn.args.size == 1
+          AggregateExpr.new(AggregateFunc::ArrayAgg, plan_expr(fn.args[0], schema, scope))
         else
           nil
         end

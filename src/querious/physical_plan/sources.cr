@@ -3,11 +3,13 @@ require "./channel_stream"
 
 module Querious
   module Physical
-    # Emits zero rows, followed by `Watermark::MAX` and `EndOfStream`.
+    # Emits zero rows (or 1 empty-column row when `produce_one_row` is true),
+    # followed by `Watermark::MAX` and `EndOfStream`.
     class EmptyExec < ExecutionPlan
       getter schema : Columnar::Schema
+      getter? produce_one_row : Bool
 
-      def initialize(@schema : Columnar::Schema)
+      def initialize(@schema : Columnar::Schema, @produce_one_row : Bool = false)
       end
 
       def boundedness : Boundedness
@@ -15,7 +17,7 @@ module Querious
       end
 
       def estimated_row_count : Int64?
-        0_i64
+        @produce_one_row ? 1_i64 : 0_i64
       end
 
       def children : Array(ExecutionPlan)
@@ -23,11 +25,15 @@ module Querious
       end
 
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
-        EmptyStream.new(@schema)
+        if @produce_one_row
+          SingleRowStream.new(@schema)
+        else
+          EmptyStream.new(@schema)
+        end
       end
 
       def describe(io : IO, indent : Int32 = 0) : Nil
-        write_line(io, indent, "EmptyExec")
+        write_line(io, indent, @produce_one_row ? "EmptyExec(produce_one_row=true)" : "EmptyExec")
       end
 
       private class EmptyStream < RecordBatchStream
@@ -52,6 +58,86 @@ module Querious
           @state = 2
         end
       end
+
+      private class SingleRowStream < RecordBatchStream
+        getter schema : Columnar::Schema
+        @state = 0
+
+        def initialize(@schema : Columnar::Schema)
+        end
+
+        def next_message : StreamMessage
+          case @state
+          when 0
+            @state = 1
+            Columnar::RecordBatch.new(@schema, [] of Columnar::ColumnArray, 1, nil)
+          when 1
+            @state = 2
+            Watermark::MAX
+          else
+            @state = 3
+            EndOfStream.new
+          end
+        end
+
+        def close : Nil
+          @state = 3
+        end
+      end
+    end
+
+    # Emits a single 0-column row (used for `SELECT` without `FROM`).
+    class SingleRowExec < ExecutionPlan
+      getter schema : Columnar::Schema
+
+      def initialize(@schema : Columnar::Schema = Columnar::Schema.new([] of Columnar::Field))
+      end
+
+      def boundedness : Boundedness
+        Boundedness::Bounded
+      end
+
+      def estimated_row_count : Int64?
+        1_i64
+      end
+
+      def children : Array(ExecutionPlan)
+        [] of ExecutionPlan
+      end
+
+      def execute(partition : Int32, context : TaskContext) : RecordBatchStream
+        SingleRowStream.new(@schema)
+      end
+
+      def describe(io : IO, indent : Int32 = 0) : Nil
+        write_line(io, indent, "SingleRowExec")
+      end
+
+      private class SingleRowStream < RecordBatchStream
+        getter schema : Columnar::Schema
+        @state = 0
+
+        def initialize(@schema : Columnar::Schema)
+        end
+
+        def next_message : StreamMessage
+          case @state
+          when 0
+            @state = 1
+            Columnar::RecordBatch.new(@schema, [] of Columnar::ColumnArray, 1, nil)
+          when 1
+            @state = 2
+            Watermark::MAX
+          else
+            @state = 3
+            EndOfStream.new
+          end
+        end
+
+        def close : Nil
+          @state = 3
+        end
+      end
     end
 
     # Streams in-memory `RecordBatch`es with zero-copy projection, optional
@@ -64,13 +150,19 @@ module Querious
       getter fetch : Int64?
       getter partitions : Int32
 
+      @full_schema : Columnar::Schema
+      @table_statistics : TableStatistics?
+
       def initialize(
         full_schema : Columnar::Schema,
         @batches : Array(Columnar::RecordBatch),
         @projection : Array(Int32)? = nil,
         @fetch : Int64? = nil,
         partitions : Int32 = 1,
+        table_statistics : TableStatistics? = nil,
       )
+        @full_schema = full_schema
+        @table_statistics = table_statistics
         @schema = if proj = @projection
                     full_schema.project(proj)
                   else
@@ -88,12 +180,39 @@ module Querious
         Boundedness::Bounded
       end
 
+      def statistics : TableStatistics?
+        if ts = @table_statistics
+          if f = @fetch
+            rc = ts.row_count.try { |r| Math.min(r, f) } || f
+            TableStatistics.new(rc, ts.total_byte_size, ts.column_statistics)
+          else
+            ts
+          end
+        else
+          total = @batches.sum(&.row_count.to_i64)
+          rc = @fetch ? Math.min(total, @fetch.not_nil!) : total
+          bytes = @batches.sum { |b| ColumnarSpillCodec.estimate_batch_bytes(b) }
+          TableStatistics.new(rc, bytes)
+        end
+      end
+
       def estimated_row_count : Int64?
         total = @batches.sum(&.row_count.to_i64)
         if f = @fetch
           Math.min(total, f)
         else
           total
+        end
+      end
+
+      def with_target_partitions(target_partitions : Int32) : ExecutionPlan
+        if @partitions == 1 && @fetch.nil? && @batches.size > 1 && target_partitions > 1
+          MemorySourceExec.new(
+            @full_schema, @batches, @projection, @fetch,
+            partitions: target_partitions, table_statistics: @table_statistics
+          )
+        else
+          self
         end
       end
 

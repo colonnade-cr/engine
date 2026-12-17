@@ -34,18 +34,20 @@ module Querious
     end
   end
 
-  # Logical SQL window function expression (`fn(...) OVER (PARTITION BY ... ORDER BY ...)`).
+  # Logical SQL window function expression (`fn(...) OVER (PARTITION BY ... ORDER BY ... [ROWS|RANGE ...])`).
   class WindowExpr < LogicalExpr
     getter func : WindowFunc
     getter args : Array(LogicalExpr)
     getter partition_by : Array(LogicalExpr)
     getter order_by : Array(SortExpr)
+    getter frame : SQL::SqlWindowFrame?
 
     def initialize(
       @func : WindowFunc,
       @args : Array(LogicalExpr) = [] of LogicalExpr,
       @partition_by : Array(LogicalExpr) = [] of LogicalExpr,
       @order_by : Array(SortExpr) = [] of SortExpr,
+      @frame : SQL::SqlWindowFrame? = nil,
     )
     end
 
@@ -66,7 +68,7 @@ module Querious
         idx += 1
         SortExpr.new(v, asc: @order_by[i].asc?, nulls_first: @order_by[i].nulls_first?)
       end
-      WindowExpr.new(@func, new_args, new_parts, new_orders)
+      WindowExpr.new(@func, new_args, new_parts, new_orders, @frame)
     end
 
     def data_type(schema : Columnar::Schema) : Columnar::DataType
@@ -100,7 +102,7 @@ module Querious
 
     def ==(other : LogicalExpr) : Bool
       other.is_a?(WindowExpr) && @func == other.func && @args == other.args &&
-        @partition_by == other.partition_by && @order_by == other.order_by
+        @partition_by == other.partition_by && @order_by == other.order_by && @frame == other.frame
     end
 
     def to_s(io : IO) : Nil
@@ -114,6 +116,9 @@ module Querious
       parts = [] of String
       parts << "PARTITION BY #{@partition_by.map(&.to_s).join(", ")}" unless @partition_by.empty?
       parts << "ORDER BY #{@order_by.map(&.to_s).join(", ")}" unless @order_by.empty?
+      if f = @frame
+        parts << f.to_s
+      end
       io << parts.join(' ') << ')'
     end
   end

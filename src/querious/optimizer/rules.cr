@@ -14,7 +14,7 @@ module Querious
         plan.transform_up do |node|
           case node
           when Plan::Filter
-            if node.input.is_a?(Plan::EmptyRelation)
+            if node.input.is_a?(Plan::EmptyRelation) && !node.input.as(Plan::EmptyRelation).produce_one_row?
               Plan::EmptyRelation.new(node.schema)
             else
               folded = fold_expr(node.predicate)
@@ -30,19 +30,19 @@ module Querious
               end
             end
           when Plan::Projection
-            if node.input.is_a?(Plan::EmptyRelation)
+            if node.input.is_a?(Plan::EmptyRelation) && !node.input.as(Plan::EmptyRelation).produce_one_row?
               Plan::EmptyRelation.new(node.schema)
             else
               Plan::Projection.new(node.input, node.exprs.map { |e| fold_expr(e) })
             end
           when Plan::Limit
-            if node.input.is_a?(Plan::EmptyRelation) || node.fetch == 0_i64
+            if (node.input.is_a?(Plan::EmptyRelation) && !node.input.as(Plan::EmptyRelation).produce_one_row?) || node.fetch == 0_i64
               Plan::EmptyRelation.new(node.schema)
             else
               node
             end
           when Plan::WatermarkAssign
-            if node.input.is_a?(Plan::EmptyRelation)
+            if node.input.is_a?(Plan::EmptyRelation) && !node.input.as(Plan::EmptyRelation).produce_one_row?
               Plan::EmptyRelation.new(node.schema)
             else
               node
@@ -284,6 +284,184 @@ module Querious
           else
             scan
           end
+        when Plan::Join
+          left_cols = input.left.schema.column_names.to_set
+          right_out_to_orig = {} of String => String
+          unless input.join_type.left_semi? || input.join_type.left_anti?
+            input.right.schema.fields.each_with_index do |rf, idx|
+              right_out_to_orig[input.right_output_names[idx]] = rf.name
+            end
+          end
+
+          can_push_left = input.join_type.inner? || input.join_type.left? || input.join_type.left_semi? || input.join_type.left_anti?
+          can_push_right = input.join_type.inner? || input.join_type.right?
+
+          left_preds = [] of LogicalExpr
+          right_preds = [] of LogicalExpr
+          remaining = [] of LogicalExpr
+
+          predicate.split_conjuncts.each do |conj|
+            cols = conj.referenced_columns
+            if !cols.empty? && can_push_left && cols.all? { |c| left_cols.includes?(c) }
+              left_preds << conj
+            elsif !cols.empty? && can_push_right && cols.all? { |c| right_out_to_orig.has_key?(c) }
+              rewritten = conj.transform_up do |e|
+                if e.is_a?(ColumnExpr) && (orig = right_out_to_orig[e.name]?)
+                  ColumnExpr.new(orig)
+                else
+                  e
+                end
+              end
+              right_preds << rewritten
+            else
+              remaining << conj
+            end
+          end
+
+          new_left = if lp = LogicalExpr.combine_conjuncts(left_preds)
+                       push_filter_into(input.left, lp)
+                     else
+                       input.left
+                     end
+          new_right = if rp = LogicalExpr.combine_conjuncts(right_preds)
+                        push_filter_into(input.right, rp)
+                      else
+                        input.right
+                      end
+          joined = Plan::Join.new(new_left, new_right, input.on, input.join_type, input.interval, input.right_suffix)
+          if rem = LogicalExpr.combine_conjuncts(remaining)
+            Plan::Filter.new(joined, rem)
+          else
+            joined
+          end
+        when Plan::CrossJoin
+          left_cols = input.left.schema.column_names.to_set
+          right_out_to_orig = {} of String => String
+          input.right.schema.fields.each_with_index do |rf, idx|
+            right_out_to_orig[input.right_output_names[idx]] = rf.name
+          end
+
+          left_preds = [] of LogicalExpr
+          right_preds = [] of LogicalExpr
+          remaining = [] of LogicalExpr
+
+          predicate.split_conjuncts.each do |conj|
+            cols = conj.referenced_columns
+            if !cols.empty? && cols.all? { |c| left_cols.includes?(c) }
+              left_preds << conj
+            elsif !cols.empty? && cols.all? { |c| right_out_to_orig.has_key?(c) }
+              rewritten = conj.transform_up do |e|
+                if e.is_a?(ColumnExpr) && (orig = right_out_to_orig[e.name]?)
+                  ColumnExpr.new(orig)
+                else
+                  e
+                end
+              end
+              right_preds << rewritten
+            else
+              remaining << conj
+            end
+          end
+
+          new_left = if lp = LogicalExpr.combine_conjuncts(left_preds)
+                       push_filter_into(input.left, lp)
+                     else
+                       input.left
+                     end
+          new_right = if rp = LogicalExpr.combine_conjuncts(right_preds)
+                        push_filter_into(input.right, rp)
+                      else
+                        input.right
+                      end
+          joined = Plan::CrossJoin.new(new_left, new_right, input.right_suffix)
+          if rem = LogicalExpr.combine_conjuncts(remaining)
+            Plan::Filter.new(joined, rem)
+          else
+            joined
+          end
+        when Plan::Aggregate
+          if input.window.nil? && input.emit_mode.final? && !input.group_exprs.empty?
+            group_map = {} of String => LogicalExpr
+            input.group_exprs.each do |ge|
+              if ge.is_a?(AliasExpr)
+                group_map[ge.name] = ge.expr
+              else
+                group_map[ge.output_name] = ge
+              end
+            end
+
+            pushable = [] of LogicalExpr
+            remaining = [] of LogicalExpr
+            predicate.split_conjuncts.each do |conj|
+              cols = conj.referenced_columns
+              if !cols.empty? && cols.all? { |c| group_map.has_key?(c) }
+                rewritten = conj.transform_up do |e|
+                  if e.is_a?(ColumnExpr) && (mapped = group_map[e.name]?)
+                    mapped
+                  else
+                    e
+                  end
+                end
+                pushable << rewritten
+              else
+                remaining << conj
+              end
+            end
+
+            new_input = if p = LogicalExpr.combine_conjuncts(pushable)
+                          push_filter_into(input.input, p)
+                        else
+                          input.input
+                        end
+            agg = Plan::Aggregate.new(new_input, input.group_exprs, input.aggr_exprs, input.window, input.emit_mode)
+            if rem = LogicalExpr.combine_conjuncts(remaining)
+              Plan::Filter.new(agg, rem)
+            else
+              agg
+            end
+          else
+            Plan::Filter.new(input, predicate)
+          end
+        when Plan::Window
+          # Push predicates referencing only PARTITION BY columns shared by all window expressions
+          common_parts : Set(String)? = nil
+          input.window_exprs.each do |we|
+            unwrapped = we.is_a?(AliasExpr) ? we.expr : we
+            if unwrapped.is_a?(WindowExpr)
+              pcols = Set(String).new
+              unwrapped.partition_by.each do |pb|
+                pcols << pb.name if pb.is_a?(ColumnExpr)
+              end
+              common_parts = common_parts ? (common_parts & pcols) : pcols
+            else
+              common_parts = Set(String).new
+            end
+          end
+
+          if cp = common_parts
+            unless cp.empty?
+              pushable = [] of LogicalExpr
+              remaining = [] of LogicalExpr
+              predicate.split_conjuncts.each do |conj|
+                cols = conj.referenced_columns
+                if !cols.empty? && cols.all? { |c| cp.includes?(c) }
+                  pushable << conj
+                else
+                  remaining << conj
+                end
+              end
+              if p = LogicalExpr.combine_conjuncts(pushable)
+                new_input = push_filter_into(input.input, p)
+                win = Plan::Window.new(new_input, input.window_exprs)
+                return (rem = LogicalExpr.combine_conjuncts(remaining)) ? Plan::Filter.new(win, rem) : win
+              end
+            end
+          end
+          Plan::Filter.new(input, predicate)
+        when Plan::Distinct
+          Plan::Distinct.new(push_filter_into(input.input, predicate))
+        when Plan::Sort
+          Plan::Sort.new(push_filter_into(input.input, predicate), input.exprs)
         when Plan::WatermarkAssign
           # Do NOT push filters below WatermarkAssign (preserves event-time watermark progress).
           Plan::Filter.new(input, predicate)
@@ -387,6 +565,39 @@ module Querious
             node.interval,
             node.right_suffix
           )
+        when Plan::CrossJoin
+          left_needed = Set(String).new
+          right_needed = Set(String).new
+          left_names = node.left.schema.column_names.to_set
+          node.left.schema.fields.each do |f|
+            left_needed << f.name if required.includes?(f.name)
+          end
+          node.right.schema.fields.each_with_index do |rf, idx|
+            out_name = node.right_output_names[idx]
+            if required.includes?(out_name)
+              right_needed << rf.name
+              left_needed << rf.name if out_name != rf.name && left_names.includes?(rf.name)
+            end
+          end
+          # Keep at least 1 column on each side if empty so row count is preserved
+          left_needed << node.left.schema[0].name if left_needed.empty? && node.left.schema.size > 0
+          right_needed << node.right.schema[0].name if right_needed.empty? && node.right.schema.size > 0
+          Plan::CrossJoin.new(prune(node.left, left_needed), prune(node.right, right_needed), node.right_suffix)
+        when Plan::Distinct
+          all_cols = node.input.schema.column_names.to_set
+          Plan::Distinct.new(prune(node.input, all_cols))
+        when Plan::Unnest
+          needed = required.dup
+          needed.delete(node.output_name)
+          needed << node.column_name
+          Plan::Unnest.new(prune(node.input, needed), node.column_name, node.output_name)
+        when Plan::SetOp
+          l_cols = node.left.schema.column_names.to_set
+          r_cols = node.right.schema.column_names.to_set
+          Plan::SetOp.new(prune(node.left, l_cols), prune(node.right, r_cols), node.kind, node.all?)
+        when Plan::SharedCte
+          all_cols = node.input.schema.column_names.to_set
+          Plan::SharedCte.new(node.name, prune(node.input, all_cols), node.cte_id, node.consumer_count)
         when Plan::TableScan
           needed = required.dup
           node.filters.each do |f|

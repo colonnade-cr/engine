@@ -1,4 +1,5 @@
 require "../common/stream_message"
+require "../execution/disk_manager"
 require "querious-columnar"
 
 module Querious
@@ -54,14 +55,36 @@ module Querious
     end
   end
 
+  # Per-session execution configuration (timeouts, cardinality guards, spill budget).
+  struct SessionConfig
+    getter query_timeout : Time::Span?
+    getter max_groups : Int64?
+    getter spill_memory_budget : Int64?
+    getter batch_size : Int32
+    getter target_partitions : Int32
+
+    def initialize(
+      @query_timeout : Time::Span? = nil,
+      @max_groups : Int64? = nil,
+      @spill_memory_budget : Int64? = nil,
+      @batch_size : Int32 = 8_192,
+      @target_partitions : Int32 = 1,
+    )
+      raise ArgumentError.new("target_partitions must be >= 1") if @target_partitions < 1
+    end
+  end
+
   # Runtime environment shared across a `Session` (off-GC memory pool,
-  # Crystal `Fiber::ExecutionContext`, default batch & channel sizing).
+  # Crystal `Fiber::ExecutionContext`, default batch & channel sizing,
+  # optional disk spill manager).
   class RuntimeEnv
     getter memory_pool : Columnar::MemoryPool
     getter execution_context : Fiber::ExecutionContext
     getter default_channel_capacity : Int32
     getter default_batch_size : Int32
     getter target_partitions : Int32
+    getter disk_manager : DiskManager?
+    getter spill_memory_budget : Int64?
 
     def initialize(
       @memory_pool : Columnar::MemoryPool = Columnar::MemoryPool.new,
@@ -69,8 +92,38 @@ module Querious
       @default_channel_capacity : Int32 = 4,
       @default_batch_size : Int32 = 8_192,
       @target_partitions : Int32 = 1,
+      @disk_manager : DiskManager? = nil,
+      @spill_memory_budget : Int64? = nil,
     )
       raise ArgumentError.new("target_partitions must be >= 1") if @target_partitions < 1
+    end
+
+    # Builds a multi-core `RuntimeEnv` sized to `System.cpu_count`, using
+    # `Fiber::ExecutionContext::Parallel` when compiled with `-Dexecution_context`.
+    def self.default_parallel(
+      memory_pool : Columnar::MemoryPool = Columnar::MemoryPool.new,
+      target_partitions : Int32? = nil,
+      disk_manager : DiskManager? = nil,
+      spill_memory_budget : Int64? = nil,
+      default_channel_capacity : Int32 = 4,
+      default_batch_size : Int32 = 8_192,
+    ) : RuntimeEnv
+      cpus = Math.max(1, System.cpu_count.to_i32)
+      parts = Math.max(1, target_partitions || cpus)
+      ctx = {% if flag?(:execution_context) %}
+              Fiber::ExecutionContext::Parallel.new("querious-parallel", maximum: parts)
+            {% else %}
+              Fiber::ExecutionContext.default
+            {% end %}
+      new(
+        memory_pool: memory_pool,
+        execution_context: ctx,
+        default_channel_capacity: default_channel_capacity,
+        default_batch_size: default_batch_size,
+        target_partitions: parts,
+        disk_manager: disk_manager,
+        spill_memory_budget: spill_memory_budget,
+      )
     end
   end
 
@@ -78,11 +131,23 @@ module Querious
   class TaskContext
     getter runtime_env : RuntimeEnv
     getter cancellation : CancellationToken
+    getter max_groups : Int64?
+    getter query_timeout : Time::Span?
+
+    @disk_manager : DiskManager?
+    @spill_memory_budget : Int64?
 
     def initialize(
       @runtime_env : RuntimeEnv = RuntimeEnv.new,
       @cancellation : CancellationToken = CancellationToken.new,
+      @max_groups : Int64? = nil,
+      @query_timeout : Time::Span? = nil,
+      @disk_manager : DiskManager? = nil,
+      @spill_memory_budget : Int64? = nil,
     )
+      if qt = @query_timeout
+        @cancellation.apply_timeout!(qt)
+      end
     end
 
     def memory_pool : Columnar::MemoryPool
@@ -101,12 +166,25 @@ module Querious
       @runtime_env.default_batch_size
     end
 
-    def cancel : Nil
-      @cancellation.cancel
+    def disk_manager : DiskManager?
+      @disk_manager || @runtime_env.disk_manager
+    end
+
+    def spill_memory_budget : Int64?
+      @spill_memory_budget || @runtime_env.spill_memory_budget
+    end
+
+    def cancel(reason : String? = nil) : Nil
+      @cancellation.cancel(reason)
     end
 
     def cancelled? : Bool
       @cancellation.cancelled?
+    end
+
+    @[AlwaysInline]
+    def check_cancelled! : Nil
+      @cancellation.check!
     end
   end
 
@@ -134,9 +212,25 @@ module Querious
       nil
     end
 
+    @override_statistics : TableStatistics? = nil
+
+    def override_statistics=(stats : TableStatistics?) : TableStatistics?
+      @override_statistics = stats
+    end
+
+    # Optional table/operator statistics for cost-based optimization.
+    def statistics : TableStatistics?
+      @override_statistics
+    end
+
     # Estimated output cardinality used by physical optimizer rules (e.g. join build-side selection).
     def estimated_row_count : Int64?
-      nil
+      statistics.try(&.row_count)
+    end
+
+    # Hook for leaf scan operators to shard themselves across `target_partitions`.
+    def with_target_partitions(target_partitions : Int32) : ExecutionPlan
+      self
     end
 
     def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan

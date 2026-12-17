@@ -5,10 +5,13 @@ require "../catalog/catalog"
 require "../catalog/tables"
 require "../physical_plan/sources"
 require "../physical_plan/operators"
+require "../physical_plan/set_ops"
+require "../physical_plan/unnest"
 require "../physical_plan/hash_aggregate"
 require "../physical_plan/hash_join"
 require "../physical_plan/symmetric_hash_join"
 require "../physical_plan/sort"
+require "../physical_plan/external_sort"
 require "../physical_plan/window"
 require "../physical_plan/repartition"
 require "../physical_optimizer/physical_optimizer"
@@ -24,57 +27,98 @@ module Querious
     def initialize(@compact_threshold : Float64 = 0.25)
     end
 
-    def create_physical_plan(plan : LogicalPlan) : ExecutionPlan
+    def create_physical_plan(
+      plan : LogicalPlan,
+      runtime_env : RuntimeEnv? = nil,
+      config : SessionConfig? = nil,
+    ) : ExecutionPlan
       case plan
       when Plan::EmptyRelation
-        Physical::EmptyExec.new(plan.schema)
+        if plan.produce_one_row?
+          Physical::SingleRowExec.new(plan.schema)
+        else
+          Physical::EmptyExec.new(plan.schema)
+        end
       when Plan::ExplainPlan
         Physical::ExplainExec.new(plan.schema, plan.rows)
       when Plan::TableScan
-        plan.provider.scan(plan.projection, plan.filters, plan.fetch)
+        exec = plan.provider.scan(plan.projection, plan.filters, plan.fetch)
+        if exec.statistics.nil? && (stats = plan.provider.statistics)
+          exec.override_statistics = stats
+        end
+        exec
       when Plan::Filter
-        build_filter(plan)
+        build_filter(plan, runtime_env, config)
       when Plan::Projection
-        build_projection(plan)
+        build_projection(plan, runtime_env, config)
       when Plan::Limit
-        Physical::LimitExec.new(create_physical_plan(plan.input), plan.skip, plan.fetch)
+        Physical::LimitExec.new(create_physical_plan(plan.input, runtime_env, config), plan.skip, plan.fetch)
       when Plan::WatermarkAssign
-        build_watermark(plan)
+        build_watermark(plan, runtime_env, config)
       when Plan::Aggregate
-        build_aggregate(plan)
+        build_aggregate(plan, runtime_env, config)
       when Plan::Join
-        build_join(plan)
+        build_join(plan, runtime_env, config)
+      when Plan::CrossJoin
+        left_exec = create_physical_plan(plan.left, runtime_env, config)
+        right_exec = create_physical_plan(plan.right, runtime_env, config)
+        Physical::CrossJoinExec.new(left_exec, right_exec, plan.schema)
+      when Plan::Distinct
+        build_distinct(plan, runtime_env, config)
+      when Plan::SetOp
+        left_exec = create_physical_plan(plan.left, runtime_env, config)
+        right_exec = create_physical_plan(plan.right, runtime_env, config)
+        Physical::SetOpExec.create(left_exec, right_exec, plan.kind, plan.schema, all: plan.all?)
+      when Plan::Unnest
+        input_exec = create_physical_plan(plan.input, runtime_env, config)
+        col_idx = input_exec.schema.index_of(plan.column_name)
+        Physical::UnnestExec.new(input_exec, col_idx, plan.output_name)
+      when Plan::SharedCte
+        input_exec = create_physical_plan(plan.input, runtime_env, config)
+        Physical::SharedCteExec.new(plan.name, input_exec, plan.cte_id, plan.consumer_count)
       when Plan::Sort
-        build_sort(plan)
+        build_sort(plan, runtime_env, config)
       when Plan::Window
-        build_window(plan)
+        build_window(plan, runtime_env, config)
       else
         raise UnsupportedError.new("PhysicalPlanner does not support #{plan.class}")
       end
     end
 
-    private def build_filter(plan : Plan::Filter) : ExecutionPlan
-      input_exec = create_physical_plan(plan.input)
+    private def build_filter(plan : Plan::Filter, runtime_env : RuntimeEnv?, config : SessionConfig?) : ExecutionPlan
+      input_exec = create_physical_plan(plan.input, runtime_env, config)
       pred = PhysicalExprCompiler.compile(plan.predicate, input_exec.schema)
       Physical::FilterExec.new(input_exec, pred, @compact_threshold)
     end
 
-    private def build_projection(plan : Plan::Projection) : ExecutionPlan
-      input_exec = create_physical_plan(plan.input)
+    private def build_projection(plan : Plan::Projection, runtime_env : RuntimeEnv?, config : SessionConfig?) : ExecutionPlan
+      input_exec = create_physical_plan(plan.input, runtime_env, config)
       in_schema = input_exec.schema
       exprs = Array(PhysicalExpr).new(plan.exprs.size)
       plan.exprs.each { |e| exprs << PhysicalExprCompiler.compile(e, in_schema) }
       Physical::ProjectionExec.new(input_exec, exprs, plan.schema)
     end
 
-    private def build_watermark(plan : Plan::WatermarkAssign) : ExecutionPlan
-      input_exec = create_physical_plan(plan.input)
+    private def build_watermark(plan : Plan::WatermarkAssign, runtime_env : RuntimeEnv?, config : SessionConfig?) : ExecutionPlan
+      input_exec = create_physical_plan(plan.input, runtime_env, config)
       col_idx = input_exec.schema.index_of(plan.column)
       Physical::WatermarkExec.new(input_exec, plan.column, col_idx, plan.max_out_of_orderness_ns)
     end
 
-    private def build_aggregate(plan : Plan::Aggregate) : ExecutionPlan
-      input_exec = create_physical_plan(plan.input)
+    private def build_distinct(plan : Plan::Distinct, runtime_env : RuntimeEnv?, config : SessionConfig?) : ExecutionPlan
+      input_exec = create_physical_plan(plan.input, runtime_env, config)
+      in_schema = input_exec.schema
+      group_exprs = Array(PhysicalExpr).new(in_schema.size) do |i|
+        f = in_schema[i]
+        PhysicalColumn.new(f.name, i, f.data_type, f.nullable?).as(PhysicalExpr)
+      end
+      Physical::HashAggregateExec.new(
+        input_exec, group_exprs, [] of Physical::PhysicalAggregateSpec, plan.schema
+      )
+    end
+
+    private def build_aggregate(plan : Plan::Aggregate, runtime_env : RuntimeEnv?, config : SessionConfig?) : ExecutionPlan
+      input_exec = create_physical_plan(plan.input, runtime_env, config)
       in_schema = input_exec.schema
       group_exprs = Array(PhysicalExpr).new(plan.group_exprs.size)
       plan.group_exprs.each do |g|
@@ -89,16 +133,18 @@ module Querious
                    else
                      nil
                    end
-        aggr_specs << Physical::PhysicalAggregateSpec.new(unwrapped.func, arg_phys, a.output_name, quantile: unwrapped.quantile)
+        aggr_specs << Physical::PhysicalAggregateSpec.new(
+          unwrapped.func, arg_phys, a.output_name, quantile: unwrapped.quantile, delimiter: unwrapped.delimiter
+        )
       end
       Physical::HashAggregateExec.new(
         input_exec, group_exprs, aggr_specs, plan.schema, plan.window, Physical::AggregateMode::Single, plan.emit_mode
       )
     end
 
-    private def build_join(plan : Plan::Join) : ExecutionPlan
-      left_exec = create_physical_plan(plan.left)
-      right_exec = create_physical_plan(plan.right)
+    private def build_join(plan : Plan::Join, runtime_env : RuntimeEnv?, config : SessionConfig?) : ExecutionPlan
+      left_exec = create_physical_plan(plan.left, runtime_env, config)
+      right_exec = create_physical_plan(plan.right, runtime_env, config)
       left_keys = plan.on.map { |lk, _| left_exec.schema.index_of(lk) }
       right_keys = plan.on.map { |_, rk| right_exec.schema.index_of(rk) }
 
@@ -116,8 +162,8 @@ module Querious
       end
     end
 
-    private def build_sort(plan : Plan::Sort) : ExecutionPlan
-      input_exec = create_physical_plan(plan.input)
+    private def build_sort(plan : Plan::Sort, runtime_env : RuntimeEnv?, config : SessionConfig?) : ExecutionPlan
+      input_exec = create_physical_plan(plan.input, runtime_env, config)
       in_schema = input_exec.schema
       sort_exprs = Array(Physical::PhysicalSortExpr).new(plan.exprs.size)
       plan.exprs.each do |se|
@@ -127,11 +173,19 @@ module Querious
           nulls_first: se.nulls_first?
         )
       end
-      Physical::SortExec.new(input_exec, sort_exprs)
+
+      dm = runtime_env.try(&.disk_manager)
+      budget = config.try(&.spill_memory_budget) || runtime_env.try(&.spill_memory_budget)
+      if dm && budget
+        batch_sz = config.try(&.batch_size) || runtime_env.try(&.default_batch_size) || 8_192
+        Physical::ExternalSortExec.new(input_exec, sort_exprs, dm, budget, batch_sz)
+      else
+        Physical::SortExec.new(input_exec, sort_exprs)
+      end
     end
 
-    private def build_window(plan : Plan::Window) : ExecutionPlan
-      input_exec = create_physical_plan(plan.input)
+    private def build_window(plan : Plan::Window, runtime_env : RuntimeEnv?, config : SessionConfig?) : ExecutionPlan
+      input_exec = create_physical_plan(plan.input, runtime_env, config)
       in_schema = input_exec.schema
       specs = Array(Physical::PhysicalWindowSpec).new(plan.window_exprs.size)
 
@@ -157,7 +211,8 @@ module Querious
           parts,
           orders,
           we.output_name,
-          we.data_type(in_schema)
+          we.data_type(in_schema),
+          frame: unwrapped.frame
         )
       end
 
@@ -176,7 +231,9 @@ module Querious
     getter default_catalog_name : String
     getter default_schema_name : String
     property dialect : SQL::SqlDialect
+    property config : SessionConfig
 
+    @mutex = Mutex.new
     @catalogs : Hash(String, CatalogProvider)
     @udfs : Hash(String, ScalarUDF)
 
@@ -189,6 +246,7 @@ module Querious
       @default_catalog_name : String = "querious",
       @default_schema_name : String = "public",
       @dialect : SQL::SqlDialect = SQL::StreamingDialect.new,
+      @config : SessionConfig = SessionConfig.new,
     )
       @catalogs = {} of String => CatalogProvider
       @catalogs[@default_catalog_name] = MemoryCatalogProvider.new(@default_schema_name)
@@ -200,15 +258,15 @@ module Querious
     end
 
     def default_catalog : CatalogProvider
-      @catalogs[@default_catalog_name]
+      @mutex.synchronize { @catalogs[@default_catalog_name] }
     end
 
     def register_catalog(name : String, provider : CatalogProvider) : Nil
-      @catalogs[name] = provider
+      @mutex.synchronize { @catalogs[name] = provider }
     end
 
     def catalog?(name : String) : CatalogProvider?
-      @catalogs[name]?
+      @mutex.synchronize { @catalogs[name]? }
     end
 
     def register_schema(name : String, provider : SchemaProvider = MemorySchemaProvider.new) : SchemaProvider
@@ -220,7 +278,7 @@ module Querious
       ref = TableReference.parse(name)
       cat_name = ref.catalog || @default_catalog_name
       sch_name = ref.schema || @default_schema_name
-      cat = @catalogs[cat_name]? || raise SchemaError.new("Catalog #{cat_name.inspect} not found")
+      cat = catalog?(cat_name) || raise SchemaError.new("Catalog #{cat_name.inspect} not found")
       sch = cat.schema?(sch_name) || raise SchemaError.new("Schema #{sch_name.inspect} not found in catalog #{cat_name.inspect}")
       sch.register_table(ref.table, provider)
     end
@@ -228,7 +286,7 @@ module Querious
     def resolve_table(ref : TableReference) : TableProvider
       cat_name = ref.catalog || @default_catalog_name
       sch_name = ref.schema || @default_schema_name
-      cat = @catalogs[cat_name]? || raise SchemaError.new("Catalog #{cat_name.inspect} not found")
+      cat = catalog?(cat_name) || raise SchemaError.new("Catalog #{cat_name.inspect} not found")
       sch = cat.schema?(sch_name) || raise SchemaError.new("Schema #{sch_name.inspect} not found in catalog #{cat_name.inspect}")
       sch.table?(ref.table) || raise SchemaError.new("Table #{ref} not found")
     end
@@ -299,7 +357,7 @@ module Querious
     end
 
     def register_udf(udf : ScalarUDF) : Nil
-      @udfs[udf.name.downcase] = udf
+      @mutex.synchronize { @udfs[udf.name.downcase] = udf }
     end
 
     def register_udf(
@@ -314,7 +372,7 @@ module Querious
     end
 
     def udf?(name : String) : ScalarUDF?
-      @udfs[name.downcase]?
+      @mutex.synchronize { @udfs[name.downcase]? }
     end
 
     def table(name : String) : LogicalPlanBuilder
@@ -339,8 +397,9 @@ module Querious
     end
 
     def create_physical_plan(plan : LogicalPlan) : ExecutionPlan
-      raw_phys = @planner.create_physical_plan(optimize(plan))
-      cfg = PhysicalOptimizerConfig.new(target_partitions: @runtime_env.target_partitions)
+      raw_phys = @planner.create_physical_plan(optimize(plan), @runtime_env, @config)
+      target_parts = Math.max(@runtime_env.target_partitions, @config.target_partitions)
+      cfg = PhysicalOptimizerConfig.new(target_partitions: target_parts)
       @physical_optimizer.optimize(raw_phys, cfg)
     end
 
@@ -356,7 +415,14 @@ module Querious
       if phys.output_partitions > 1
         phys = Physical::CoalescePartitionsExec.new(phys)
       end
-      ctx = TaskContext.new(@runtime_env, cancellation)
+      ctx = TaskContext.new(
+        @runtime_env,
+        cancellation,
+        max_groups: @config.max_groups,
+        query_timeout: @config.query_timeout,
+        disk_manager: @runtime_env.disk_manager,
+        spill_memory_budget: @config.spill_memory_budget || @runtime_env.spill_memory_budget,
+      )
       phys.execute(0, ctx)
     end
 

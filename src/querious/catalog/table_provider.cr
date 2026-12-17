@@ -16,6 +16,41 @@ module Querious
     Exact
   end
 
+  # Per-column statistics for cost-based optimization (CBO).
+  struct ColumnStatistics
+    getter min_value : ScalarValue?
+    getter max_value : ScalarValue?
+    getter null_count : Int64?
+    getter distinct_count : Int64?
+
+    def initialize(
+      @min_value : ScalarValue? = nil,
+      @max_value : ScalarValue? = nil,
+      @null_count : Int64? = nil,
+      @distinct_count : Int64? = nil,
+    )
+    end
+  end
+
+  # Table-level & per-column statistics used by CBO rules (join build-side,
+  # join ordering, selectivity estimation).
+  struct TableStatistics
+    getter row_count : Int64?
+    getter total_byte_size : Int64?
+    getter column_statistics : Hash(String, ColumnStatistics)
+
+    def initialize(
+      @row_count : Int64? = nil,
+      @total_byte_size : Int64? = nil,
+      @column_statistics : Hash(String, ColumnStatistics) = {} of String => ColumnStatistics,
+    )
+    end
+
+    def column(name : String) : ColumnStatistics?
+      @column_statistics[name]?
+    end
+  end
+
   # Extensible data source contract (Crystal equivalent of DataFusion's `TableProvider`).
   # Implement this module to plug in in-memory tables, streaming channels,
   # Kafka/NATS topics, Parquet datasets, or custom storage engines.
@@ -24,6 +59,11 @@ module Querious
 
     def boundedness : Boundedness
       Boundedness::Bounded
+    end
+
+    # Optional table & column statistics for cost-based optimization.
+    def statistics : TableStatistics?
+      nil
     end
 
     # Reports filter pushdown support for each candidate conjunct.

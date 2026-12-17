@@ -9,6 +9,61 @@ module Querious
 
     MAGIC = 0x5153_504C_u32 # "QSPL"
 
+    # Accurate memory-size estimator for a `RecordBatch`, accounting for
+    # actual string outline buffers, nested `ListArray` / `StructArray` / `DictionaryArray`,
+    # and validity bitmaps.
+    def estimate_batch_bytes(batch : Columnar::RecordBatch) : Int64
+      total = 0_i64
+      rows = batch.row_count
+      batch.columns.each do |col|
+        total += estimate_column_bytes(col, rows)
+      end
+      total
+    end
+
+    def estimate_column_bytes(col : Columnar::ColumnArray, rows : Int32) : Int64
+      return 0_i64 if rows <= 0
+      bytes = 0_i64
+      bytes += Columnar::ValidityBitmap.words_for_bits(rows).to_i64 * 8 if col.validity
+      case col
+      when Columnar::ConstantArray
+        bytes += estimate_column_bytes(col.value, 1)
+      when Columnar::Utf8ViewArray
+        bytes += rows.to_i64 * 16_i64
+        # Account for actual string buffer bytes (sum of outline bytes or data buffers)
+        if col.data_buffers.size > 0
+          buf_total = 0_i64
+          col.data_buffers.each { |b| buf_total += b.byte_length.to_i64 }
+          # When batch is sliced, cap estimate to actual referenced outline bytes if smaller
+          if rows < col.length
+            str_bytes = 0_i64
+            rows.times do |i|
+              next if col.null?(i)
+              sz = col.raw_bytes(i).size
+              str_bytes += sz if sz > Columnar::StringView::INLINE_MAX_LEN
+            end
+            bytes += Math.min(buf_total, str_bytes)
+          else
+            bytes += buf_total
+          end
+        end
+      when Columnar::BooleanArray
+        bytes += Columnar::ValidityBitmap.words_for_bits(rows).to_i64 * 8
+      when Columnar::ListArray
+        bytes += (rows.to_i64 + 1_i64) * sizeof(Int32)
+        bytes += estimate_column_bytes(col.values, col.values.length)
+      when Columnar::StructArray
+        col.children.each { |c| bytes += estimate_column_bytes(c, rows) }
+      when Columnar::DictionaryArray
+        bytes += rows.to_i64 * sizeof(Int32)
+        bytes += estimate_column_bytes(col.values, col.values.length)
+      else
+        bw = col.data_type.primitive_byte_width || 8
+        bytes += rows.to_i64 * bw
+      end
+      bytes
+    end
+
     def write_batch(io : IO, raw_batch : Columnar::RecordBatch, pool : Columnar::MemoryPool) : Int64
       batch = raw_batch.filtered? ? Columnar::Kernels.compact(raw_batch, pool) : raw_batch.retain
       start_pos = io.pos
@@ -88,6 +143,20 @@ module Querious
     end
 
     private def write_column(io : IO, col : Columnar::ColumnArray, row_count : Int32) : Nil
+      if col.is_a?(Columnar::ConstantArray)
+        sel = Columnar::SelectionVector.from_indices(Array(UInt32).new(row_count, 0_u32))
+        begin
+          dense = Columnar::Kernels.take(col.value, sel)
+          begin
+            write_column(io, dense, row_count)
+          ensure
+            dense.release
+          end
+        ensure
+          sel.release
+        end
+        return
+      end
       write_validity(io, col.validity, row_count)
       case col
       when Columnar::Int8Array    then write_primitive(io, col, row_count)
@@ -119,6 +188,52 @@ module Querious
             io.write(bytes) if bytes.size > 0
           end
         end
+      when Columnar::ListArray
+        # Write per-row list lengths, then write flattened child values slice
+        total_elems = 0_i32
+        row_count.times do |i|
+          if col.null?(i)
+            io.write_bytes(0_i32, IO::ByteFormat::LittleEndian)
+          else
+            s, e = col.value_range(i)
+            cnt = e - s
+            io.write_bytes(cnt, IO::ByteFormat::LittleEndian)
+            total_elems += cnt
+          end
+        end
+        io.write_bytes(total_elems, IO::ByteFormat::LittleEndian)
+        if total_elems > 0
+          # Gather exact referenced child elements (respects non-zero list offsets / slicing)
+          elem_indices = Array(UInt32).new(total_elems)
+          row_count.times do |i|
+            next if col.null?(i)
+            s, e = col.value_range(i)
+            k = s
+            while k < e
+              elem_indices << k.to_u32
+              k += 1
+            end
+          end
+          sel = Columnar::SelectionVector.from_indices(elem_indices)
+          begin
+            flat_vals = Columnar::Kernels.take(col.values, sel)
+            begin
+              write_column(io, flat_vals, total_elems)
+            ensure
+              flat_vals.release
+            end
+          ensure
+            sel.release
+          end
+        end
+      when Columnar::StructArray
+        col.children.each do |child|
+          write_column(io, child, row_count)
+        end
+      when Columnar::DictionaryArray
+        write_column(io, col.keys, row_count)
+        io.write_bytes(col.values.length, IO::ByteFormat::LittleEndian)
+        write_column(io, col.values, col.values.length)
       else
         raise UnsupportedError.new("ColumnarSpillCodec cannot write #{col.class}")
       end
@@ -183,12 +298,89 @@ module Querious
             builder.release
             raise ex
           end
+        when .list?
+          elem_dt = dt.list_element_type
+          lb = Columnar::ListArrayBuilder.new(row_count, pool: pool)
+          begin
+            row_count.times do |i|
+              cnt = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
+              if validity && validity.null?(i)
+                lb.append_null
+              else
+                lb.append_list(cnt)
+              end
+            end
+            total_elems = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
+            vals = if total_elems > 0
+                     read_column(io, elem_dt, total_elems, pool)
+                   else
+                     empty_column_for(elem_dt, pool)
+                   end
+            validity.try(&.release)
+            begin
+              lb.finish(vals, dt)
+            rescue ex
+              vals.release
+              raise ex
+            end
+          rescue ex
+            lb.release
+            raise ex
+          end
+        when .struct?
+          sfields = dt.struct_fields
+          names = sfields.map(&.[0])
+          children = Array(Columnar::ColumnArray).new(sfields.size)
+          begin
+            sfields.each do |_, cdt|
+              children << read_column(io, cdt, row_count, pool)
+            end
+            Columnar::StructArray.new(names, children, row_count, validity, dt)
+          rescue ex
+            children.each(&.release)
+            raise ex
+          end
+        when .dictionary?
+          keys = read_column(io, Columnar::DataType.int32, row_count, pool).as(Columnar::Int32Array)
+          begin
+            dict_len = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
+            vals = read_column(io, dt.dict_value_type, dict_len, pool)
+            begin
+              Columnar::DictionaryArray.new(keys, vals, validity, dt)
+            rescue ex
+              vals.release
+              raise ex
+            end
+          rescue ex
+            keys.release
+            raise ex
+          end
         else
           raise UnsupportedError.new("ColumnarSpillCodec cannot read #{dt}")
         end
       rescue ex
         validity.try(&.release)
         raise ex
+      end
+    end
+
+    private def empty_column_for(dt : Columnar::DataType, pool : Columnar::MemoryPool) : Columnar::ColumnArray
+      case dt.kind
+      when .int8?  then Columnar::Int8Array.from_values([] of Int8, pool: pool)
+      when .int16? then Columnar::Int16Array.from_values([] of Int16, pool: pool)
+      when .int32?, .date32?
+        Columnar::Int32Array.from_values([] of Int32, pool: pool, data_type: dt)
+      when .int64?, .timestamp?, .duration?
+        Columnar::Int64Array.from_values([] of Int64, pool: pool, data_type: dt)
+      when .uint8?     then Columnar::UInt8Array.from_values([] of UInt8, pool: pool)
+      when .uint16?    then Columnar::UInt16Array.from_values([] of UInt16, pool: pool)
+      when .uint32?    then Columnar::UInt32Array.from_values([] of UInt32, pool: pool)
+      when .uint64?    then Columnar::UInt64Array.from_values([] of UInt64, pool: pool)
+      when .float32?   then Columnar::Float32Array.from_values([] of Float32, pool: pool)
+      when .float64?   then Columnar::Float64Array.from_values([] of Float64, pool: pool)
+      when .boolean?   then Columnar::BooleanArray.from_values([] of Bool, pool: pool)
+      when .utf8_view? then Columnar::Utf8ViewArray.from_values([] of String, pool: pool)
+      else                  raise UnsupportedError.new("Cannot construct empty column for #{dt}")
       end
     end
 
@@ -218,6 +410,54 @@ module Querious
     getter row_count : Int64
 
     def initialize(@path : String, @bytes_written : Int64, @row_count : Int64)
+    end
+  end
+
+  # Streaming incremental spill reader that reads one `RecordBatch` at a time
+  # from a `SpillFile` on the `DiskManager`'s isolated I/O context without ever
+  # loading the full spill file into RAM simultaneously.
+  class SpillReader
+    @disk : DiskManager
+    @spill : SpillFile
+    @schema : Columnar::Schema
+    @pool : Columnar::MemoryPool
+    @file : File? = nil
+    @closed = false
+    @eof = false
+
+    def initialize(@disk : DiskManager, @spill : SpillFile, @schema : Columnar::Schema, @pool : Columnar::MemoryPool)
+    end
+
+    # Reads and returns the next `RecordBatch` from the spill file, or `nil` at EOF.
+    def next_batch : Columnar::RecordBatch?
+      return nil if @closed || @eof
+
+      batch = @disk.run_on_io_internal do
+        file = @file ||= File.open(@spill.path, "rb")
+        ColumnarSpillCodec.read_batch(file, @schema, @pool)
+      end
+
+      if batch.nil?
+        @eof = true
+        close
+      end
+      batch
+    end
+
+    def close : Nil
+      return if @closed
+      @closed = true
+      if f = @file
+        @file = nil
+        begin
+          @disk.run_on_io_internal do
+            f.close unless f.closed?
+            nil
+          end
+        rescue Channel::ClosedError
+          f.close unless f.closed?
+        end
+      end
     end
   end
 
@@ -287,6 +527,19 @@ module Querious
       @spill_files_created.add(1_i64)
       @active_spill_files.add(1_i64)
       result
+    end
+
+    # Opens a streaming `SpillReader` that reads one `RecordBatch` at a time from `spill`.
+    def open_spill_reader(
+      spill : SpillFile,
+      schema : Columnar::Schema,
+      pool : Columnar::MemoryPool,
+    ) : SpillReader
+      SpillReader.new(self, spill, schema, pool)
+    end
+
+    protected def run_on_io_internal(&block : -> T) : T forall T
+      run_on_io(&block)
     end
 
     # Reads all batches back from a `SpillFile` on the isolated I/O context.

@@ -9,11 +9,22 @@ module Querious
     getter schema : Columnar::Schema
     getter batches : Array(Columnar::RecordBatch)
 
-    def initialize(@schema : Columnar::Schema, @batches : Array(Columnar::RecordBatch))
+    @cached_stats : TableStatistics? = nil
+
+    def initialize(
+      @schema : Columnar::Schema,
+      @batches : Array(Columnar::RecordBatch),
+      stats : TableStatistics? = nil,
+    )
+      @cached_stats = stats
     end
 
     def boundedness : Boundedness
       Boundedness::Bounded
+    end
+
+    def statistics : TableStatistics?
+      @cached_stats ||= compute_statistics
     end
 
     def scan(
@@ -21,11 +32,106 @@ module Querious
       filters : Array(LogicalExpr),
       fetch : Int64?,
     ) : ExecutionPlan
-      Physical::MemorySourceExec.new(@schema, @batches, projection, fetch)
+      Physical::MemorySourceExec.new(@schema, @batches, projection, fetch, table_statistics: statistics)
     end
 
     def release : Nil
       @batches.each(&.release)
+    end
+
+    private def compute_statistics : TableStatistics
+      total_rows = 0_i64
+      total_bytes = 0_i64
+      @batches.each do |b|
+        total_rows += b.row_count.to_i64
+        total_bytes += ColumnarSpillCodec.estimate_batch_bytes(b)
+      end
+
+      col_stats = {} of String => ColumnStatistics
+      @schema.fields.each_with_index do |field, col_idx|
+        nulls = 0_i64
+        min_v : ScalarValue? = nil
+        max_v : ScalarValue? = nil
+        distinct_set = Set(String).new
+        track_distinct = total_rows <= 10_000_i64
+
+        @batches.each do |b|
+          col = b[col_idx]
+          sel = b.selection
+          b.row_count.times do |r|
+            pr = sel ? sel[r].to_i32 : r
+            if col.null?(pr)
+              nulls += 1_i64
+              next
+            end
+            case col
+            when Columnar::Int64Array
+              v = col.raw_value(pr)
+              distinct_set << v.to_s if track_distinct
+              if min_v.nil? || v < min_v.value.as(Int64)
+                min_v = ScalarValue.new(field.data_type, v)
+              end
+              if max_v.nil? || v > max_v.value.as(Int64)
+                max_v = ScalarValue.new(field.data_type, v)
+              end
+            when Columnar::Int32Array
+              v = col.raw_value(pr)
+              distinct_set << v.to_s if track_distinct
+              if min_v.nil? || v < min_v.value.as(Int32)
+                min_v = ScalarValue.new(field.data_type, v)
+              end
+              if max_v.nil? || v > max_v.value.as(Int32)
+                max_v = ScalarValue.new(field.data_type, v)
+              end
+            when Columnar::Float64Array
+              v = col.raw_value(pr)
+              next if v.nan?
+              distinct_set << v.to_s if track_distinct
+              if min_v.nil? || v < min_v.value.as(Float64)
+                min_v = ScalarValue.from(v)
+              end
+              if max_v.nil? || v > max_v.value.as(Float64)
+                max_v = ScalarValue.from(v)
+              end
+            when Columnar::Float32Array
+              v = col.raw_value(pr)
+              next if v.nan?
+              distinct_set << v.to_s if track_distinct
+              if min_v.nil? || v < min_v.value.as(Float32)
+                min_v = ScalarValue.from(v)
+              end
+              if max_v.nil? || v > max_v.value.as(Float32)
+                max_v = ScalarValue.from(v)
+              end
+            when Columnar::Utf8ViewArray
+              s = String.new(col.raw_bytes(pr))
+              distinct_set << s if track_distinct
+              if min_v.nil? || s < min_v.value.as(String)
+                min_v = ScalarValue.from(s)
+              end
+              if max_v.nil? || s > max_v.value.as(String)
+                max_v = ScalarValue.from(s)
+              end
+            when Columnar::BooleanArray
+              v = col.raw_value(pr)
+              distinct_set << (v ? "t" : "f") if track_distinct
+            end
+          end
+        end
+
+        col_stats[field.name] = ColumnStatistics.new(
+          min_value: min_v,
+          max_value: max_v,
+          null_count: nulls,
+          distinct_count: track_distinct ? distinct_set.size.to_i64 : nil,
+        )
+      end
+
+      TableStatistics.new(
+        row_count: total_rows,
+        total_byte_size: total_bytes,
+        column_statistics: col_stats,
+      )
     end
   end
 

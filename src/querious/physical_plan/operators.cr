@@ -31,8 +31,100 @@ module Querious
         @input.output_partitioning
       end
 
+      def statistics : TableStatistics?
+        in_stats = @input.statistics
+        return nil unless in_stats
+        rc = in_stats.row_count
+        return in_stats unless rc
+        sel = estimate_selectivity(@predicate, in_stats)
+        est_rows = rc == 0_i64 ? 0_i64 : Math.max(1_i64, (rc.to_f64 * sel).round.to_i64)
+        est_bytes = in_stats.total_byte_size.try { |b| (b.to_f64 * sel).round.to_i64 }
+        TableStatistics.new(est_rows, est_bytes, in_stats.column_statistics)
+      end
+
       def estimated_row_count : Int64?
+        if st = statistics
+          return st.row_count if st.row_count
+        end
         @input.estimated_row_count.try { |n| n > 0 ? Math.max(1_i64, n // 2) : 0_i64 }
+      end
+
+      private def estimate_selectivity(expr : PhysicalExpr, stats : TableStatistics) : Float64
+        case expr
+        when PhysicalBinary
+          if expr.op.and?
+            return estimate_selectivity(expr.left, stats) * estimate_selectivity(expr.right, stats)
+          elsif expr.op.or?
+            p1 = estimate_selectivity(expr.left, stats)
+            p2 = estimate_selectivity(expr.right, stats)
+            return p1 + p2 - p1 * p2
+          elsif expr.op.eq? || expr.op.neq?
+            col, lit = extract_col_lit(expr)
+            if col && lit && (cs = stats.column(col.name))
+              if ndv = cs.distinct_count
+                if ndv > 0
+                  eq_sel = 1.0 / ndv.to_f64
+                  return expr.op.eq? ? eq_sel : Math.max(0.0, 1.0 - eq_sel)
+                end
+              end
+            end
+            return expr.op.eq? ? 0.1 : 0.9
+          elsif expr.op.lt? || expr.op.lte? || expr.op.gt? || expr.op.gte?
+            col, lit = extract_col_lit(expr)
+            if col && lit && (cs = stats.column(col.name))
+              if (min_v = cs.min_value) && (max_v = cs.max_value)
+                lo = scalar_to_f64?(min_v)
+                hi = scalar_to_f64?(max_v)
+                v = scalar_to_f64?(lit.value)
+                if lo && hi && v
+                  if hi == lo
+                    return 0.5
+                  end
+                  frac = ((v - lo) / (hi - lo)).clamp(0.0, 1.0)
+                  flipped = !expr.left.is_a?(PhysicalColumn)
+                  is_less = flipped ? (expr.op.gt? || expr.op.gte?) : (expr.op.lt? || expr.op.lte?)
+                  return (is_less ? frac : (1.0 - frac)).clamp(0.01, 1.0)
+                end
+              end
+            end
+            return 0.33
+          end
+        when PhysicalIsNull
+          if col = expr.expr.as?(PhysicalColumn)
+            if (cs = stats.column(col.name)) && (nc = cs.null_count) && (rc = stats.row_count) && rc > 0
+              null_frac = (nc.to_f64 / rc.to_f64).clamp(0.0, 1.0)
+              return expr.negated? ? (1.0 - null_frac) : null_frac
+            end
+          end
+          return expr.negated? ? 0.9 : 0.1
+        when PhysicalInList
+          if col = expr.expr.as?(PhysicalColumn)
+            if (cs = stats.column(col.name)) && (ndv = cs.distinct_count) && ndv > 0
+              in_sel = (expr.list.size.to_f64 / ndv.to_f64).clamp(0.0, 1.0)
+              return expr.negated? ? (1.0 - in_sel) : in_sel
+            end
+          end
+        end
+        0.5
+      end
+
+      private def extract_col_lit(expr : PhysicalBinary) : {PhysicalColumn?, PhysicalLiteral?}
+        if expr.left.is_a?(PhysicalColumn) && expr.right.is_a?(PhysicalLiteral)
+          {expr.left.as(PhysicalColumn), expr.right.as(PhysicalLiteral)}
+        elsif expr.right.is_a?(PhysicalColumn) && expr.left.is_a?(PhysicalLiteral)
+          {expr.right.as(PhysicalColumn), expr.left.as(PhysicalLiteral)}
+        else
+          {nil, nil}
+        end
+      end
+
+      private def scalar_to_f64?(sv : ScalarValue) : Float64?
+        case v = sv.value
+        when Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float32, Float64
+          v.to_f64
+        else
+          nil
+        end
       end
 
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
@@ -139,6 +231,10 @@ module Querious
 
       def output_partitioning : Partitioning
         @input.output_partitioning
+      end
+
+      def statistics : TableStatistics?
+        @input.statistics
       end
 
       def estimated_row_count : Int64?

@@ -19,22 +19,23 @@ module Querious
   class MemorySchemaProvider
     include SchemaProvider
 
+    @mutex = Mutex.new
     @tables = {} of String => TableProvider
 
     def table_names : Array(String)
-      @tables.keys
+      @mutex.synchronize { @tables.keys }
     end
 
     def table?(name : String) : TableProvider?
-      @tables[name]?
+      @mutex.synchronize { @tables[name]? }
     end
 
     def register_table(name : String, provider : TableProvider) : Nil
-      @tables[name] = provider
+      @mutex.synchronize { @tables[name] = provider }
     end
 
     def deregister_table(name : String) : TableProvider?
-      @tables.delete(name)
+      @mutex.synchronize { @tables.delete(name) }
     end
   end
 
@@ -51,6 +52,7 @@ module Querious
   class MemoryCatalogProvider
     include CatalogProvider
 
+    @mutex = Mutex.new
     @schemas = {} of String => SchemaProvider
 
     def initialize(default_schema : String = "public")
@@ -58,15 +60,15 @@ module Querious
     end
 
     def schema_names : Array(String)
-      @schemas.keys
+      @mutex.synchronize { @schemas.keys }
     end
 
     def schema?(name : String) : SchemaProvider?
-      @schemas[name]?
+      @mutex.synchronize { @schemas[name]? }
     end
 
     def register_schema(name : String, provider : SchemaProvider) : Nil
-      @schemas[name] = provider
+      @mutex.synchronize { @schemas[name] = provider }
     end
   end
 end

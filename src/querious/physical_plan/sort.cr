@@ -145,7 +145,7 @@ module Querious
         if @input.boundedness.unbounded?
           raise UnsupportedError.new("Cannot execute blocking SortExec on an unbounded stream")
         end
-        SortStream.new(@input.execute(partition, context), @exprs, @fetch, context.memory_pool)
+        SortStream.new(@input.execute(partition, context), @exprs, @fetch, context.memory_pool, context.cancellation)
       end
 
       def describe(io : IO, indent : Int32 = 0) : Nil
@@ -159,11 +159,12 @@ module Querious
         @exprs : Array(PhysicalSortExpr)
         @fetch : Int64?
         @pool : Columnar::MemoryPool
+        @cancellation : CancellationToken
         @ready = Deque(StreamMessage).new
         @finished = false
         @closed = false
 
-        def initialize(@input, @exprs, @fetch, @pool)
+        def initialize(@input, @exprs, @fetch, @pool, @cancellation = CancellationToken.new)
         end
 
         def schema : Columnar::Schema
@@ -173,6 +174,7 @@ module Querious
         def next_message : StreamMessage
           return @ready.shift unless @ready.empty?
           return EndOfStream.new if @closed || @finished
+          @cancellation.check!
 
           if f = @fetch
             sort_top_k(f)
@@ -208,6 +210,7 @@ module Querious
 
           begin
             @input.each_batch do |b|
+              @cancellation.check!
               if b.empty?
                 b.release
                 next
@@ -460,6 +463,7 @@ module Querious
           chunks = [] of Columnar::RecordBatch
           begin
             @input.each_batch do |b|
+              @cancellation.check!
               if b.empty?
                 b.release
               else
@@ -468,6 +472,7 @@ module Querious
             end
 
             unless chunks.empty?
+              @cancellation.check!
               dense = Columnar::Kernels.concat_batches(chunks, @input.schema, @pool)
               begin
                 key_cols = evaluate_keys(dense)

@@ -65,6 +65,9 @@ module Querious
           @schema,
           context.memory_pool,
           @build_left,
+          context.cancellation,
+          context.disk_manager,
+          context.spill_memory_budget
         )
       end
 
@@ -81,6 +84,8 @@ module Querious
       private class HashJoinStream < RecordBatchStream
         getter schema : Columnar::Schema
 
+        SPILL_PARTITIONS = 8
+
         @left_stream : RecordBatchStream
         @right_stream : RecordBatchStream
         @left_keys : Array(Int32)
@@ -88,9 +93,17 @@ module Querious
         @join_type : JoinType
         @pool : Columnar::MemoryPool
         @build_left : Bool
+        @cancellation : CancellationToken
+        @disk : DiskManager?
+        @spill_budget : Int64?
+        @reservation : Columnar::MemoryReservation
         @single_raw_key : Bool = false
 
         @built = false
+        @spilled_mode = false
+        @grace_part_idx = 0
+        @build_part_spills = Array(Array(SpillFile)).new(SPILL_PARTITIONS) { [] of SpillFile }
+        @probe_part_spills = Array(Array(SpillFile)).new(SPILL_PARTITIONS) { [] of SpillFile }
         @closed = false
         @build_batch : Columnar::RecordBatch? = nil
         @table : Columnar::FlatGroupTable? = nil
@@ -109,7 +122,11 @@ module Querious
           @schema,
           @pool,
           @build_left = false,
+          @cancellation = CancellationToken.new,
+          @disk = nil,
+          @spill_budget = nil,
         )
+          @reservation = Columnar::MemoryReservation.new(@pool)
           if @left_keys.size == 1 && @right_keys.size == 1
             lt = @left_stream.schema[@left_keys[0]].data_type
             rt = @right_stream.schema[@right_keys[0]].data_type
@@ -145,11 +162,17 @@ module Querious
         def next_message : StreamMessage
           return @ready.shift unless @ready.empty?
           return EndOfStream.new if @closed
+          @cancellation.check!
 
           ensure_built!
 
+          if @spilled_mode
+            return next_grace_message
+          end
+
           pstream = probe_stream
           loop do
+            @cancellation.check!
             msg = pstream.next_message
             case msg
             when EndOfStream
@@ -177,6 +200,7 @@ module Querious
           return if @closed
           @closed = true
           release_build_state
+          cleanup_grace_spills
           until @ready.empty?
             msg = @ready.shift
             msg.release if msg.is_a?(Columnar::RecordBatch)
@@ -192,13 +216,53 @@ module Querious
           bstream = build_stream
           bkeys = build_keys
           chunks = [] of Columnar::RecordBatch
+          build_bytes = 0_i64
+          budget = @spill_budget
+          can_spill = !@disk.nil? && !budget.nil?
+
           begin
             bstream.each_batch do |b|
+              @cancellation.check!
               if b.empty?
                 b.release
-              else
-                chunks << b
+                next
               end
+              chunks << b
+              build_bytes += ColumnarSpillCodec.estimate_batch_bytes(b)
+
+              if can_spill && build_bytes >= budget.not_nil!
+                # Switch to Grace Hash Join: hash-partition buffered + remaining build batches
+                # and probe stream to disk so each partition joins within bounded RAM.
+                @spilled_mode = true
+                chunks.each { |cb| partition_batch_to_disk(cb, bkeys, @build_part_spills) }
+                chunks.each(&.release)
+                chunks.clear
+                build_bytes = 0_i64
+                break
+              end
+            end
+
+            if @spilled_mode
+              # Partition remaining build batches
+              bstream.each_batch do |b|
+                @cancellation.check!
+                begin
+                  partition_batch_to_disk(b, bkeys, @build_part_spills) unless b.empty?
+                ensure
+                  b.release
+                end
+              end
+              # Partition probe stream
+              pkeys = probe_keys
+              probe_stream.each_batch do |b|
+                @cancellation.check!
+                begin
+                  partition_batch_to_disk(b, pkeys, @probe_part_spills) unless b.empty?
+                ensure
+                  b.release
+                end
+              end
+              return
             end
 
             return if chunks.empty?
@@ -208,33 +272,171 @@ module Querious
                     else
                       Columnar::Kernels.concat_batches(chunks, bstream.schema, @pool)
                     end
-            @build_batch = dense
-            tbl = Columnar::FlatGroupTable.new(Math.max(64, dense.row_count * 2), pool: @pool)
-            @table = tbl
-            if !@build_left && (@join_type.right? || @join_type.full?)
-              @right_matched = Array(Bool).new(dense.row_count, false)
+            build_index_from_batch!(dense)
+          ensure
+            chunks.each(&.release)
+          end
+        end
+
+        private def build_index_from_batch!(dense : Columnar::RecordBatch) : Nil
+          bkeys = build_keys
+          @build_batch = dense
+          # Reserve estimated hash table metadata overhead against MemoryPool
+          meta_bytes = dense.row_count.to_i64 * 16_i64
+          @reservation.grow(meta_bytes) if meta_bytes > 0
+
+          tbl = Columnar::FlatGroupTable.new(Math.max(64, dense.row_count * 2), pool: @pool)
+          @table = tbl
+          if !@build_left && (@join_type.right? || @join_type.full?)
+            @right_matched = Array(Bool).new(dense.row_count, false)
+          end
+
+          if @single_raw_key
+            build_single_raw(dense[bkeys[0]], dense.row_count, tbl)
+          else
+            key_cols = bkeys.map { |idx| dense[idx] }
+            encoded = Columnar::RowEncoder.encode(key_cols, dense.row_count, @pool)
+            begin
+              dense.row_count.times do |r|
+                next if any_null?(key_cols, r)
+                ptr = encoded.row_ptr(r)
+                len = encoded.row_len(r)
+                h = Columnar::RowEncoder.hash_bytes(ptr, len)
+                gid, inserted = tbl.find_or_insert(ptr, len, h)
+                record_build_row(gid, inserted, r)
+              end
+            ensure
+              encoded.release
+            end
+          end
+        end
+
+        private def partition_batch_to_disk(
+          raw_batch : Columnar::RecordBatch,
+          key_indices : Array(Int32),
+          dest_spills : Array(Array(SpillFile)),
+        ) : Nil
+          disk = @disk.not_nil!
+          dense = raw_batch.filtered? ? Columnar::Kernels.compact(raw_batch, @pool) : raw_batch.retain
+          begin
+            key_cols = key_indices.map { |idx| dense[idx] }
+            encoded = Columnar::RowEncoder.encode(key_cols, dense.row_count, @pool)
+            buckets = Array(Array(UInt32)).new(SPILL_PARTITIONS) { [] of UInt32 }
+            begin
+              dense.row_count.times do |r|
+                if any_null?(key_cols, r)
+                  buckets[0] << r.to_u32
+                else
+                  h = Columnar::RowEncoder.hash_bytes(encoded.row_ptr(r), encoded.row_len(r))
+                  buckets[(h % SPILL_PARTITIONS.to_u64).to_i32] << r.to_u32
+                end
+              end
+            ensure
+              encoded.release
             end
 
-            if @single_raw_key
-              build_single_raw(dense[bkeys[0]], dense.row_count, tbl)
-            else
-              key_cols = bkeys.map { |idx| dense[idx] }
-              encoded = Columnar::RowEncoder.encode(key_cols, dense.row_count, @pool)
+            SPILL_PARTITIONS.times do |p|
+              rows = buckets[p]
+              next if rows.empty?
+              sel = Columnar::SelectionVector.from_indices(rows, pool: @pool)
               begin
-                dense.row_count.times do |r|
-                  next if any_null?(key_cols, r)
-                  ptr = encoded.row_ptr(r)
-                  len = encoded.row_len(r)
-                  h = Columnar::RowEncoder.hash_bytes(ptr, len)
-                  gid, inserted = tbl.find_or_insert(ptr, len, h)
-                  record_build_row(gid, inserted, r)
+                cols = dense.columns.map { |c| Columnar::Kernels.take(c, sel, @pool) }
+                part_batch = Columnar::RecordBatch.new(dense.schema, cols, rows.size, nil)
+                begin
+                  dest_spills[p] << disk.spill_batches([part_batch], @pool)
+                ensure
+                  part_batch.release
                 end
               ensure
-                encoded.release
+                sel.release
               end
             end
           ensure
-            chunks.each(&.release)
+            dense.release
+          end
+        end
+
+        private def next_grace_message : StreamMessage
+          disk = @disk.not_nil!
+          bschema = build_stream.schema
+          pschema = probe_stream.schema
+
+          while @ready.empty? && @grace_part_idx < SPILL_PARTITIONS
+            @cancellation.check!
+            p = @grace_part_idx
+            @grace_part_idx += 1
+
+            bspills = @build_part_spills[p]
+            pspills = @probe_part_spills[p]
+            next if bspills.empty? && pspills.empty?
+
+            # Load partition p build side
+            bchunks = [] of Columnar::RecordBatch
+            begin
+              bspills.each do |sf|
+                reader = disk.open_spill_reader(sf, bschema, @pool)
+                begin
+                  while (b = reader.next_batch)
+                    @cancellation.check!
+                    b.empty? ? b.release : (bchunks << b)
+                  end
+                ensure
+                  reader.close
+                end
+              end
+
+              unless bchunks.empty?
+                dense = bchunks.size == 1 ? bchunks[0].retain : Columnar::Kernels.concat_batches(bchunks, bschema, @pool)
+                build_index_from_batch!(dense)
+              end
+            ensure
+              bchunks.each(&.release)
+            end
+
+            # Stream partition p probe side
+            begin
+              pspills.each do |sf|
+                reader = disk.open_spill_reader(sf, pschema, @pool)
+                begin
+                  while (pb = reader.next_batch)
+                    @cancellation.check!
+                    begin
+                      next if pb.empty?
+                      if joined = probe_batch(pb)
+                        @ready << joined
+                      end
+                    ensure
+                      pb.release
+                    end
+                  end
+                ensure
+                  reader.close
+                end
+              end
+
+              emit_unmatched_right if !@build_left && (@join_type.right? || @join_type.full?)
+            ensure
+              release_build_state
+            end
+          end
+
+          if @ready.empty?
+            cleanup_grace_spills
+            return EndOfStream.new
+          end
+          @ready.shift
+        end
+
+        private def cleanup_grace_spills : Nil
+          if disk = @disk
+            @build_part_spills.each do |list|
+              list.each { |sf| disk.delete_spill(sf) }
+              list.clear
+            end
+            @probe_part_spills.each do |list|
+              list.each { |sf| disk.delete_spill(sf) }
+              list.clear
+            end
           end
         end
 
@@ -807,6 +1009,7 @@ module Querious
           @single_build_rows.clear
           @unique_build_keys = true
           @right_matched = nil
+          @reservation.release
         end
       end
     end

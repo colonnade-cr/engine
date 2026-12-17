@@ -200,6 +200,100 @@ module Querious
     end
   end
 
+  # Logical `LIKE` / `ILIKE` / `NOT LIKE` / `NOT ILIKE` predicate.
+  class LikeExpr < LogicalExpr
+    getter expr : LogicalExpr
+    getter pattern : LogicalExpr
+    getter? case_insensitive : Bool
+    getter? negated : Bool
+    getter escape : Char?
+
+    def initialize(
+      @expr : LogicalExpr,
+      @pattern : LogicalExpr,
+      @case_insensitive : Bool = false,
+      @negated : Bool = false,
+      @escape : Char? = '\\',
+    )
+    end
+
+    def children : Array(LogicalExpr)
+      [@expr, @pattern] of LogicalExpr
+    end
+
+    def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
+      LikeExpr.new(children[0], children[1], @case_insensitive, @negated, @escape)
+    end
+
+    def data_type(schema : Columnar::Schema) : Columnar::DataType
+      @expr.data_type(schema)
+      @pattern.data_type(schema)
+      Columnar::DataType.boolean
+    end
+
+    def nullable?(schema : Columnar::Schema) : Bool
+      @expr.nullable?(schema) || @pattern.nullable?(schema)
+    end
+
+    def output_name : String
+      to_s
+    end
+
+    def ==(other : LogicalExpr) : Bool
+      other.is_a?(LikeExpr) && @expr == other.expr && @pattern == other.pattern &&
+        @case_insensitive == other.case_insensitive? && @negated == other.negated? && @escape == other.escape
+    end
+
+    def to_s(io : IO) : Nil
+      op = @case_insensitive ? "ILIKE" : "LIKE"
+      io << '(' << @expr << (@negated ? " NOT " : " ") << op << ' ' << @pattern << ')'
+    end
+  end
+
+  # Logical `expr [NOT] IN (e1, e2, ...)` predicate with SQL three-valued NULL semantics.
+  class InListExpr < LogicalExpr
+    getter expr : LogicalExpr
+    getter list : Array(LogicalExpr)
+    getter? negated : Bool
+
+    def initialize(@expr : LogicalExpr, @list : Array(LogicalExpr), @negated : Bool = false)
+    end
+
+    def children : Array(LogicalExpr)
+      out = Array(LogicalExpr).new(1 + @list.size)
+      out << @expr
+      @list.each { |e| out << e }
+      out
+    end
+
+    def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
+      InListExpr.new(children[0], children[1..], @negated)
+    end
+
+    def data_type(schema : Columnar::Schema) : Columnar::DataType
+      @expr.data_type(schema)
+      @list.each(&.data_type(schema))
+      Columnar::DataType.boolean
+    end
+
+    def nullable?(schema : Columnar::Schema) : Bool
+      return false if @list.empty?
+      @expr.nullable?(schema) || @list.any?(&.nullable?(schema))
+    end
+
+    def output_name : String
+      to_s
+    end
+
+    def ==(other : LogicalExpr) : Bool
+      other.is_a?(InListExpr) && @expr == other.expr && @list == other.list && @negated == other.negated?
+    end
+
+    def to_s(io : IO) : Nil
+      io << '(' << @expr << (@negated ? " NOT IN (" : " IN (") << @list.map(&.to_s).join(", ") << "))"
+    end
+  end
+
   abstract class LogicalExpr
     def is_null : IsNullExpr
       IsNullExpr.new(self, negated: false)

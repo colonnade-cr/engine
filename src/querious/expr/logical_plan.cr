@@ -243,8 +243,9 @@ module Querious
 
     class EmptyRelation < LogicalPlan
       getter schema : Columnar::Schema
+      getter? produce_one_row : Bool
 
-      def initialize(@schema : Columnar::Schema)
+      def initialize(@schema : Columnar::Schema, @produce_one_row : Bool = false)
       end
 
       def boundedness : Boundedness
@@ -260,7 +261,221 @@ module Querious
       end
 
       def describe(io : IO, indent : Int32 = 0) : Nil
-        write_line(io, indent, "EmptyRelation")
+        write_line(io, indent, @produce_one_row ? "EmptyRelation(produce_one_row=true)" : "EmptyRelation")
+      end
+    end
+
+    # Deduplicates identical rows (`SELECT DISTINCT ...`).
+    class Distinct < LogicalPlan
+      getter input : LogicalPlan
+
+      def initialize(@input : LogicalPlan)
+      end
+
+      def schema : Columnar::Schema
+        @input.schema
+      end
+
+      def boundedness : Boundedness
+        @input.boundedness
+      end
+
+      def children : Array(LogicalPlan)
+        [@input] of LogicalPlan
+      end
+
+      def with_new_children(children : Array(LogicalPlan)) : LogicalPlan
+        Distinct.new(children[0])
+      end
+
+      def describe(io : IO, indent : Int32 = 0) : Nil
+        write_line(io, indent, "Distinct")
+        @input.describe(io, indent + 1)
+      end
+    end
+
+    # Relational set operation: `UNION [ALL]`, `INTERSECT [ALL]`, `EXCEPT [ALL]`.
+    class SetOp < LogicalPlan
+      getter left : LogicalPlan
+      getter right : LogicalPlan
+      getter kind : SQL::SetOpKind
+      getter? all : Bool
+      getter schema : Columnar::Schema
+
+      def initialize(
+        @left : LogicalPlan,
+        @right : LogicalPlan,
+        @kind : SQL::SetOpKind,
+        @all : Bool = false,
+      )
+        ls = @left.schema
+        rs = @right.schema
+        unless ls.size == rs.size
+          raise SchemaError.new("SetOp #{@kind} requires equal column counts, got #{ls.size} and #{rs.size}")
+        end
+        fields = Array(Columnar::Field).new(ls.size) do |i|
+          lf = ls[i]
+          rf = rs[i]
+          common = lf.data_type == rf.data_type ? lf.data_type : TypeCoercion.common_type(lf.data_type, rf.data_type)
+          Columnar::Field.new(lf.name, common, nullable: lf.nullable? || rf.nullable?)
+        end
+        @schema = Columnar::Schema.new(fields)
+      end
+
+      def boundedness : Boundedness
+        if @left.boundedness.unbounded? || @right.boundedness.unbounded?
+          Boundedness::Unbounded
+        else
+          Boundedness::Bounded
+        end
+      end
+
+      def children : Array(LogicalPlan)
+        [@left, @right] of LogicalPlan
+      end
+
+      def with_new_children(children : Array(LogicalPlan)) : LogicalPlan
+        SetOp.new(children[0], children[1], @kind, @all)
+      end
+
+      def describe(io : IO, indent : Int32 = 0) : Nil
+        suffix = @all ? " ALL" : ""
+        write_line(io, indent, "SetOp: #{@kind.to_s.upcase}#{suffix}")
+        @left.describe(io, indent + 1)
+        @right.describe(io, indent + 1)
+      end
+    end
+
+    # Cartesian product join (`CROSS JOIN`).
+    class CrossJoin < LogicalPlan
+      getter left : LogicalPlan
+      getter right : LogicalPlan
+      getter right_suffix : String
+      getter schema : Columnar::Schema
+      getter right_output_names : Array(String)
+
+      def initialize(
+        @left : LogicalPlan,
+        @right : LogicalPlan,
+        @right_suffix : String = "_right",
+      )
+        fields = [] of Columnar::Field
+        used = Set(String).new
+        @left.schema.fields.each do |f|
+          fields << f
+          used << f.name
+        end
+        @right_output_names = [] of String
+        @right.schema.fields.each do |f|
+          out_name = used.includes?(f.name) ? "#{f.name}#{@right_suffix}" : f.name
+          @right_output_names << out_name
+          used << out_name
+          fields << Columnar::Field.new(out_name, f.data_type, nullable: f.nullable?, qualifier: f.qualifier, metadata: f.metadata)
+        end
+        @schema = Columnar::Schema.new(fields)
+      end
+
+      def boundedness : Boundedness
+        if @left.boundedness.unbounded? || @right.boundedness.unbounded?
+          Boundedness::Unbounded
+        else
+          Boundedness::Bounded
+        end
+      end
+
+      def children : Array(LogicalPlan)
+        [@left, @right] of LogicalPlan
+      end
+
+      def with_new_children(children : Array(LogicalPlan)) : LogicalPlan
+        CrossJoin.new(children[0], children[1], @right_suffix)
+      end
+
+      def describe(io : IO, indent : Int32 = 0) : Nil
+        write_line(io, indent, "CrossJoin")
+        @left.describe(io, indent + 1)
+        @right.describe(io, indent + 1)
+      end
+    end
+
+    # Explodes a `List<T>` column into 0..N rows (`UNNEST(col)`).
+    class Unnest < LogicalPlan
+      getter input : LogicalPlan
+      getter column_name : String
+      getter output_name : String
+      getter schema : Columnar::Schema
+
+      def initialize(
+        @input : LogicalPlan,
+        @column_name : String,
+        @output_name : String? = nil,
+      )
+        @output_name = @output_name || @column_name
+        in_schema = @input.schema
+        idx = in_schema.index_of(@column_name)
+        list_field = in_schema[idx]
+        unless list_field.data_type.list?
+          raise TypeError.new("Unnest column #{@column_name.inspect} must be List, got #{list_field.data_type}")
+        end
+        elem_type = list_field.data_type.list_element_type
+        out_fields = Array(Columnar::Field).new(in_schema.size) do |i|
+          if i == idx
+            Columnar::Field.new(@output_name, elem_type, nullable: true)
+          else
+            in_schema[i]
+          end
+        end
+        @schema = Columnar::Schema.new(out_fields)
+      end
+
+      def boundedness : Boundedness
+        @input.boundedness
+      end
+
+      def children : Array(LogicalPlan)
+        [@input] of LogicalPlan
+      end
+
+      def with_new_children(children : Array(LogicalPlan)) : LogicalPlan
+        Unnest.new(children[0], @column_name, @output_name)
+      end
+
+      def describe(io : IO, indent : Int32 = 0) : Nil
+        write_line(io, indent, "Unnest: #{@column_name} AS #{@output_name}")
+        @input.describe(io, indent + 1)
+      end
+    end
+
+    # Materializes and shares a CTE result across multiple references in a query
+    # so multi-referenced CTEs are computed only once.
+    class SharedCte < LogicalPlan
+      getter name : String
+      getter input : LogicalPlan
+      getter cte_id : UInt64
+      getter consumer_count : Int32
+
+      def initialize(@name : String, @input : LogicalPlan, @cte_id : UInt64, @consumer_count : Int32 = 2)
+      end
+
+      def schema : Columnar::Schema
+        @input.schema
+      end
+
+      def boundedness : Boundedness
+        @input.boundedness
+      end
+
+      def children : Array(LogicalPlan)
+        [@input] of LogicalPlan
+      end
+
+      def with_new_children(children : Array(LogicalPlan)) : LogicalPlan
+        SharedCte.new(@name, children[0], @cte_id, @consumer_count)
+      end
+
+      def describe(io : IO, indent : Int32 = 0) : Nil
+        write_line(io, indent, "SharedCte: #{@name} (id=#{@cte_id}, refs=#{@consumer_count})")
+        @input.describe(io, indent + 1)
       end
     end
   end

@@ -1,4 +1,5 @@
 require "querious-columnar"
+require "./sketches"
 
 module Querious
   enum AggregateFunc : UInt8
@@ -11,19 +12,37 @@ module Querious
     First
     Last
     Percentile
+    CountDistinct
+    ApproxCountDistinct
+    ApproxPercentile
+    StddevPop
+    StddevSamp
+    VariancePop
+    VarianceSamp
+    StringAgg
+    ArrayAgg
 
     def sql_name : String
       case self
-      when .count_all?  then "COUNT"
-      when .count?      then "COUNT"
-      when .sum?        then "SUM"
-      when .min?        then "MIN"
-      when .max?        then "MAX"
-      when .avg?        then "AVG"
-      when .first?      then "FIRST"
-      when .last?       then "LAST"
-      when .percentile? then "PERCENTILE"
-      else                   to_s.upcase
+      when .count_all?             then "COUNT"
+      when .count?                 then "COUNT"
+      when .count_distinct?        then "COUNT"
+      when .approx_count_distinct? then "APPROX_COUNT_DISTINCT"
+      when .sum?                   then "SUM"
+      when .min?                   then "MIN"
+      when .max?                   then "MAX"
+      when .avg?                   then "AVG"
+      when .first?                 then "FIRST"
+      when .last?                  then "LAST"
+      when .percentile?            then "PERCENTILE"
+      when .approx_percentile?     then "APPROX_PERCENTILE"
+      when .stddev_pop?            then "STDDEV_POP"
+      when .stddev_samp?           then "STDDEV_SAMP"
+      when .variance_pop?          then "VAR_POP"
+      when .variance_samp?         then "VAR_SAMP"
+      when .string_agg?            then "STRING_AGG"
+      when .array_agg?             then "ARRAY_AGG"
+      else                              to_s.upcase
       end
     end
   end
@@ -714,6 +733,46 @@ module Querious
       Columnar::Float64Array.new(out_buf, total_groups, vb.finish)
     end
 
+    # Serializes exact samples per group as binary Float64 slices for Partial -> Final merge.
+    def state(total_groups : Int32, pool : Columnar::MemoryPool) : Array(Columnar::ColumnArray)
+      builder = Columnar::Utf8ViewArrayBuilder.new(total_groups, pool: pool)
+      begin
+        total_groups.times do |g|
+          vals = g < @groups.size ? @groups[g] : nil
+          if vals && !vals.empty?
+            io = IO::Memory.new(vals.size * 8)
+            vals.each { |v| io.write_bytes(v, IO::ByteFormat::LittleEndian) }
+            builder.append_bytes(io.to_slice)
+          else
+            builder.append_null
+          end
+        end
+        [builder.finish] of Columnar::ColumnArray
+      rescue ex
+        builder.release
+        raise ex
+      end
+    end
+
+    def merge_batch(
+      states : Array(Columnar::ColumnArray),
+      group_ids : Pointer(Int32),
+      row_count : Int32,
+      total_groups : Int32,
+    ) : Nil
+      return if row_count == 0
+      arr = states[0].as(Columnar::Utf8ViewArray)
+      ensure_groups(total_groups)
+      row_count.times do |i|
+        next if arr.null?(i)
+        raw = arr.raw_bytes(i)
+        n = raw.size // 8
+        io = IO::Memory.new(raw, writable: false)
+        target = @groups[group_ids[i]]
+        n.times { target << io.read_bytes(Float64, IO::ByteFormat::LittleEndian) }
+      end
+    end
+
     def release : Nil
       @groups.clear
     end
@@ -725,16 +784,924 @@ module Querious
     end
   end
 
+  # Bounded-memory mergeable `APPROX_PERCENTILE(col, q)` accumulator backed by `TDigest`.
+  class ApproxPercentileGroupsAccumulator(Src) < GroupsAccumulator
+    @quantile : Float64
+    @compression : Float64
+    @pool : Columnar::MemoryPool
+    @digests = [] of TDigest
+
+    def initialize(
+      @quantile : Float64 = 0.5,
+      @pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+      @compression : Float64 = 100.0,
+    )
+    end
+
+    def output_type : Columnar::DataType
+      Columnar::DataType.float64
+    end
+
+    def update_batch(
+      values : Columnar::ColumnArray?,
+      group_ids : Pointer(Int32),
+      row_count : Int32,
+      total_groups : Int32,
+    ) : Nil
+      return if row_count == 0
+      arr = values.not_nil!.as(Columnar::PrimitiveArray(Src))
+      ensure_groups(total_groups)
+      v_ptr = arr.values_ptr
+      valid = arr.validity
+
+      i = 0
+      while i < row_count
+        if valid.nil? || valid.valid?(i)
+          v = v_ptr[i].to_f64
+          @digests[group_ids[i]].add(v) unless v.nan?
+        end
+        i += 1
+      end
+    end
+
+    def update_batch_indexed(
+      values : Columnar::ColumnArray?,
+      row_indices : Pointer(Int32),
+      group_ids : Pointer(Int32),
+      count : Int32,
+      total_groups : Int32,
+    ) : Nil
+      return if count == 0
+      arr = values.not_nil!.as(Columnar::PrimitiveArray(Src))
+      ensure_groups(total_groups)
+      v_ptr = arr.values_ptr
+      valid = arr.validity
+
+      k = 0
+      while k < count
+        row = row_indices[k]
+        if valid.nil? || valid.valid?(row)
+          v = v_ptr[row].to_f64
+          @digests[group_ids[k]].add(v) unless v.nan?
+        end
+        k += 1
+      end
+    end
+
+    def evaluate(total_groups : Int32, pool : Columnar::MemoryPool) : Columnar::ColumnArray
+      out_buf = Columnar::AlignedBuffer.allocate(total_groups * sizeof(Float64), pool: pool, zero: true)
+      out_ptr = out_buf.as_ptr(Float64)
+      vb = Columnar::ValidityBitmapBuilder.new(total_groups, pool: pool)
+      q = @quantile.clamp(0.0, 1.0)
+
+      total_groups.times do |g|
+        td = g < @digests.size ? @digests[g] : nil
+        if td && !td.empty?
+          out_ptr[g] = td.quantile(q)
+          vb.append(true)
+        else
+          vb.append(false)
+        end
+      end
+
+      Columnar::Float64Array.new(out_buf, total_groups, vb.finish)
+    end
+
+    def state(total_groups : Int32, pool : Columnar::MemoryPool) : Array(Columnar::ColumnArray)
+      builder = Columnar::Utf8ViewArrayBuilder.new(total_groups, pool: pool)
+      begin
+        total_groups.times do |g|
+          td = g < @digests.size ? @digests[g] : nil
+          if td && !td.empty?
+            builder.append_bytes(td.serialize)
+          else
+            builder.append_null
+          end
+        end
+        [builder.finish] of Columnar::ColumnArray
+      rescue ex
+        builder.release
+        raise ex
+      end
+    end
+
+    def merge_batch(
+      states : Array(Columnar::ColumnArray),
+      group_ids : Pointer(Int32),
+      row_count : Int32,
+      total_groups : Int32,
+    ) : Nil
+      return if row_count == 0
+      arr = states[0].as(Columnar::Utf8ViewArray)
+      ensure_groups(total_groups)
+      row_count.times do |i|
+        next if arr.null?(i)
+        other = TDigest.deserialize(arr.raw_bytes(i))
+        @digests[group_ids[i]].merge(other)
+      end
+    end
+
+    def release : Nil
+      @digests.clear
+    end
+
+    private def ensure_groups(needed : Int32) : Nil
+      while @digests.size < needed
+        @digests << TDigest.new(@compression)
+      end
+    end
+  end
+
+  # Constant-memory mergeable `APPROX_COUNT_DISTINCT(col)` accumulator backed by `HyperLogLog`.
+  class ApproxCountDistinctGroupsAccumulator < GroupsAccumulator
+    @pool : Columnar::MemoryPool
+    @sketches = [] of HyperLogLog
+
+    def initialize(@pool : Columnar::MemoryPool = Columnar::MemoryPool.default)
+    end
+
+    def output_type : Columnar::DataType
+      Columnar::DataType.int64
+    end
+
+    def update_batch(
+      values : Columnar::ColumnArray?,
+      group_ids : Pointer(Int32),
+      row_count : Int32,
+      total_groups : Int32,
+    ) : Nil
+      return if row_count == 0
+      arr = values.not_nil!
+      ensure_groups(total_groups)
+      i = 0
+      while i < row_count
+        unless arr.null?(i)
+          add_cell(@sketches[group_ids[i]], arr, i)
+        end
+        i += 1
+      end
+    end
+
+    def update_batch_indexed(
+      values : Columnar::ColumnArray?,
+      row_indices : Pointer(Int32),
+      group_ids : Pointer(Int32),
+      count : Int32,
+      total_groups : Int32,
+    ) : Nil
+      return if count == 0
+      arr = values.not_nil!
+      ensure_groups(total_groups)
+      k = 0
+      while k < count
+        row = row_indices[k]
+        unless arr.null?(row)
+          add_cell(@sketches[group_ids[k]], arr, row)
+        end
+        k += 1
+      end
+    end
+
+    def evaluate(total_groups : Int32, pool : Columnar::MemoryPool) : Columnar::ColumnArray
+      out_buf = Columnar::AlignedBuffer.allocate(total_groups * sizeof(Int64), pool: pool, zero: true)
+      out_ptr = out_buf.as_ptr(Int64)
+      total_groups.times do |g|
+        out_ptr[g] = g < @sketches.size ? @sketches[g].estimate.round.to_i64 : 0_i64
+      end
+      Columnar::Int64Array.new(out_buf, total_groups, nil)
+    end
+
+    def state(total_groups : Int32, pool : Columnar::MemoryPool) : Array(Columnar::ColumnArray)
+      builder = Columnar::Utf8ViewArrayBuilder.new(total_groups, pool: pool)
+      begin
+        total_groups.times do |g|
+          if g < @sketches.size
+            builder.append_bytes(@sketches[g].serialize)
+          else
+            builder.append_null
+          end
+        end
+        [builder.finish] of Columnar::ColumnArray
+      rescue ex
+        builder.release
+        raise ex
+      end
+    end
+
+    def merge_batch(
+      states : Array(Columnar::ColumnArray),
+      group_ids : Pointer(Int32),
+      row_count : Int32,
+      total_groups : Int32,
+    ) : Nil
+      return if row_count == 0
+      arr = states[0].as(Columnar::Utf8ViewArray)
+      ensure_groups(total_groups)
+      row_count.times do |i|
+        next if arr.null?(i)
+        @sketches[group_ids[i]].merge_registers(arr.raw_bytes(i))
+      end
+    end
+
+    def release : Nil
+      @sketches.clear
+    end
+
+    private def ensure_groups(needed : Int32) : Nil
+      while @sketches.size < needed
+        @sketches << HyperLogLog.new
+      end
+    end
+
+    @[AlwaysInline]
+    private def add_cell(hll : HyperLogLog, arr : Columnar::ColumnArray, row : Int32) : Nil
+      case arr
+      when Columnar::Utf8ViewArray then hll.add(arr.raw_bytes(row))
+      when Columnar::Int64Array    then hll.add(arr.raw_value(row))
+      when Columnar::Int32Array    then hll.add(arr.raw_value(row).to_i64)
+      when Columnar::Int16Array    then hll.add(arr.raw_value(row).to_i64)
+      when Columnar::Int8Array     then hll.add(arr.raw_value(row).to_i64)
+      when Columnar::UInt64Array   then hll.add(arr.raw_value(row))
+      when Columnar::UInt32Array   then hll.add(arr.raw_value(row).to_u64)
+      when Columnar::UInt16Array   then hll.add(arr.raw_value(row).to_u64)
+      when Columnar::UInt8Array    then hll.add(arr.raw_value(row).to_u64)
+      when Columnar::Float64Array  then hll.add(arr.raw_value(row))
+      when Columnar::Float32Array  then hll.add(arr.raw_value(row).to_f64)
+      when Columnar::BooleanArray  then hll.add(arr.raw_value(row))
+      else
+        raise UnsupportedError.new("APPROX_COUNT_DISTINCT not supported for #{arr.data_type}")
+      end
+    end
+  end
+
+  # Exact `COUNT(DISTINCT col)` accumulator -> `Int64` (non-null), mergeable via serialized sets.
+  class CountDistinctGroupsAccumulator < GroupsAccumulator
+    @pool : Columnar::MemoryPool
+    @sets = [] of Set(String)
+
+    def initialize(@pool : Columnar::MemoryPool = Columnar::MemoryPool.default)
+    end
+
+    def output_type : Columnar::DataType
+      Columnar::DataType.int64
+    end
+
+    def update_batch(
+      values : Columnar::ColumnArray?,
+      group_ids : Pointer(Int32),
+      row_count : Int32,
+      total_groups : Int32,
+    ) : Nil
+      return if row_count == 0
+      arr = values.not_nil!
+      ensure_groups(total_groups)
+      i = 0
+      while i < row_count
+        unless arr.null?(i)
+          @sets[group_ids[i]] << encode_key(arr, i)
+        end
+        i += 1
+      end
+    end
+
+    def update_batch_indexed(
+      values : Columnar::ColumnArray?,
+      row_indices : Pointer(Int32),
+      group_ids : Pointer(Int32),
+      count : Int32,
+      total_groups : Int32,
+    ) : Nil
+      return if count == 0
+      arr = values.not_nil!
+      ensure_groups(total_groups)
+      k = 0
+      while k < count
+        row = row_indices[k]
+        unless arr.null?(row)
+          @sets[group_ids[k]] << encode_key(arr, row)
+        end
+        k += 1
+      end
+    end
+
+    def evaluate(total_groups : Int32, pool : Columnar::MemoryPool) : Columnar::ColumnArray
+      out_buf = Columnar::AlignedBuffer.allocate(total_groups * sizeof(Int64), pool: pool, zero: true)
+      out_ptr = out_buf.as_ptr(Int64)
+      total_groups.times do |g|
+        out_ptr[g] = g < @sets.size ? @sets[g].size.to_i64 : 0_i64
+      end
+      Columnar::Int64Array.new(out_buf, total_groups, nil)
+    end
+
+    def state(total_groups : Int32, pool : Columnar::MemoryPool) : Array(Columnar::ColumnArray)
+      builder = Columnar::Utf8ViewArrayBuilder.new(total_groups, pool: pool)
+      begin
+        total_groups.times do |g|
+          set = g < @sets.size ? @sets[g] : nil
+          if set && !set.empty?
+            io = IO::Memory.new
+            io.write_bytes(set.size.to_u32, IO::ByteFormat::LittleEndian)
+            set.each do |k|
+              io.write_bytes(k.bytesize.to_u32, IO::ByteFormat::LittleEndian)
+              io.write(k.to_slice)
+            end
+            builder.append_bytes(io.to_slice)
+          else
+            builder.append_null
+          end
+        end
+        [builder.finish] of Columnar::ColumnArray
+      rescue ex
+        builder.release
+        raise ex
+      end
+    end
+
+    def merge_batch(
+      states : Array(Columnar::ColumnArray),
+      group_ids : Pointer(Int32),
+      row_count : Int32,
+      total_groups : Int32,
+    ) : Nil
+      return if row_count == 0
+      arr = states[0].as(Columnar::Utf8ViewArray)
+      ensure_groups(total_groups)
+      row_count.times do |i|
+        next if arr.null?(i)
+        io = IO::Memory.new(arr.raw_bytes(i), writable: false)
+        n = io.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i32
+        target = @sets[group_ids[i]]
+        n.times do
+          sz = io.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i32
+          buf = Bytes.new(sz)
+          io.read_fully(buf) if sz > 0
+          target << String.new(buf)
+        end
+      end
+    end
+
+    def release : Nil
+      @sets.clear
+    end
+
+    private def ensure_groups(needed : Int32) : Nil
+      while @sets.size < needed
+        @sets << Set(String).new
+      end
+    end
+
+    private def encode_key(arr : Columnar::ColumnArray, row : Int32) : String
+      case arr
+      when Columnar::Utf8ViewArray then String.new(arr.raw_bytes(row))
+      when Columnar::Int64Array    then arr.raw_value(row).to_s
+      when Columnar::Int32Array    then arr.raw_value(row).to_s
+      when Columnar::Int16Array    then arr.raw_value(row).to_s
+      when Columnar::Int8Array     then arr.raw_value(row).to_s
+      when Columnar::UInt64Array   then arr.raw_value(row).to_s
+      when Columnar::UInt32Array   then arr.raw_value(row).to_s
+      when Columnar::UInt16Array   then arr.raw_value(row).to_s
+      when Columnar::UInt8Array    then arr.raw_value(row).to_s
+      when Columnar::Float64Array  then arr.raw_value(row).to_s
+      when Columnar::Float32Array  then arr.raw_value(row).to_s
+      when Columnar::BooleanArray  then arr.raw_value(row) ? "t" : "f"
+      else
+        raise UnsupportedError.new("COUNT(DISTINCT) not supported for #{arr.data_type}")
+      end
+    end
+  end
+
+  # Welford / Chan parallel online `STDDEV_POP`, `STDDEV_SAMP`, `VAR_POP`, `VAR_SAMP` accumulator.
+  # Mergeable across partitions via 3 state columns: `[count : Int64, mean : Float64, m2 : Float64]`.
+  class VarianceGroupsAccumulator(Src) < GroupsAccumulator
+    enum Mode : UInt8
+      StddevPop
+      StddevSamp
+      VariancePop
+      VarianceSamp
+    end
+
+    @mode : Mode
+    @pool : Columnar::MemoryPool
+    @counts : Columnar::AlignedBuffer? = nil
+    @means : Columnar::AlignedBuffer? = nil
+    @m2s : Columnar::AlignedBuffer? = nil
+    @cap : Int32 = 0
+
+    def initialize(@mode : Mode, @pool : Columnar::MemoryPool = Columnar::MemoryPool.default)
+    end
+
+    def output_type : Columnar::DataType
+      Columnar::DataType.float64
+    end
+
+    def update_batch(
+      values : Columnar::ColumnArray?,
+      group_ids : Pointer(Int32),
+      row_count : Int32,
+      total_groups : Int32,
+    ) : Nil
+      return if row_count == 0
+      arr = values.not_nil!.as(Columnar::PrimitiveArray(Src))
+      ensure_capacity(total_groups)
+      c_ptr = @counts.not_nil!.as_ptr(Int64)
+      m_ptr = @means.not_nil!.as_ptr(Float64)
+      m2_ptr = @m2s.not_nil!.as_ptr(Float64)
+      v_ptr = arr.values_ptr
+      valid = arr.validity
+
+      i = 0
+      while i < row_count
+        if valid.nil? || valid.valid?(i)
+          x = v_ptr[i].to_f64
+          unless x.nan?
+            gid = group_ids[i]
+            n = c_ptr[gid] + 1_i64
+            c_ptr[gid] = n
+            delta = x - m_ptr[gid]
+            mean = m_ptr[gid] + delta / n.to_f64
+            m_ptr[gid] = mean
+            delta2 = x - mean
+            m2_ptr[gid] += delta * delta2
+          end
+        end
+        i += 1
+      end
+    end
+
+    def update_batch_indexed(
+      values : Columnar::ColumnArray?,
+      row_indices : Pointer(Int32),
+      group_ids : Pointer(Int32),
+      count : Int32,
+      total_groups : Int32,
+    ) : Nil
+      return if count == 0
+      arr = values.not_nil!.as(Columnar::PrimitiveArray(Src))
+      ensure_capacity(total_groups)
+      c_ptr = @counts.not_nil!.as_ptr(Int64)
+      m_ptr = @means.not_nil!.as_ptr(Float64)
+      m2_ptr = @m2s.not_nil!.as_ptr(Float64)
+      v_ptr = arr.values_ptr
+      valid = arr.validity
+
+      k = 0
+      while k < count
+        row = row_indices[k]
+        if valid.nil? || valid.valid?(row)
+          x = v_ptr[row].to_f64
+          unless x.nan?
+            gid = group_ids[k]
+            n = c_ptr[gid] + 1_i64
+            c_ptr[gid] = n
+            delta = x - m_ptr[gid]
+            mean = m_ptr[gid] + delta / n.to_f64
+            m_ptr[gid] = mean
+            delta2 = x - mean
+            m2_ptr[gid] += delta * delta2
+          end
+        end
+        k += 1
+      end
+    end
+
+    def evaluate(total_groups : Int32, pool : Columnar::MemoryPool) : Columnar::ColumnArray
+      out_buf = Columnar::AlignedBuffer.allocate(total_groups * sizeof(Float64), pool: pool, zero: true)
+      out_ptr = out_buf.as_ptr(Float64)
+      vb = Columnar::ValidityBitmapBuilder.new(total_groups, pool: pool)
+
+      if total_groups > 0 && (c = @counts) && (m2 = @m2s)
+        c_ptr = c.as_ptr(Int64)
+        m2_ptr = m2.as_ptr(Float64)
+        is_sample = @mode.stddev_samp? || @mode.variance_samp?
+        is_stddev = @mode.stddev_pop? || @mode.stddev_samp?
+
+        total_groups.times do |g|
+          n = c_ptr[g]
+          min_n = is_sample ? 2_i64 : 1_i64
+          if n >= min_n
+            denom = is_sample ? (n - 1_i64).to_f64 : n.to_f64
+            var = Math.max(0.0, m2_ptr[g] / denom)
+            out_ptr[g] = is_stddev ? Math.sqrt(var) : var
+            vb.append(true)
+          else
+            vb.append(false)
+          end
+        end
+      else
+        total_groups.times { vb.append(false) }
+      end
+
+      Columnar::Float64Array.new(out_buf, total_groups, vb.finish)
+    end
+
+    def state(total_groups : Int32, pool : Columnar::MemoryPool) : Array(Columnar::ColumnArray)
+      c_buf = Columnar::AlignedBuffer.allocate(total_groups * sizeof(Int64), pool: pool, zero: true)
+      m_buf = Columnar::AlignedBuffer.allocate(total_groups * sizeof(Float64), pool: pool, zero: true)
+      m2_buf = Columnar::AlignedBuffer.allocate(total_groups * sizeof(Float64), pool: pool, zero: true)
+      if total_groups > 0
+        if src = @counts
+          Columnar::AlignedLibC.memcpy(c_buf.data_ptr.as(Void*), src.data_ptr.as(Void*), (total_groups * sizeof(Int64)).to_u64)
+        end
+        if src = @means
+          Columnar::AlignedLibC.memcpy(m_buf.data_ptr.as(Void*), src.data_ptr.as(Void*), (total_groups * sizeof(Float64)).to_u64)
+        end
+        if src = @m2s
+          Columnar::AlignedLibC.memcpy(m2_buf.data_ptr.as(Void*), src.data_ptr.as(Void*), (total_groups * sizeof(Float64)).to_u64)
+        end
+      end
+      [
+        Columnar::Int64Array.new(c_buf, total_groups, nil),
+        Columnar::Float64Array.new(m_buf, total_groups, nil),
+        Columnar::Float64Array.new(m2_buf, total_groups, nil),
+      ] of Columnar::ColumnArray
+    end
+
+    def merge_batch(
+      states : Array(Columnar::ColumnArray),
+      group_ids : Pointer(Int32),
+      row_count : Int32,
+      total_groups : Int32,
+    ) : Nil
+      return if row_count == 0
+      in_c = states[0].as(Columnar::Int64Array).values_ptr
+      in_m = states[1].as(Columnar::Float64Array).values_ptr
+      in_m2 = states[2].as(Columnar::Float64Array).values_ptr
+      ensure_capacity(total_groups)
+      c_ptr = @counts.not_nil!.as_ptr(Int64)
+      m_ptr = @means.not_nil!.as_ptr(Float64)
+      m2_ptr = @m2s.not_nil!.as_ptr(Float64)
+
+      i = 0
+      while i < row_count
+        nb = in_c[i]
+        if nb > 0_i64
+          gid = group_ids[i]
+          na = c_ptr[gid]
+          if na == 0_i64
+            c_ptr[gid] = nb
+            m_ptr[gid] = in_m[i]
+            m2_ptr[gid] = in_m2[i]
+          else
+            total = na + nb
+            delta = in_m[i] - m_ptr[gid]
+            m_ptr[gid] = m_ptr[gid] + delta * (nb.to_f64 / total.to_f64)
+            m2_ptr[gid] = m2_ptr[gid] + in_m2[i] + delta * delta * (na.to_f64 * nb.to_f64 / total.to_f64)
+            c_ptr[gid] = total
+          end
+        end
+        i += 1
+      end
+    end
+
+    def release : Nil
+      @counts.try(&.release)
+      @means.try(&.release)
+      @m2s.try(&.release)
+      @counts = nil
+      @means = nil
+      @m2s = nil
+      @cap = 0
+    end
+
+    private def ensure_capacity(needed : Int32) : Nil
+      @counts, new_cap = StateBufferHelper.grow_buffer(@counts, @cap, needed, Int64, @pool, zero: true)
+      @means, _ = StateBufferHelper.grow_buffer(@means, @cap, new_cap, Float64, @pool, zero: true)
+      @m2s, _ = StateBufferHelper.grow_buffer(@m2s, @cap, new_cap, Float64, @pool, zero: true)
+      @cap = new_cap
+    end
+  end
+
+  # `STRING_AGG(col, delimiter)` accumulator -> `Utf8ViewArray` (mergeable).
+  class StringAggGroupsAccumulator < GroupsAccumulator
+    @delimiter : String
+    @pool : Columnar::MemoryPool
+    @parts = [] of Array(String)
+
+    def initialize(@delimiter : String = ",", @pool : Columnar::MemoryPool = Columnar::MemoryPool.default)
+    end
+
+    def output_type : Columnar::DataType
+      Columnar::DataType.utf8_view
+    end
+
+    def update_batch(
+      values : Columnar::ColumnArray?,
+      group_ids : Pointer(Int32),
+      row_count : Int32,
+      total_groups : Int32,
+    ) : Nil
+      return if row_count == 0
+      arr = values.not_nil!
+      ensure_groups(total_groups)
+      row_count.times do |i|
+        next if arr.null?(i)
+        @parts[group_ids[i]] << cell_to_string(arr, i)
+      end
+    end
+
+    def update_batch_indexed(
+      values : Columnar::ColumnArray?,
+      row_indices : Pointer(Int32),
+      group_ids : Pointer(Int32),
+      count : Int32,
+      total_groups : Int32,
+    ) : Nil
+      return if count == 0
+      arr = values.not_nil!
+      ensure_groups(total_groups)
+      count.times do |k|
+        row = row_indices[k]
+        next if arr.null?(row)
+        @parts[group_ids[k]] << cell_to_string(arr, row)
+      end
+    end
+
+    def evaluate(total_groups : Int32, pool : Columnar::MemoryPool) : Columnar::ColumnArray
+      builder = Columnar::Utf8ViewArrayBuilder.new(total_groups, pool: pool)
+      begin
+        total_groups.times do |g|
+          list = g < @parts.size ? @parts[g] : nil
+          if list && !list.empty?
+            builder.append(list.join(@delimiter))
+          else
+            builder.append_null
+          end
+        end
+        builder.finish
+      rescue ex
+        builder.release
+        raise ex
+      end
+    end
+
+    def release : Nil
+      @parts.clear
+    end
+
+    private def ensure_groups(needed : Int32) : Nil
+      while @parts.size < needed
+        @parts << [] of String
+      end
+    end
+
+    private def cell_to_string(arr : Columnar::ColumnArray, row : Int32) : String
+      case arr
+      when Columnar::Utf8ViewArray then String.new(arr.raw_bytes(row))
+      when Columnar::Int64Array    then arr.raw_value(row).to_s
+      when Columnar::Int32Array    then arr.raw_value(row).to_s
+      when Columnar::Float64Array  then arr.raw_value(row).to_s
+      when Columnar::Float32Array  then arr.raw_value(row).to_s
+      when Columnar::BooleanArray  then arr.raw_value(row).to_s
+      else                              raise UnsupportedError.new("STRING_AGG not supported for #{arr.data_type}")
+      end
+    end
+  end
+
+  # `ARRAY_AGG(col)` accumulator -> `ListArray` (mergeable).
+  class ArrayAggGroupsAccumulator < GroupsAccumulator
+    @elem_type : Columnar::DataType
+    @pool : Columnar::MemoryPool
+    @groups = [] of Array(ScalarValue)
+
+    def initialize(@elem_type : Columnar::DataType, @pool : Columnar::MemoryPool = Columnar::MemoryPool.default)
+    end
+
+    def output_type : Columnar::DataType
+      Columnar::DataType.list(@elem_type)
+    end
+
+    def update_batch(
+      values : Columnar::ColumnArray?,
+      group_ids : Pointer(Int32),
+      row_count : Int32,
+      total_groups : Int32,
+    ) : Nil
+      return if row_count == 0
+      arr = values.not_nil!
+      ensure_groups(total_groups)
+      row_count.times do |i|
+        next if arr.null?(i)
+        @groups[group_ids[i]] << read_scalar(arr, i)
+      end
+    end
+
+    def update_batch_indexed(
+      values : Columnar::ColumnArray?,
+      row_indices : Pointer(Int32),
+      group_ids : Pointer(Int32),
+      count : Int32,
+      total_groups : Int32,
+    ) : Nil
+      return if count == 0
+      arr = values.not_nil!
+      ensure_groups(total_groups)
+      count.times do |k|
+        row = row_indices[k]
+        next if arr.null?(row)
+        @groups[group_ids[k]] << read_scalar(arr, row)
+      end
+    end
+
+    def evaluate(total_groups : Int32, pool : Columnar::MemoryPool) : Columnar::ColumnArray
+      list_builder = Columnar::ListArrayBuilder.new(total_groups, pool: pool)
+      flat_vals = [] of ScalarValue
+      begin
+        total_groups.times do |g|
+          list = g < @groups.size ? @groups[g] : nil
+          if list && !list.empty?
+            list_builder.append_list(list.size)
+            list.each { |v| flat_vals << v }
+          else
+            list_builder.append_null
+          end
+        end
+        child = build_flat_values(flat_vals, pool)
+        begin
+          list_builder.finish(child, Columnar::DataType.list(@elem_type))
+        rescue ex
+          child.release
+          raise ex
+        end
+      rescue ex
+        list_builder.release
+        raise ex
+      end
+    end
+
+    def merge_batch(
+      states : Array(Columnar::ColumnArray),
+      group_ids : Pointer(Int32),
+      row_count : Int32,
+      total_groups : Int32,
+    ) : Nil
+      return if row_count == 0
+      list_arr = states[0].as(Columnar::ListArray)
+      ensure_groups(total_groups)
+      row_count.times do |i|
+        next if list_arr.null?(i)
+        s, e = list_arr.value_range(i)
+        target = @groups[group_ids[i]]
+        k = s
+        while k < e
+          unless list_arr.values.null?(k)
+            target << read_scalar(list_arr.values, k)
+          end
+          k += 1
+        end
+      end
+    end
+
+    def release : Nil
+      @groups.clear
+    end
+
+    private def ensure_groups(needed : Int32) : Nil
+      while @groups.size < needed
+        @groups << [] of ScalarValue
+      end
+    end
+
+    private def read_scalar(arr : Columnar::ColumnArray, row : Int32) : ScalarValue
+      case arr
+      when Columnar::Int8Array     then ScalarValue.from(arr.raw_value(row))
+      when Columnar::Int16Array    then ScalarValue.from(arr.raw_value(row))
+      when Columnar::Int32Array    then ScalarValue.new(arr.data_type, arr.raw_value(row))
+      when Columnar::Int64Array    then ScalarValue.new(arr.data_type, arr.raw_value(row))
+      when Columnar::UInt8Array    then ScalarValue.from(arr.raw_value(row))
+      when Columnar::UInt16Array   then ScalarValue.from(arr.raw_value(row))
+      when Columnar::UInt32Array   then ScalarValue.from(arr.raw_value(row))
+      when Columnar::UInt64Array   then ScalarValue.from(arr.raw_value(row))
+      when Columnar::Float32Array  then ScalarValue.from(arr.raw_value(row))
+      when Columnar::Float64Array  then ScalarValue.from(arr.raw_value(row))
+      when Columnar::BooleanArray  then ScalarValue.from(arr.raw_value(row))
+      when Columnar::Utf8ViewArray then ScalarValue.from(String.new(arr.raw_bytes(row)))
+      else                              raise UnsupportedError.new("ARRAY_AGG not supported for #{arr.data_type}")
+      end
+    end
+
+    private def build_flat_values(vals : Array(ScalarValue), pool : Columnar::MemoryPool) : Columnar::ColumnArray
+      case @elem_type.kind
+      when .int8?   then Columnar::Int8Array.from_values(vals.map(&.value.as(Int8)), pool: pool)
+      when .int16?  then Columnar::Int16Array.from_values(vals.map(&.value.as(Int16)), pool: pool)
+      when .int32?, .date32?
+        Columnar::Int32Array.from_values(vals.map(&.value.as(Int32)), pool: pool, data_type: @elem_type)
+      when .int64?, .timestamp?, .duration?
+        Columnar::Int64Array.from_values(vals.map(&.value.as(Int64)), pool: pool, data_type: @elem_type)
+      when .uint8?     then Columnar::UInt8Array.from_values(vals.map(&.value.as(UInt8)), pool: pool)
+      when .uint16?    then Columnar::UInt16Array.from_values(vals.map(&.value.as(UInt16)), pool: pool)
+      when .uint32?    then Columnar::UInt32Array.from_values(vals.map(&.value.as(UInt32)), pool: pool)
+      when .uint64?    then Columnar::UInt64Array.from_values(vals.map(&.value.as(UInt64)), pool: pool)
+      when .float32?   then Columnar::Float32Array.from_values(vals.map(&.value.as(Float32)), pool: pool)
+      when .float64?   then Columnar::Float64Array.from_values(vals.map(&.value.as(Float64)), pool: pool)
+      when .boolean?   then Columnar::BooleanArray.from_values(vals.map(&.value.as(Bool)), pool: pool)
+      when .utf8_view? then Columnar::Utf8ViewArray.from_values(vals.map(&.value.as(String)), pool: pool)
+      else                  raise UnsupportedError.new("ARRAY_AGG not supported for #{@elem_type}")
+      end
+    end
+  end
+
+  # `MIN` / `MAX` / `FIRST` / `LAST` accumulator for `Utf8ViewArray` string columns.
+  class Utf8ExtremumGroupsAccumulator < GroupsAccumulator
+    @mode : ExtremumGroupsAccumulator::Mode
+    @pool : Columnar::MemoryPool
+    @vals = [] of String?
+
+    def initialize(@mode : ExtremumGroupsAccumulator::Mode, @pool : Columnar::MemoryPool = Columnar::MemoryPool.default)
+    end
+
+    def output_type : Columnar::DataType
+      Columnar::DataType.utf8_view
+    end
+
+    def update_batch(
+      values : Columnar::ColumnArray?,
+      group_ids : Pointer(Int32),
+      row_count : Int32,
+      total_groups : Int32,
+    ) : Nil
+      return if row_count == 0
+      arr = values.not_nil!.as(Columnar::Utf8ViewArray)
+      ensure_groups(total_groups)
+      row_count.times do |i|
+        next if arr.null?(i)
+        update_one(group_ids[i], String.new(arr.raw_bytes(i)))
+      end
+    end
+
+    def update_batch_indexed(
+      values : Columnar::ColumnArray?,
+      row_indices : Pointer(Int32),
+      group_ids : Pointer(Int32),
+      count : Int32,
+      total_groups : Int32,
+    ) : Nil
+      return if count == 0
+      arr = values.not_nil!.as(Columnar::Utf8ViewArray)
+      ensure_groups(total_groups)
+      count.times do |k|
+        row = row_indices[k]
+        next if arr.null?(row)
+        update_one(group_ids[k], String.new(arr.raw_bytes(row)))
+      end
+    end
+
+    def evaluate(total_groups : Int32, pool : Columnar::MemoryPool) : Columnar::ColumnArray
+      builder = Columnar::Utf8ViewArrayBuilder.new(total_groups, pool: pool)
+      begin
+        total_groups.times do |g|
+          if g < @vals.size && (v = @vals[g])
+            builder.append(v)
+          else
+            builder.append_null
+          end
+        end
+        builder.finish
+      rescue ex
+        builder.release
+        raise ex
+      end
+    end
+
+    def release : Nil
+      @vals.clear
+    end
+
+    private def ensure_groups(needed : Int32) : Nil
+      while @vals.size < needed
+        @vals << nil
+      end
+    end
+
+    private def update_one(gid : Int32, val : String) : Nil
+      cur = @vals[gid]
+      if cur.nil?
+        @vals[gid] = val
+        return
+      end
+      case @mode
+      when .min?  then @vals[gid] = val if val < cur
+      when .max?  then @vals[gid] = val if val > cur
+      when .last? then @vals[gid] = val
+      when .first?
+      end
+    end
+  end
+
   # Factory creating the appropriate `GroupsAccumulator` for a compiled aggregate.
   module AccumulatorFactory
     extend self
 
     def output_type(func : AggregateFunc, arg_type : Columnar::DataType?) : Columnar::DataType
       case func
-      when .count_all?, .count?
+      when .count_all?, .count?, .count_distinct?, .approx_count_distinct?
         Columnar::DataType.int64
-      when .avg?, .percentile?
+      when .avg?, .percentile?, .approx_percentile?, .stddev_pop?, .stddev_samp?, .variance_pop?, .variance_samp?
         Columnar::DataType.float64
+      when .string_agg?
+        Columnar::DataType.utf8_view
+      when .array_agg?
+        dt = arg_type || raise TypeError.new("ARRAY_AGG requires an argument")
+        Columnar::DataType.list(dt)
       when .sum?
         dt = arg_type || raise TypeError.new("SUM requires an argument")
         case dt.kind
@@ -752,8 +1719,14 @@ module Querious
 
     def supports_partial_merge?(func : AggregateFunc) : Bool
       case func
-      when .count_all?, .count?, .sum?, .min?, .max?, .avg? then true
-      else                                                       false
+      when .count_all?, .count?, .count_distinct?, .approx_count_distinct?,
+           .sum?, .min?, .max?, .avg?,
+           .percentile?, .approx_percentile?,
+           .stddev_pop?, .stddev_samp?, .variance_pop?, .variance_samp?,
+           .string_agg?, .array_agg?
+        true
+      else
+        false
       end
     end
 
@@ -761,6 +1734,10 @@ module Querious
       case func
       when .avg?
         [Columnar::DataType.float64, Columnar::DataType.int64]
+      when .stddev_pop?, .stddev_samp?, .variance_pop?, .variance_samp?
+        [Columnar::DataType.int64, Columnar::DataType.float64, Columnar::DataType.float64]
+      when .approx_count_distinct?, .count_distinct?, .approx_percentile?, .percentile?
+        [Columnar::DataType.utf8_view]
       else
         [output_type(func, arg_type)]
       end
@@ -771,12 +1748,22 @@ module Querious
       arg_type : Columnar::DataType?,
       pool : Columnar::MemoryPool,
       quantile : Float64 = 0.5,
+      delimiter : String = ",",
     ) : GroupsAccumulator
       case func
       when .count_all?
         CountGroupsAccumulator.new(true, pool)
       when .count?
         CountGroupsAccumulator.new(false, pool)
+      when .count_distinct?
+        CountDistinctGroupsAccumulator.new(pool)
+      when .approx_count_distinct?
+        ApproxCountDistinctGroupsAccumulator.new(pool)
+      when .string_agg?
+        StringAggGroupsAccumulator.new(delimiter, pool)
+      when .array_agg?
+        dt = arg_type || raise TypeError.new("ARRAY_AGG requires an argument")
+        ArrayAggGroupsAccumulator.new(dt, pool)
       when .sum?
         dt = arg_type || raise TypeError.new("SUM requires an argument")
         case dt.kind
@@ -822,6 +1809,42 @@ module Querious
         when .float64? then PercentileGroupsAccumulator(Float64).new(quantile, pool)
         else                raise UnsupportedError.new("PERCENTILE not implemented for #{dt}")
         end
+      when .approx_percentile?
+        dt = arg_type || raise TypeError.new("APPROX_PERCENTILE requires an argument")
+        case dt.kind
+        when .int8?    then ApproxPercentileGroupsAccumulator(Int8).new(quantile, pool)
+        when .int16?   then ApproxPercentileGroupsAccumulator(Int16).new(quantile, pool)
+        when .int32?   then ApproxPercentileGroupsAccumulator(Int32).new(quantile, pool)
+        when .int64?   then ApproxPercentileGroupsAccumulator(Int64).new(quantile, pool)
+        when .uint8?   then ApproxPercentileGroupsAccumulator(UInt8).new(quantile, pool)
+        when .uint16?  then ApproxPercentileGroupsAccumulator(UInt16).new(quantile, pool)
+        when .uint32?  then ApproxPercentileGroupsAccumulator(UInt32).new(quantile, pool)
+        when .uint64?  then ApproxPercentileGroupsAccumulator(UInt64).new(quantile, pool)
+        when .float32? then ApproxPercentileGroupsAccumulator(Float32).new(quantile, pool)
+        when .float64? then ApproxPercentileGroupsAccumulator(Float64).new(quantile, pool)
+        else                raise UnsupportedError.new("APPROX_PERCENTILE not implemented for #{dt}")
+        end
+      when .stddev_pop?, .stddev_samp?, .variance_pop?, .variance_samp?
+        dt = arg_type || raise TypeError.new("#{func.sql_name} requires an argument")
+        vmode = case func
+                when .stddev_pop?   then VarianceGroupsAccumulator::Mode::StddevPop
+                when .stddev_samp?  then VarianceGroupsAccumulator::Mode::StddevSamp
+                when .variance_pop? then VarianceGroupsAccumulator::Mode::VariancePop
+                else                     VarianceGroupsAccumulator::Mode::VarianceSamp
+                end
+        case dt.kind
+        when .int8?    then VarianceGroupsAccumulator(Int8).new(vmode, pool)
+        when .int16?   then VarianceGroupsAccumulator(Int16).new(vmode, pool)
+        when .int32?   then VarianceGroupsAccumulator(Int32).new(vmode, pool)
+        when .int64?   then VarianceGroupsAccumulator(Int64).new(vmode, pool)
+        when .uint8?   then VarianceGroupsAccumulator(UInt8).new(vmode, pool)
+        when .uint16?  then VarianceGroupsAccumulator(UInt16).new(vmode, pool)
+        when .uint32?  then VarianceGroupsAccumulator(UInt32).new(vmode, pool)
+        when .uint64?  then VarianceGroupsAccumulator(UInt64).new(vmode, pool)
+        when .float32? then VarianceGroupsAccumulator(Float32).new(vmode, pool)
+        when .float64? then VarianceGroupsAccumulator(Float64).new(vmode, pool)
+        else                raise UnsupportedError.new("#{func.sql_name} not implemented for #{dt}")
+        end
       when .min?, .max?, .first?, .last?
         dt = arg_type || raise TypeError.new("#{func.sql_name} requires an argument")
         mode = case func
@@ -836,13 +1859,14 @@ module Querious
         when .int32? then ExtremumGroupsAccumulator(Int32).new(mode, dt, pool)
         when .int64?, .timestamp?, .duration?
           ExtremumGroupsAccumulator(Int64).new(mode, dt, pool)
-        when .uint8?   then ExtremumGroupsAccumulator(UInt8).new(mode, dt, pool)
-        when .uint16?  then ExtremumGroupsAccumulator(UInt16).new(mode, dt, pool)
-        when .uint32?  then ExtremumGroupsAccumulator(UInt32).new(mode, dt, pool)
-        when .uint64?  then ExtremumGroupsAccumulator(UInt64).new(mode, dt, pool)
-        when .float32? then ExtremumGroupsAccumulator(Float32).new(mode, dt, pool)
-        when .float64? then ExtremumGroupsAccumulator(Float64).new(mode, dt, pool)
-        else                raise UnsupportedError.new("#{func.sql_name} not implemented for #{dt}")
+        when .uint8?     then ExtremumGroupsAccumulator(UInt8).new(mode, dt, pool)
+        when .uint16?    then ExtremumGroupsAccumulator(UInt16).new(mode, dt, pool)
+        when .uint32?    then ExtremumGroupsAccumulator(UInt32).new(mode, dt, pool)
+        when .uint64?    then ExtremumGroupsAccumulator(UInt64).new(mode, dt, pool)
+        when .float32?   then ExtremumGroupsAccumulator(Float32).new(mode, dt, pool)
+        when .float64?   then ExtremumGroupsAccumulator(Float64).new(mode, dt, pool)
+        when .utf8_view? then Utf8ExtremumGroupsAccumulator.new(mode, pool)
+        else                  raise UnsupportedError.new("#{func.sql_name} not implemented for #{dt}")
         end
       else
         raise UnsupportedError.new("Unsupported aggregate function #{func}")

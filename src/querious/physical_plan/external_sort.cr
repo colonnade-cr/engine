@@ -63,7 +63,8 @@ module Querious
           @disk_manager,
           @memory_budget_bytes,
           @output_batch_size,
-          context.memory_pool
+          context.memory_pool,
+          context.cancellation
         )
       end
 
@@ -77,16 +78,123 @@ module Querious
         getter key_cols : Array(Columnar::ColumnArray)
         property pos : Int32 = 0
 
-        def initialize(@batch : Columnar::RecordBatch, @key_cols : Array(Columnar::ColumnArray))
+        @reader : SpillReader?
+        @eof : Bool
+
+        def initialize(
+          @batch : Columnar::RecordBatch,
+          @key_cols : Array(Columnar::ColumnArray),
+          @reader : SpillReader? = nil,
+        )
+          @eof = @reader.nil?
+        end
+
+        def batch_exhausted? : Bool
+          @pos >= @batch.row_count
+        end
+
+        def has_more_batches? : Bool
+          !@eof
         end
 
         def exhausted? : Bool
-          @pos >= @batch.row_count
+          batch_exhausted? && @eof
+        end
+
+        # Loads the next batch from the streaming `SpillReader` when the current
+        # batch is exhausted. Returns `true` if a new batch was loaded, `false` if EOF.
+        def advance_batch!(&eval_keys : Columnar::RecordBatch -> Array(Columnar::ColumnArray)) : Bool
+          return false unless batch_exhausted?
+          reader = @reader
+          return false unless reader
+
+          @key_cols.each(&.release)
+          @key_cols.clear
+          @batch.release
+
+          while (nxt = reader.next_batch)
+            if nxt.empty?
+              nxt.release
+              next
+            end
+            begin
+              keys = yield nxt
+              @batch = nxt
+              @key_cols = keys
+              @pos = 0
+              return true
+            rescue ex
+              nxt.release
+              raise ex
+            end
+          end
+
+          @eof = true
+          reader.close
+          @reader = nil
+          false
         end
 
         def release : Nil
           @key_cols.each(&.release)
-          @batch.release
+          @key_cols.clear
+          @batch.release unless @eof && @pos >= @batch.row_count && @reader.nil? && @key_cols.empty? && released_batch?
+          @reader.try(&.close)
+          @reader = nil
+        end
+
+        @batch_released = false
+
+        private def released_batch? : Bool
+          @batch_released
+        end
+
+        def release_all : Nil
+          @key_cols.each(&.release)
+          @key_cols.clear
+          unless @batch_released
+            @batch.release
+            @batch_released = true
+          end
+          @reader.try(&.close)
+          @reader = nil
+          @eof = true
+        end
+
+        def advance_stream!(&eval_keys : Columnar::RecordBatch -> Array(Columnar::ColumnArray)) : Bool
+          return false unless batch_exhausted?
+          reader = @reader
+          return false unless reader
+
+          @key_cols.each(&.release)
+          @key_cols.clear
+          unless @batch_released
+            @batch.release
+            @batch_released = true
+          end
+
+          while (nxt = reader.next_batch)
+            if nxt.empty?
+              nxt.release
+              next
+            end
+            begin
+              keys = yield nxt
+              @batch = nxt
+              @batch_released = false
+              @key_cols = keys
+              @pos = 0
+              return true
+            rescue ex
+              nxt.release
+              raise ex
+            end
+          end
+
+          @eof = true
+          reader.close
+          @reader = nil
+          false
         end
       end
 
@@ -97,6 +205,7 @@ module Querious
         @budget : Int64
         @out_batch_size : Int32
         @pool : Columnar::MemoryPool
+        @cancellation : CancellationToken
 
         @spills = [] of SpillFile
         @runs = [] of RunCursor
@@ -105,7 +214,7 @@ module Querious
         @closed = false
         @wm_sent = false
 
-        def initialize(@input, @exprs, @disk, @budget, @out_batch_size, @pool)
+        def initialize(@input, @exprs, @disk, @budget, @out_batch_size, @pool, @cancellation = CancellationToken.new)
         end
 
         def schema : Columnar::Schema
@@ -114,6 +223,7 @@ module Querious
 
         def next_message : StreamMessage
           return EndOfStream.new if @closed || @finished
+          @cancellation.check!
 
           prepare_runs unless @prepared
 
@@ -127,21 +237,23 @@ module Querious
             return EndOfStream.new
           end
 
-          # Fast path: single in-memory sorted run -> emit chunks zero-copy via slice
+          # Fast path: single active run -> emit chunks zero-copy via slice and advance streaming reader
           if @runs.size == 1
             cur = @runs[0]
             remaining = cur.batch.row_count - cur.pos
             take_n = Math.min(remaining, @out_batch_size)
             chunk = cur.batch.slice(cur.pos, take_n)
             cur.pos += take_n
-            if cur.exhausted?
-              cur.release
-              @runs.clear
+            if cur.batch_exhausted?
+              unless cur.advance_stream! { |b| eval_sort_keys(b) }
+                cur.release_all
+                @runs.clear
+              end
             end
             return chunk
           end
 
-          # K-way merge across sorted runs into an output batch of up to `@out_batch_size` rows
+          # K-way streaming merge across active runs into an output batch of up to `@out_batch_size` rows
           emit_merged_chunk
         end
 
@@ -159,6 +271,7 @@ module Querious
 
           begin
             @input.each_batch do |b|
+              @cancellation.check!
               if b.empty?
                 b.release
                 next
@@ -172,7 +285,7 @@ module Querious
                 buffered.clear
                 buffered_bytes = 0_i64
                 begin
-                  @spills << @disk.spill_batches([sorted], @pool)
+                  @spills << spill_in_chunks(sorted)
                 ensure
                   sorted.release
                 end
@@ -181,23 +294,33 @@ module Querious
 
             # Handle final in-memory run
             unless buffered.empty?
+              @cancellation.check!
               sorted = sort_chunks(buffered)
               buffered.each(&.release)
               buffered.clear
-              @runs << build_cursor(sorted)
+              @runs << build_cursor(sorted, nil)
             end
 
-            # Reload spilled sorted runs for k-way merge
+            # Open streaming SpillReaders for each spilled sorted run (1 batch in RAM per spill file!)
             @spills.each do |sf|
-              loaded = @disk.read_spill(sf, @input.schema, @pool)
+              @cancellation.check!
+              reader = @disk.open_spill_reader(sf, @input.schema, @pool)
+              loaded = false
               begin
-                unless loaded.empty?
-                  merged = loaded.size == 1 ? loaded[0].retain : Columnar::Kernels.concat_batches(loaded, @input.schema, @pool)
-                  @runs << build_cursor(merged)
+                while (first_batch = reader.next_batch)
+                  if first_batch.empty?
+                    first_batch.release
+                    next
+                  end
+                  @runs << build_cursor(first_batch, reader)
+                  loaded = true
+                  break
                 end
-              ensure
-                loaded.each(&.release)
+              rescue ex
+                reader.close
+                raise ex
               end
+              reader.close unless loaded
             end
           rescue ex
             buffered.each(&.release)
@@ -206,13 +329,35 @@ module Querious
           end
         end
 
+        private def spill_in_chunks(sorted : Columnar::RecordBatch) : SpillFile
+          total = sorted.row_count
+          if total <= @out_batch_size
+            return @disk.spill_batches([sorted], @pool)
+          end
+          chunks = [] of Columnar::RecordBatch
+          begin
+            off = 0
+            while off < total
+              len = Math.min(@out_batch_size, total - off)
+              chunks << sorted.slice(off, len)
+              off += len
+            end
+            @disk.spill_batches(chunks, @pool)
+          ensure
+            chunks.each(&.release)
+          end
+        end
+
         private def emit_merged_chunk : Columnar::RecordBatch
-          # Pick up to `@out_batch_size` smallest rows across all active runs
+          @cancellation.check!
+          # Pick up to `@out_batch_size` smallest rows across all active runs.
+          # Stop early if a cursor's current batch runs out and still has more spilled
+          # batches so picks remain valid against currently loaded batches.
           picks = Array({Int32, Int32}).new(@out_batch_size) # {run_idx, row_idx}
           while picks.size < @out_batch_size
             best_run = -1
             @runs.each_with_index do |cur, idx|
-              next if cur.exhausted?
+              next if cur.batch_exhausted?
               if best_run == -1 || compare_cursors(cur, @runs[best_run]) < 0
                 best_run = idx
               end
@@ -221,17 +366,21 @@ module Querious
             chosen = @runs[best_run]
             picks << {best_run, chosen.pos}
             chosen.pos += 1
+            break if chosen.batch_exhausted? && chosen.has_more_batches?
           end
 
-          # Remove exhausted runs immediately
           # Build output columns by gathering from each picked {run_idx, row_idx}
           cols = materialize_picked_rows(picks)
 
-          # Release runs that are now completely exhausted
+          # Advance any cursor whose current batch was consumed; release fully exhausted runs
           @runs.reject! do |cur|
-            if cur.exhausted?
-              cur.release
-              true
+            if cur.batch_exhausted?
+              if cur.advance_stream! { |b| eval_sort_keys(b) }
+                false
+              else
+                cur.release_all
+                true
+              end
             else
               false
             end
@@ -261,10 +410,22 @@ module Querious
           out_len : Int32,
         ) : Columnar::ColumnArray
           case dt.kind
-          when .int64?, .timestamp?, .duration?
-            gather_prim(Int64, dt, col_idx, picks, out_len)
+          when .int8?
+            gather_prim(Int8, dt, col_idx, picks, out_len)
+          when .int16?
+            gather_prim(Int16, dt, col_idx, picks, out_len)
           when .int32?, .date32?
             gather_prim(Int32, dt, col_idx, picks, out_len)
+          when .int64?, .timestamp?, .duration?
+            gather_prim(Int64, dt, col_idx, picks, out_len)
+          when .uint8?
+            gather_prim(UInt8, dt, col_idx, picks, out_len)
+          when .uint16?
+            gather_prim(UInt16, dt, col_idx, picks, out_len)
+          when .uint32?
+            gather_prim(UInt32, dt, col_idx, picks, out_len)
+          when .uint64?
+            gather_prim(UInt64, dt, col_idx, picks, out_len)
           when .float64?
             gather_prim(Float64, dt, col_idx, picks, out_len)
           when .float32?
@@ -349,9 +510,9 @@ module Querious
           end
         end
 
-        private def build_cursor(batch : Columnar::RecordBatch) : RunCursor
+        private def build_cursor(batch : Columnar::RecordBatch, reader : SpillReader? = nil) : RunCursor
           keys = eval_sort_keys(batch)
-          RunCursor.new(batch, keys)
+          RunCursor.new(batch, keys, reader)
         end
 
         private def eval_sort_keys(batch : Columnar::RecordBatch) : Array(Columnar::ColumnArray)
@@ -406,8 +567,14 @@ module Querious
         @[AlwaysInline]
         private def compare_cells(ca : Columnar::ColumnArray, ra : Int32, cb : Columnar::ColumnArray, rb : Int32) : Int32
           case ca
-          when Columnar::Int64Array   then ca.raw_value(ra) <=> cb.as(Columnar::Int64Array).raw_value(rb)
+          when Columnar::Int8Array    then ca.raw_value(ra) <=> cb.as(Columnar::Int8Array).raw_value(rb)
+          when Columnar::Int16Array   then ca.raw_value(ra) <=> cb.as(Columnar::Int16Array).raw_value(rb)
           when Columnar::Int32Array   then ca.raw_value(ra) <=> cb.as(Columnar::Int32Array).raw_value(rb)
+          when Columnar::Int64Array   then ca.raw_value(ra) <=> cb.as(Columnar::Int64Array).raw_value(rb)
+          when Columnar::UInt8Array   then ca.raw_value(ra) <=> cb.as(Columnar::UInt8Array).raw_value(rb)
+          when Columnar::UInt16Array  then ca.raw_value(ra) <=> cb.as(Columnar::UInt16Array).raw_value(rb)
+          when Columnar::UInt32Array  then ca.raw_value(ra) <=> cb.as(Columnar::UInt32Array).raw_value(rb)
+          when Columnar::UInt64Array  then ca.raw_value(ra) <=> cb.as(Columnar::UInt64Array).raw_value(rb)
           when Columnar::Float64Array then compare_float(ca.raw_value(ra), cb.as(Columnar::Float64Array).raw_value(rb))
           when Columnar::Float32Array then compare_float(ca.raw_value(ra), cb.as(Columnar::Float32Array).raw_value(rb))
           when Columnar::BooleanArray then (ca.raw_value(ra) ? 1 : 0) <=> (cb.as(Columnar::BooleanArray).raw_value(rb) ? 1 : 0)
@@ -435,19 +602,11 @@ module Querious
         end
 
         private def estimate_batch_bytes(batch : Columnar::RecordBatch) : Int64
-          total = 0_i64
-          batch.columns.each do |c|
-            if bw = c.data_type.primitive_byte_width
-              total += batch.row_count.to_i64 * bw
-            else
-              total += batch.row_count.to_i64 * 16
-            end
-          end
-          total
+          ColumnarSpillCodec.estimate_batch_bytes(batch)
         end
 
         private def cleanup_resources : Nil
-          @runs.each(&.release)
+          @runs.each(&.release_all)
           @runs.clear
           @spills.each { |sf| @disk.delete_spill(sf) }
           @spills.clear

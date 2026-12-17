@@ -3,6 +3,7 @@ require "../physical_plan/repartition"
 require "../physical_plan/hash_aggregate"
 require "../physical_plan/hash_join"
 require "../physical_plan/sort"
+require "../physical_plan/external_sort"
 
 module Querious
   struct PhysicalOptimizerConfig
@@ -159,19 +160,30 @@ module Querious
                     changed ? node.with_new_children(new_kids) : node
                   end
 
-        if current.is_a?(Physical::LimitExec) && (fetch = current.fetch) && current.input.is_a?(Physical::SortExec)
-          sort = current.input.as(Physical::SortExec)
-          total_k = current.skip + fetch
-          eff_k = if existing = sort.fetch
-                    Math.min(existing, total_k)
-                  else
-                    total_k
-                  end
-          topk = Physical::SortExec.new(sort.input, sort.exprs, eff_k)
-          if current.skip == 0_i64
-            return topk
-          else
-            return Physical::LimitExec.new(topk, current.skip, fetch)
+        if current.is_a?(Physical::LimitExec) && (fetch = current.fetch)
+          if current.input.is_a?(Physical::SortExec)
+            sort = current.input.as(Physical::SortExec)
+            total_k = current.skip + fetch
+            eff_k = if existing = sort.fetch
+                      Math.min(existing, total_k)
+                    else
+                      total_k
+                    end
+            topk = Physical::SortExec.new(sort.input, sort.exprs, eff_k)
+            if current.skip == 0_i64
+              return topk
+            else
+              return Physical::LimitExec.new(topk, current.skip, fetch)
+            end
+          elsif current.input.is_a?(Physical::ExternalSortExec) && (current.skip + fetch) <= 100_000_i64
+            ext = current.input.as(Physical::ExternalSortExec)
+            total_k = current.skip + fetch
+            topk = Physical::SortExec.new(ext.input, ext.exprs, total_k)
+            if current.skip == 0_i64
+              return topk
+            else
+              return Physical::LimitExec.new(topk, current.skip, fetch)
+            end
           end
         end
 
@@ -211,9 +223,9 @@ module Querious
            current.join_type.inner? &&
            !current.build_left? &&
            current.left.boundedness.bounded?
-          left_est = current.left.estimated_row_count
-          right_est = current.right.estimated_row_count
-          if left_est && right_est && left_est < right_est
+          left_cost = estimate_build_cost(current.left)
+          right_cost = estimate_build_cost(current.right)
+          if left_cost && right_cost && left_cost < right_cost
             return Physical::HashJoinExec.new(
               current.left,
               current.right,
@@ -227,6 +239,18 @@ module Querious
         end
 
         current
+      end
+
+      private def estimate_build_cost(plan : ExecutionPlan) : Int64?
+        if st = plan.statistics
+          if bytes = st.total_byte_size
+            return bytes
+          end
+          if rows = st.row_count
+            return rows
+          end
+        end
+        plan.estimated_row_count
       end
     end
 
@@ -248,13 +272,10 @@ module Querious
       end
 
       private def rewrite(node : ExecutionPlan, target_partitions : Int32) : ExecutionPlan
-        # Shard multi-batch MemorySourceExec across target_partitions when no fetch limit
-        if node.is_a?(Physical::MemorySourceExec) && node.partitions == 1 && node.fetch.nil? && node.batches.size > 1
-          # Reconstruct with multi-partition scanning using full schema from batches[0]
-          full_schema = node.batches[0].schema
-          return Physical::MemorySourceExec.new(
-            full_schema, node.batches, node.projection, node.fetch, partitions: target_partitions
-          )
+        # Allow any leaf scan operator (MemorySourceExec or custom partitioned scan)
+        # to shard itself across `target_partitions`.
+        if node.children.empty?
+          return node.with_target_partitions(target_partitions)
         end
 
         kids = node.children
@@ -304,7 +325,13 @@ module Querious
             partial_fields << Columnar::Field.new("__state_#{a_idx}_#{s_idx}", st_dt, nullable: true)
           end
           final_specs << Physical::PhysicalAggregateSpec.new(
-            spec.func, nil, spec.output_name, arg_type: spec.arg_type, state_indices: st_indices
+            spec.func,
+            nil,
+            spec.output_name,
+            arg_type: spec.arg_type,
+            state_indices: st_indices,
+            quantile: spec.quantile,
+            delimiter: spec.delimiter
           )
         end
 
