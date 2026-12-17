@@ -239,7 +239,7 @@ module Querious
                   end
                   list
                 end
-        MemoryStream.new(@schema, shard, @projection, @fetch, context.cancellation)
+        MemoryStream.new(@schema, shard, @projection, @fetch, context)
       end
 
       def describe(io : IO, indent : Int32 = 0) : Nil
@@ -259,13 +259,15 @@ module Querious
         @batches : Array(Columnar::RecordBatch)
         @projection : Array(Int32)?
         @fetch : Int64?
+        @context : TaskContext
         @cancellation : CancellationToken
         @index = 0
         @emitted = 0_i64
         @watermark_sent = false
         @closed = false
 
-        def initialize(@schema, @batches, @projection, @fetch, @cancellation)
+        def initialize(@schema, @batches, @projection, @fetch, @context)
+          @cancellation = @context.cancellation
         end
 
         def next_message : StreamMessage
@@ -293,6 +295,13 @@ module Querious
                 batch.release
                 batch = sliced
               end
+            end
+
+            begin
+              @context.record_scan_bytes!(ColumnarSpillCodec.estimate_batch_bytes(batch))
+            rescue ex
+              batch.release
+              raise ex
             end
 
             @emitted += batch.row_count
@@ -345,7 +354,7 @@ module Querious
 
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         raise ArgumentError.new("ChannelSourceExec only has 1 partition, got #{partition}") unless partition == 0
-        ChannelInputStream.new(@schema, @channel, @projection, @fetch, context.cancellation)
+        ChannelInputStream.new(@schema, @channel, @projection, @fetch, context)
       end
 
       def describe(io : IO, indent : Int32 = 0) : Nil
@@ -364,11 +373,13 @@ module Querious
         @channel : Channel(StreamMessage)
         @projection : Array(Int32)?
         @fetch : Int64?
+        @context : TaskContext
         @cancellation : CancellationToken
         @emitted = 0_i64
         @closed = Atomic(Bool).new(false)
 
-        def initialize(@schema, @channel, @projection, @fetch, @cancellation)
+        def initialize(@schema, @channel, @projection, @fetch, @context)
+          @cancellation = @context.cancellation
         end
 
         def next_message : StreamMessage
@@ -407,6 +418,14 @@ module Querious
                 batch.release
                 batch = sliced
               end
+            end
+
+            begin
+              @context.record_scan_bytes!(ColumnarSpillCodec.estimate_batch_bytes(batch))
+            rescue ex
+              batch.release
+              close
+              raise ex
             end
 
             @emitted += batch.row_count

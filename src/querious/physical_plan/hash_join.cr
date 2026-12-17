@@ -20,6 +20,9 @@ module Querious
       getter schema : Columnar::Schema
       getter? build_left : Bool
 
+      @build_mutex = Mutex.new
+      @shared_builds = {} of UInt64 => SharedBuildCoordinator
+
       def initialize(
         @left : ExecutionPlan,
         @right : ExecutionPlan,
@@ -56,19 +59,68 @@ module Querious
       end
 
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
-        HashJoinStream.new(
-          @left.execute(partition, context),
-          @right.execute(partition, context),
-          @left_key_indices,
-          @right_key_indices,
-          @join_type,
-          @schema,
-          context.memory_pool,
-          @build_left,
-          context.cancellation,
-          context.disk_manager,
-          context.spill_memory_budget
-        )
+        probe_plan = @build_left ? @right : @left
+        build_plan = @build_left ? @left : @right
+        probe_parts = probe_plan.output_partitions
+        build_parts = build_plan.output_partitions
+
+        if partition < 0 || partition >= probe_parts
+          raise ArgumentError.new("HashJoinExec partition #{partition} out of range 0...#{probe_parts}")
+        end
+
+        if probe_parts > 1 && build_parts == 1
+          coord = @build_mutex.synchronize do
+            key = context.object_id
+            @shared_builds[key] ||= SharedBuildCoordinator.new(
+              build_plan,
+              @build_left ? @left_key_indices : @right_key_indices,
+              probe_plan.schema,
+              @build_left ? @right_key_indices : @left_key_indices,
+              @join_type,
+              @build_left,
+              probe_parts,
+              context,
+              -> { @build_mutex.synchronize { @shared_builds.delete(key); nil } }
+            )
+          end
+
+          probe_stream = probe_plan.execute(partition, context)
+          HashJoinStream.new(
+            @build_left ? nil : probe_stream,
+            @build_left ? probe_stream : nil,
+            @left.schema,
+            @right.schema,
+            @left_key_indices,
+            @right_key_indices,
+            @join_type,
+            @schema,
+            context.memory_pool,
+            @build_left,
+            context.cancellation,
+            context.disk_manager,
+            context.spill_memory_budget,
+            shared_build: coord
+          )
+        else
+          build_part = build_parts == 1 ? 0 : partition
+          left_stream = @build_left ? @left.execute(build_part, context) : @left.execute(partition, context)
+          right_stream = @build_left ? @right.execute(partition, context) : @right.execute(build_part, context)
+          HashJoinStream.new(
+            left_stream,
+            right_stream,
+            @left.schema,
+            @right.schema,
+            @left_key_indices,
+            @right_key_indices,
+            @join_type,
+            @schema,
+            context.memory_pool,
+            @build_left,
+            context.cancellation,
+            context.disk_manager,
+            context.spill_memory_budget
+          )
+        end
       end
 
       def describe(io : IO, indent : Int32 = 0) : Nil
@@ -81,13 +133,270 @@ module Querious
         @right.describe(io, indent + 1)
       end
 
+      # Coordinates a single-partition build side shared safely across `P > 1`
+      # probe partitions. Executes `build_plan.execute(0, context)` exactly ONCE
+      # under `@build_mutex`, exposes the read-only hash table & retained build
+      # batch to all probe partitions, and deterministically releases all build
+      # resources when the final probe partition finishes or closes.
+      private class SharedBuildCoordinator
+        getter build_batch : Columnar::RecordBatch? = nil
+        getter table : Columnar::FlatGroupTable? = nil
+        getter build_rows_by_group = [] of Array(Int32)
+        getter single_build_rows = [] of UInt32
+        getter? unique_build_keys = true
+        getter? spilled_mode = false
+        getter build_part_spills : Array(Array(SpillFile))
+        getter right_matched : Array(Bool)? = nil
+
+        @build_plan : ExecutionPlan
+        @build_keys : Array(Int32)
+        @join_type : JoinType
+        @build_left : Bool
+        @context : TaskContext
+        @pool : Columnar::MemoryPool
+        @cancellation : CancellationToken
+        @disk : DiskManager?
+        @spill_budget : Int64?
+        @on_cleanup : Proc(Nil)
+        @single_raw_key : Bool = false
+        @reservation : Columnar::MemoryReservation
+
+        @build_mutex = Mutex.new
+        @matched_mutex = Mutex.new
+        @built = false
+        @build_error : Exception? = nil
+        @remaining_partitions : Atomic(Int32)
+        @released = Atomic(Bool).new(false)
+
+        def initialize(
+          @build_plan,
+          @build_keys,
+          probe_schema : Columnar::Schema,
+          probe_keys : Array(Int32),
+          @join_type,
+          @build_left,
+          total_probe_partitions : Int32,
+          @context,
+          @on_cleanup,
+        )
+          @pool = @context.memory_pool
+          @cancellation = @context.cancellation
+          @disk = @context.disk_manager
+          @spill_budget = @context.spill_memory_budget
+          @reservation = Columnar::MemoryReservation.new(@pool)
+          @remaining_partitions = Atomic(Int32).new(total_probe_partitions)
+          @build_part_spills = Array(Array(SpillFile)).new(HashJoinStream::SPILL_PARTITIONS) { [] of SpillFile }
+
+          if @build_keys.size == 1 && probe_keys.size == 1
+            bt = @build_plan.schema[@build_keys[0]].data_type
+            pt = probe_schema[probe_keys[0]].data_type
+            @single_raw_key = (bt.kind == pt.kind) && HashJoinStream.raw_key_supported?(bt)
+          end
+        end
+
+        def ensure_built! : Nil
+          @build_mutex.synchronize do
+            if err = @build_error
+              raise err
+            end
+            return if @built
+            @built = true
+            begin
+              build_once!
+            rescue ex
+              @build_error = ex
+              release_build_resources!
+              raise ex
+            end
+          end
+        end
+
+        def mark_right_matched(build_indices : Array(Int32)) : Nil
+          return unless rm = @right_matched
+          @matched_mutex.synchronize do
+            build_indices.each do |br|
+              rm[br] = true if br >= 0
+            end
+          end
+        end
+
+        def finish_partition(emit_unmatched : Bool, &block : Columnar::RecordBatch, Array(Bool) -> Nil) : Nil
+          prev = @remaining_partitions.sub(1)
+          if prev == 1
+            begin
+              if emit_unmatched && (bb = @build_batch) && (rm = @right_matched)
+                yield bb, rm
+              end
+            ensure
+              release_all!
+            end
+          end
+        end
+
+        def finalize : Nil
+          release_all!
+        end
+
+        private def build_once! : Nil
+          bstream = @build_plan.execute(0, @context)
+          chunks = [] of Columnar::RecordBatch
+          build_bytes = 0_i64
+          budget = @spill_budget
+          # Multi-partition Grace spill is supported for joins that do not need
+          # cross-partition unmatched-right tracking.
+          allow_spill = !@disk.nil? && !budget.nil? && !(!@build_left && (@join_type.right? || @join_type.full?))
+
+          begin
+            bstream.each_batch do |b|
+              @cancellation.check!
+              if b.empty?
+                b.release
+                next
+              end
+              chunks << b
+              build_bytes += ColumnarSpillCodec.estimate_batch_bytes(b)
+
+              if allow_spill && build_bytes >= budget.not_nil!
+                @spilled_mode = true
+                chunks.each { |cb| HashJoinStream.partition_batch_to_disk(cb, @build_keys, @build_part_spills, @disk.not_nil!, @pool) }
+                chunks.each(&.release)
+                chunks.clear
+                build_bytes = 0_i64
+                break
+              end
+            end
+
+            if @spilled_mode
+              bstream.each_batch do |b|
+                @cancellation.check!
+                begin
+                  HashJoinStream.partition_batch_to_disk(b, @build_keys, @build_part_spills, @disk.not_nil!, @pool) unless b.empty?
+                ensure
+                  b.release
+                end
+              end
+              return
+            end
+
+            return if chunks.empty?
+
+            dense = if chunks.size == 1 && !chunks[0].filtered?
+                      chunks[0].retain
+                    else
+                      Columnar::Kernels.concat_batches(chunks, bstream.schema, @pool)
+                    end
+            build_index_from_batch!(dense)
+          ensure
+            chunks.each(&.release)
+            bstream.close
+          end
+        end
+
+        private def build_index_from_batch!(dense : Columnar::RecordBatch) : Nil
+          @build_batch = dense
+          meta_bytes = dense.row_count.to_i64 * 16_i64
+          @reservation.grow(meta_bytes) if meta_bytes > 0
+
+          tbl = Columnar::FlatGroupTable.new(Math.max(64, dense.row_count * 2), pool: @pool)
+          @table = tbl
+          if !@build_left && (@join_type.right? || @join_type.full?)
+            @right_matched = Array(Bool).new(dense.row_count, false)
+          end
+
+          if @single_raw_key
+            build_single_raw(dense[@build_keys[0]], dense.row_count, tbl)
+          else
+            key_cols = @build_keys.map { |idx| dense[idx] }
+            encoded = Columnar::RowEncoder.encode(key_cols, dense.row_count, @pool)
+            begin
+              dense.row_count.times do |r|
+                next if key_cols.any? { |c| c.null?(r) }
+                ptr = encoded.row_ptr(r)
+                len = encoded.row_len(r)
+                h = Columnar::RowEncoder.hash_bytes(ptr, len)
+                gid, inserted = tbl.find_or_insert(ptr, len, h)
+                record_build_row(gid, inserted, r)
+              end
+            ensure
+              encoded.release
+            end
+          end
+        end
+
+        private def build_single_raw(col : Columnar::ColumnArray, row_count : Int32, tbl : Columnar::FlatGroupTable) : Nil
+          has_nulls = col.null_count > 0
+          case col
+          when Columnar::Utf8ViewArray
+            row_count.times do |r|
+              next if has_nulls && col.null?(r)
+              raw = col.raw_bytes(r)
+              h = Columnar::RowEncoder.hash_bytes(raw.to_unsafe, raw.size)
+              gid, inserted = tbl.find_or_insert(raw.to_unsafe, raw.size, h)
+              record_build_row(gid, inserted, r)
+            end
+          when Columnar::Int64Array  then insert_prim_keys(col, row_count, tbl, has_nulls)
+          when Columnar::UInt64Array then insert_prim_keys(col, row_count, tbl, has_nulls)
+          when Columnar::Int32Array  then insert_prim_keys(col, row_count, tbl, has_nulls)
+          when Columnar::UInt32Array then insert_prim_keys(col, row_count, tbl, has_nulls)
+          end
+        end
+
+        private def insert_prim_keys(col : Columnar::PrimitiveArray(T), row_count : Int32, tbl : Columnar::FlatGroupTable, has_nulls : Bool) : Nil forall T
+          ptr = col.values_ptr
+          row_count.times do |r|
+            next if has_nulls && col.null?(r)
+            p = (ptr + r).as(Pointer(UInt8))
+            h = HashJoinStream.hash_prim(ptr[r])
+            gid, inserted = tbl.find_or_insert(p, sizeof(T), h)
+            record_build_row(gid, inserted, r)
+          end
+        end
+
+        @[AlwaysInline]
+        private def record_build_row(gid : Int32, inserted : Bool, row : Int32) : Nil
+          if inserted
+            @build_rows_by_group << [row]
+            @single_build_rows << row.to_u32
+          else
+            @unique_build_keys = false
+            @build_rows_by_group[gid] << row
+          end
+        end
+
+        private def release_build_resources! : Nil
+          @build_batch.try(&.release)
+          @build_batch = nil
+          @table.try(&.release)
+          @table = nil
+          @build_rows_by_group.clear
+          @single_build_rows.clear
+          @unique_build_keys = true
+          @right_matched = nil
+          @reservation.release
+          if disk = @disk
+            @build_part_spills.each do |list|
+              list.each { |sf| disk.delete_spill(sf) }
+              list.clear
+            end
+          end
+        end
+
+        private def release_all! : Nil
+          return if @released.swap(true)
+          release_build_resources!
+          @on_cleanup.call
+        end
+      end
+
       private class HashJoinStream < RecordBatchStream
         getter schema : Columnar::Schema
 
         SPILL_PARTITIONS = 8
 
-        @left_stream : RecordBatchStream
-        @right_stream : RecordBatchStream
+        @left_stream : RecordBatchStream?
+        @right_stream : RecordBatchStream?
+        @left_schema : Columnar::Schema
+        @right_schema : Columnar::Schema
         @left_keys : Array(Int32)
         @right_keys : Array(Int32)
         @join_type : JoinType
@@ -96,6 +405,8 @@ module Querious
         @cancellation : CancellationToken
         @disk : DiskManager?
         @spill_budget : Int64?
+        @shared_build : SharedBuildCoordinator?
+        @shared_released = Atomic(Bool).new(false)
         @reservation : Columnar::MemoryReservation
         @single_raw_key : Bool = false
 
@@ -116,6 +427,8 @@ module Querious
         def initialize(
           @left_stream,
           @right_stream,
+          @left_schema,
+          @right_schema,
           @left_keys,
           @right_keys,
           @join_type,
@@ -125,16 +438,17 @@ module Querious
           @cancellation = CancellationToken.new,
           @disk = nil,
           @spill_budget = nil,
+          @shared_build = nil,
         )
           @reservation = Columnar::MemoryReservation.new(@pool)
           if @left_keys.size == 1 && @right_keys.size == 1
-            lt = @left_stream.schema[@left_keys[0]].data_type
-            rt = @right_stream.schema[@right_keys[0]].data_type
-            @single_raw_key = (lt.kind == rt.kind) && raw_key_supported?(lt)
+            lt = @left_schema[@left_keys[0]].data_type
+            rt = @right_schema[@right_keys[0]].data_type
+            @single_raw_key = (lt.kind == rt.kind) && HashJoinStream.raw_key_supported?(lt)
           end
         end
 
-        private def raw_key_supported?(dt : Columnar::DataType) : Bool
+        def self.raw_key_supported?(dt : Columnar::DataType) : Bool
           case dt.kind
           when .utf8_view?, .int64?, .uint64?, .int32?, .uint32?, .timestamp?, .duration?, .date32?
             true
@@ -143,12 +457,76 @@ module Querious
           end
         end
 
+        @[AlwaysInline]
+        def self.hash_prim(v : T) : UInt64 forall T
+          h = v.to_u64! ^ 0x9e3779b97f4a7c15_u64
+          h ^= h >> 30
+          h &*= 0xbf58476d1ce4e5b9_u64
+          h ^= h >> 27
+          h &*= 0x94d049bb133111eb_u64
+          h ^ (h >> 31)
+        end
+
+        def self.partition_batch_to_disk(
+          raw_batch : Columnar::RecordBatch,
+          key_indices : Array(Int32),
+          dest_spills : Array(Array(SpillFile)),
+          disk : DiskManager,
+          pool : Columnar::MemoryPool,
+        ) : Nil
+          dense = raw_batch.filtered? ? Columnar::Kernels.compact(raw_batch, pool) : raw_batch.retain
+          begin
+            key_cols = key_indices.map { |idx| dense[idx] }
+            encoded = Columnar::RowEncoder.encode(key_cols, dense.row_count, pool)
+            buckets = Array(Array(UInt32)).new(SPILL_PARTITIONS) { [] of UInt32 }
+            begin
+              dense.row_count.times do |r|
+                if key_cols.any? { |c| c.null?(r) }
+                  buckets[0] << r.to_u32
+                else
+                  h = Columnar::RowEncoder.hash_bytes(encoded.row_ptr(r), encoded.row_len(r))
+                  buckets[(h % SPILL_PARTITIONS.to_u64).to_i32] << r.to_u32
+                end
+              end
+            ensure
+              encoded.release
+            end
+
+            SPILL_PARTITIONS.times do |p|
+              rows = buckets[p]
+              next if rows.empty?
+              sel = Columnar::SelectionVector.from_indices(rows, pool: pool)
+              begin
+                cols = dense.columns.map { |c| Columnar::Kernels.take(c, sel, pool) }
+                part_batch = Columnar::RecordBatch.new(dense.schema, cols, rows.size, nil)
+                begin
+                  dest_spills[p] << disk.spill_batches([part_batch], pool)
+                ensure
+                  part_batch.release
+                end
+              ensure
+                sel.release
+              end
+            end
+          ensure
+            dense.release
+          end
+        end
+
         private def probe_stream : RecordBatchStream
-          @build_left ? @right_stream : @left_stream
+          (@build_left ? @right_stream : @left_stream).not_nil!
         end
 
         private def build_stream : RecordBatchStream
-          @build_left ? @left_stream : @right_stream
+          (@build_left ? @left_stream : @right_stream).not_nil!
+        end
+
+        private def build_schema : Columnar::Schema
+          @build_left ? @left_schema : @right_schema
+        end
+
+        private def probe_schema : Columnar::Schema
+          @build_left ? @right_schema : @left_schema
         end
 
         private def build_keys : Array(Int32)
@@ -176,8 +554,13 @@ module Querious
             msg = pstream.next_message
             case msg
             when EndOfStream
-              emit_unmatched_right if !@build_left && (@join_type.right? || @join_type.full?)
-              release_build_state
+              if coord = @shared_build
+                want_unmatched = !@build_left && (@join_type.right? || @join_type.full?)
+                release_shared_partition!(emit_unmatched: want_unmatched)
+              else
+                emit_unmatched_right if !@build_left && (@join_type.right? || @join_type.full?)
+                release_build_state
+              end
               @ready << EndOfStream.new
               return @ready.shift
             when Columnar::RecordBatch
@@ -201,17 +584,54 @@ module Querious
           @closed = true
           release_build_state
           cleanup_grace_spills
+          release_shared_partition!(emit_unmatched: false)
           until @ready.empty?
             msg = @ready.shift
             msg.release if msg.is_a?(Columnar::RecordBatch)
           end
-          @left_stream.close
-          @right_stream.close
+          @left_stream.try(&.close)
+          @right_stream.try(&.close)
+        end
+
+        private def release_shared_partition!(emit_unmatched : Bool) : Nil
+          if coord = @shared_build
+            return if @shared_released.swap(true)
+            unless @spilled_mode
+              @build_batch = nil
+              @table = nil
+            end
+            coord.finish_partition(emit_unmatched) do |bb, rm|
+              emit_unmatched_right_from(bb, rm)
+            end
+          end
         end
 
         private def ensure_built! : Nil
           return if @built
           @built = true
+
+          if coord = @shared_build
+            coord.ensure_built!
+            if coord.spilled_mode?
+              @spilled_mode = true
+              pkeys = probe_keys
+              probe_stream.each_batch do |b|
+                @cancellation.check!
+                begin
+                  partition_batch_to_disk(b, pkeys, @probe_part_spills) unless b.empty?
+                ensure
+                  b.release
+                end
+              end
+            else
+              @build_batch = coord.build_batch
+              @table = coord.table
+              @build_rows_by_group = coord.build_rows_by_group
+              @single_build_rows = coord.single_build_rows
+              @unique_build_keys = coord.unique_build_keys?
+            end
+            return
+          end
 
           bstream = build_stream
           bkeys = build_keys
@@ -316,57 +736,20 @@ module Querious
           key_indices : Array(Int32),
           dest_spills : Array(Array(SpillFile)),
         ) : Nil
-          disk = @disk.not_nil!
-          dense = raw_batch.filtered? ? Columnar::Kernels.compact(raw_batch, @pool) : raw_batch.retain
-          begin
-            key_cols = key_indices.map { |idx| dense[idx] }
-            encoded = Columnar::RowEncoder.encode(key_cols, dense.row_count, @pool)
-            buckets = Array(Array(UInt32)).new(SPILL_PARTITIONS) { [] of UInt32 }
-            begin
-              dense.row_count.times do |r|
-                if any_null?(key_cols, r)
-                  buckets[0] << r.to_u32
-                else
-                  h = Columnar::RowEncoder.hash_bytes(encoded.row_ptr(r), encoded.row_len(r))
-                  buckets[(h % SPILL_PARTITIONS.to_u64).to_i32] << r.to_u32
-                end
-              end
-            ensure
-              encoded.release
-            end
-
-            SPILL_PARTITIONS.times do |p|
-              rows = buckets[p]
-              next if rows.empty?
-              sel = Columnar::SelectionVector.from_indices(rows, pool: @pool)
-              begin
-                cols = dense.columns.map { |c| Columnar::Kernels.take(c, sel, @pool) }
-                part_batch = Columnar::RecordBatch.new(dense.schema, cols, rows.size, nil)
-                begin
-                  dest_spills[p] << disk.spill_batches([part_batch], @pool)
-                ensure
-                  part_batch.release
-                end
-              ensure
-                sel.release
-              end
-            end
-          ensure
-            dense.release
-          end
+          HashJoinStream.partition_batch_to_disk(raw_batch, key_indices, dest_spills, @disk.not_nil!, @pool)
         end
 
         private def next_grace_message : StreamMessage
           disk = @disk.not_nil!
-          bschema = build_stream.schema
-          pschema = probe_stream.schema
+          bschema = build_schema
+          pschema = probe_schema
 
           while @ready.empty? && @grace_part_idx < SPILL_PARTITIONS
             @cancellation.check!
             p = @grace_part_idx
             @grace_part_idx += 1
 
-            bspills = @build_part_spills[p]
+            bspills = (coord = @shared_build) ? coord.build_part_spills[p] : @build_part_spills[p]
             pspills = @probe_part_spills[p]
             next if bspills.empty? && pspills.empty?
 
@@ -422,6 +805,7 @@ module Querious
 
           if @ready.empty?
             cleanup_grace_spills
+            release_shared_partition!(emit_unmatched: false)
             return EndOfStream.new
           end
           @ready.shift
@@ -429,9 +813,11 @@ module Querious
 
         private def cleanup_grace_spills : Nil
           if disk = @disk
-            @build_part_spills.each do |list|
-              list.each { |sf| disk.delete_spill(sf) }
-              list.clear
+            if @shared_build.nil?
+              @build_part_spills.each do |list|
+                list.each { |sf| disk.delete_spill(sf) }
+                list.clear
+              end
             end
             @probe_part_spills.each do |list|
               list.each { |sf| disk.delete_spill(sf) }
@@ -582,6 +968,9 @@ module Querious
             end
 
             return nil if probe_indices.empty?
+            if (coord = @shared_build) && !@spilled_mode && !@build_left && (@join_type.right? || @join_type.full?)
+              coord.mark_right_matched(build_indices)
+            end
             probe_is_identity = false unless probe_indices.size == row_count
             materialize_join_output(probe, @build_batch, probe_indices, build_indices, probe_is_identity)
           ensure
@@ -913,7 +1302,10 @@ module Querious
           build = @build_batch
           rm = @right_matched
           return unless build && rm
+          emit_unmatched_right_from(build, rm)
+        end
 
+        private def emit_unmatched_right_from(build : Columnar::RecordBatch, rm : Array(Bool)) : Nil
           right_indices = [] of Int32
           rm.each_with_index do |matched, rr|
             right_indices << rr unless matched
@@ -922,9 +1314,9 @@ module Querious
 
           cols = Array(Columnar::ColumnArray).new(@schema.size)
           begin
-            left_width = @left_stream.schema.size
+            left_width = @left_schema.size
             left_width.times do |li|
-              cols << null_array_for(@left_stream.schema[li].data_type, right_indices.size)
+              cols << null_array_for(@left_schema[li].data_type, right_indices.size)
             end
             build.columns.each do |rc|
               cols << Columnar::Kernels.take_nullable(rc, right_indices, @pool)
@@ -953,7 +1345,7 @@ module Querious
                   cols << Columnar::Kernels.take_nullable(lc, build_indices, @pool)
                 end
               else
-                @left_stream.schema.fields.each do |lf|
+                @left_schema.fields.each do |lf|
                   cols << null_array_for(lf.data_type, out_len)
                 end
               end
@@ -977,7 +1369,7 @@ module Querious
                     cols << Columnar::Kernels.take_nullable(rc, build_indices, @pool)
                   end
                 else
-                  @right_stream.schema.fields.each do |rf|
+                  @right_schema.fields.each do |rf|
                     cols << null_array_for(rf.data_type, out_len)
                   end
                 end
@@ -1001,15 +1393,17 @@ module Querious
         end
 
         private def release_build_state : Nil
-          @build_batch.try(&.release)
+          if @shared_build.nil? || @spilled_mode
+            @build_batch.try(&.release)
+            @table.try(&.release)
+            @build_rows_by_group.clear
+            @single_build_rows.clear
+            @reservation.release
+          end
           @build_batch = nil
-          @table.try(&.release)
           @table = nil
-          @build_rows_by_group.clear
-          @single_build_rows.clear
           @unique_build_keys = true
           @right_matched = nil
-          @reservation.release
         end
       end
     end

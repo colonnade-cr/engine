@@ -2,6 +2,47 @@ require "../spec_helper"
 
 include Querious::DSL
 
+private class CountingBuildExec < Querious::ExecutionPlan
+  @counter = Atomic(Int32).new(0)
+
+  def initialize(@inner : Querious::ExecutionPlan)
+  end
+
+  def count : Int32
+    @counter.get
+  end
+
+  def reset : Nil
+    @counter.set(0)
+  end
+
+  def schema : Querious::Columnar::Schema
+    @inner.schema
+  end
+
+  def boundedness : Querious::Boundedness
+    @inner.boundedness
+  end
+
+  def output_partitioning : Querious::Partitioning
+    Querious::Partitioning::Unknown.new(1)
+  end
+
+  def children : Array(Querious::ExecutionPlan)
+    [@inner] of Querious::ExecutionPlan
+  end
+
+  def execute(partition : Int32, context : Querious::TaskContext) : Querious::RecordBatchStream
+    raise ArgumentError.new("expected build partition 0, got #{partition}") unless partition == 0
+    @counter.add(1)
+    @inner.execute(0, context)
+  end
+
+  def describe(io : IO, indent : Int32 = 0) : Nil
+    @inner.describe(io, indent)
+  end
+end
+
 describe "Querious HashJoinExec & SymmetricHashJoinExec" do
   orders_schema = Querious::Columnar::Schema.new([
     Querious::Columnar::Field.new("order_id", Querious::Columnar::DataType.int64, nullable: false),
@@ -180,6 +221,96 @@ describe "Querious HashJoinExec & SymmetricHashJoinExec" do
       watermarks.each_cons_pair { |a, b| a.should be < b }
       watermarks.all? { |w| w == 50_i64 || w == 120_i64 || w == 200_i64 }.should be_true
       watermarks.last.should be >= 120_i64
+    end
+  end
+
+  it "executes multi-partition HashJoinExec (P=4 probe x 1 build) sharing a single build execution with zero leaks" do
+    with_checked_pool do |pool|
+      # 4 probe batches (4 partitions) x 1 build batch (1 partition)
+      probe_batches = (0...4).map do |p|
+        base = (p * 3 + 1).to_i64
+        Querious::Columnar::RecordBatch.new(orders_schema, [
+          Querious::Columnar::Int64Array.from_values([base, base + 1, base + 2], pool: pool),
+          Querious::Columnar::Int64Array.from_nullable([10_i64, 20_i64, 99_i64], pool: pool),
+          Querious::Columnar::Float64Array.from_values([10.0 * base, 20.0 * base, 30.0 * base], pool: pool),
+        ] of Querious::Columnar::ColumnArray)
+      end
+
+      build_batch = Querious::Columnar::RecordBatch.new(users_schema, [
+        Querious::Columnar::Int64Array.from_nullable([10_i64, 20_i64, 30_i64], pool: pool),
+        Querious::Columnar::Utf8ViewArray.from_values(["alice", "bob", "charlie"], pool: pool),
+      ] of Querious::Columnar::ColumnArray)
+
+      begin
+        probe_exec = Querious::Physical::MemorySourceExec.new(orders_schema, probe_batches, partitions: 4)
+        probe_exec.output_partitions.should eq(4)
+        build_raw = Querious::Physical::MemorySourceExec.new(users_schema, [build_batch], partitions: 1)
+        build_exec = CountingBuildExec.new(build_raw)
+
+        out_schema = Querious::Columnar::Schema.new(orders_schema.fields + users_schema.fields)
+        env = Querious::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: 4)
+
+        # 1. Inner Join: P=4 probe x 1 build via CoalescePartitionsExec
+        build_exec.reset
+        join_inner = Querious::Physical::HashJoinExec.new(
+          probe_exec, build_exec, [1], [0], Querious::JoinType::Inner, out_schema, build_left: false
+        )
+        join_inner.output_partitions.should eq(4)
+        coalesced = Querious::Physical::CoalescePartitionsExec.new(join_inner)
+        ctx = Querious::TaskContext.new(env)
+        inner_rows = [] of {Int64, String}
+        coalesced.execute(0, ctx).each_batch do |b|
+          oids = b["order_id"].as(Querious::Columnar::Int64Array)
+          names = b["name"].as(Querious::Columnar::Utf8ViewArray)
+          b.row_count.times { |i| inner_rows << {oids[i].not_nil!, names[i].not_nil!} }
+          b.release
+        end
+        build_exec.count.should eq(1)
+        inner_rows.size.should eq(8) # 4 partitions * 2 matching rows (10 & 20)
+        inner_rows.count { |_, n| n == "alice" }.should eq(4)
+        inner_rows.count { |_, n| n == "bob" }.should eq(4)
+
+        # 2. Full Outer Join: emits unmatched right row ("charlie") EXACTLY ONCE across all 4 partitions!
+        build_exec.reset
+        full_out_schema = Querious::Columnar::Schema.new(
+          (orders_schema.fields + users_schema.fields).map { |f| Querious::Columnar::Field.new(f.name, f.data_type, nullable: true) }
+        )
+        join_full = Querious::Physical::HashJoinExec.new(
+          probe_exec, build_exec, [1], [0], Querious::JoinType::Full, full_out_schema, build_left: false
+        )
+        coalesced_full = Querious::Physical::CoalescePartitionsExec.new(join_full)
+        ctx_full = Querious::TaskContext.new(env)
+        full_rows = [] of {Int64?, String?}
+        coalesced_full.execute(0, ctx_full).each_batch do |b|
+          oids = b["order_id"].as(Querious::Columnar::Int64Array)
+          names = b["name"].as(Querious::Columnar::Utf8ViewArray)
+          b.row_count.times { |i| full_rows << {oids[i], names[i]} }
+          b.release
+        end
+        build_exec.count.should eq(1)
+        full_rows.size.should eq(13) # 8 matched + 4 unmatched left (99) + 1 unmatched right ("charlie")
+        full_rows.count { |oid, n| oid.nil? && n == "charlie" }.should eq(1)
+
+        # 3. build_left=true: 1 left build partition x 4 right probe partitions
+        build_exec.reset
+        swapped_schema = Querious::Columnar::Schema.new(users_schema.fields + orders_schema.fields)
+        join_build_left = Querious::Physical::HashJoinExec.new(
+          build_exec, probe_exec, [0], [1], Querious::JoinType::Inner, swapped_schema, build_left: true
+        )
+        join_build_left.output_partitions.should eq(4)
+        coalesced_bl = Querious::Physical::CoalescePartitionsExec.new(join_build_left)
+        ctx_bl = Querious::TaskContext.new(env)
+        bl_count = 0
+        coalesced_bl.execute(0, ctx_bl).each_batch do |b|
+          bl_count += b.row_count
+          b.release
+        end
+        build_exec.count.should eq(1)
+        bl_count.should eq(8)
+      ensure
+        probe_batches.each(&.release)
+        build_batch.release
+      end
     end
   end
 end

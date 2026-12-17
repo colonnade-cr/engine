@@ -183,6 +183,8 @@ module Querious
       private class BoundedHashAggStream < RecordBatchStream
         getter schema : Columnar::Schema
 
+        SPILL_PARTITIONS = 16
+
         @input : RecordBatchStream
         @group_exprs : Array(PhysicalExpr)
         @aggr_specs : Array(PhysicalAggregateSpec)
@@ -195,7 +197,11 @@ module Querious
         @table : Columnar::FlatGroupTable?
         @accumulators : Array(GroupsAccumulator)
         @group_types : Array(Columnar::DataType)
-        @spills = [] of SpillFile
+        @spill_buckets = Array(Array(SpillFile)).new(SPILL_PARTITIONS) { [] of SpillFile }
+        @has_spilled = false
+        @merging_spills = false
+        @merge_bucket_idx = 0
+        @merged_total_groups : Int64 = 0_i64
         @spill_schema : Columnar::Schema? = nil
         @spill_state_ranges = [] of {Int32, Int32}
         @approx_state_bytes : Int64 = 0_i64
@@ -225,13 +231,21 @@ module Querious
           return EndOfStream.new if @closed || @finished
           @cancellation.check!
 
+          if @merging_spills
+            return next_merged_spill_message
+          end
+
           consume_all
+          if @merging_spills
+            return next_merged_spill_message
+          end
           @ready.empty? ? EndOfStream.new : @ready.shift
         end
 
         def close : Nil
           return if @closed
           @closed = true
+          @merging_spills = false
           release_state
           cleanup_spills
           until @ready.empty?
@@ -247,9 +261,21 @@ module Querious
             msg = @input.next_message
             case msg
             when EndOfStream
-              emit_final
-              @finished = true
-              return
+              if @has_spilled
+                if (tbl = @table) && tbl.group_count > 0
+                  spill_current_state!(recreate_state: false)
+                else
+                  release_state
+                end
+                @merging_spills = true
+                @merge_bucket_idx = 0
+                @merged_total_groups = 0_i64
+                return
+              else
+                emit_final
+                @finished = true
+                return
+              end
             when Columnar::RecordBatch
               begin
                 accumulate_batch(msg) unless msg.empty?
@@ -263,16 +289,20 @@ module Querious
           end
         end
 
-        private def check_max_groups!(total_groups : Int32) : Nil
+        private def check_max_groups!(total_groups : Int64) : Nil
           if limit = @max_groups
-            if total_groups.to_i64 > limit
-              raise CardinalityLimitError.new(total_groups.to_i64, limit)
+            if total_groups > limit
+              raise CardinalityLimitError.new(total_groups, limit)
             end
           end
         end
 
+        private def check_max_groups!(total_groups : Int32) : Nil
+          check_max_groups!(total_groups.to_i64)
+        end
+
         private def can_spill? : Bool
-          !@disk.nil? && !@spill_budget.nil? && @mode.single? &&
+          !@disk.nil? && !@spill_budget.nil? &&
             !@group_exprs.empty? && @aggr_specs.all?(&.supports_partial_merge?)
         end
 
@@ -304,10 +334,10 @@ module Querious
           est_bytes = tbl.group_count.to_i64 * (64_i64 + @group_exprs.size.to_i64 * 24_i64 + @aggr_specs.size.to_i64 * 24_i64)
           return if est_bytes < budget && @approx_state_bytes < budget
 
-          spill_current_state!
+          spill_current_state!(recreate_state: true)
         end
 
-        private def spill_current_state! : Nil
+        private def spill_current_state!(recreate_state : Bool = true) : Nil
           disk = @disk.not_nil!
           tbl = @table.not_nil!
           total_groups = tbl.group_count
@@ -316,58 +346,145 @@ module Querious
           s_schema = ensure_spill_schema
           cols = [] of Columnar::ColumnArray
           begin
-            cols.concat(tbl.decode_keys(@group_types, @pool))
+            group_cols = tbl.decode_keys(@group_types, @pool)
+            cols.concat(group_cols)
             @accumulators.each do |acc|
               cols.concat(acc.state(total_groups, @pool))
             end
             batch = Columnar::RecordBatch.new(s_schema, cols, total_groups, nil)
-            begin
-              @spills << disk.spill_batches([batch], @pool)
-            ensure
-              batch.release
-            end
           rescue ex
             cols.each(&.release)
             raise ex
           end
 
-          # Reset in-memory state immediately so pool memory is reclaimed
-          release_state
-          @table = Columnar::FlatGroupTable.new(pool: @pool)
-          @accumulators = @aggr_specs.map(&.create_accumulator(@pool))
-          @approx_state_bytes = 0_i64
-        end
+          begin
+            # Hash-partition spilled group states across SPILL_PARTITIONS buckets
+            # so merge only holds 1/SPILL_PARTITIONS of distinct groups in RAM at a time.
+            key_cols = Array(Columnar::ColumnArray).new(@group_exprs.size) { |i| batch[i] }
+            encoded = Columnar::RowEncoder.encode(key_cols, total_groups, @pool)
+            buckets = Array(Array(UInt32)).new(SPILL_PARTITIONS) { [] of UInt32 }
+            begin
+              total_groups.times do |r|
+                h = Columnar::RowEncoder.hash_bytes(encoded.row_ptr(r), encoded.row_len(r))
+                buckets[(h % SPILL_PARTITIONS.to_u64).to_i32] << r.to_u32
+              end
+            ensure
+              encoded.release
+            end
 
-        private def merge_spilled_states! : Nil
-          return if @spills.empty?
-          disk = @disk.not_nil!
-          s_schema = ensure_spill_schema
-          tbl = @table ||= Columnar::FlatGroupTable.new(pool: @pool)
-          if @accumulators.empty?
-            @accumulators = @aggr_specs.map(&.create_accumulator(@pool))
+            SPILL_PARTITIONS.times do |p|
+              rows = buckets[p]
+              next if rows.empty?
+              sel = Columnar::SelectionVector.from_indices(rows, pool: @pool)
+              begin
+                part_cols = Array(Columnar::ColumnArray).new(batch.columns.size)
+                begin
+                  batch.columns.each { |c| part_cols << Columnar::Kernels.take(c, sel, @pool) }
+                  part_batch = Columnar::RecordBatch.new(s_schema, part_cols, rows.size, nil)
+                rescue ex
+                  part_cols.each(&.release)
+                  raise ex
+                end
+                begin
+                  @spill_buckets[p] << disk.spill_batches([part_batch], @pool)
+                ensure
+                  part_batch.release
+                end
+              ensure
+                sel.release
+              end
+            end
+            @has_spilled = true
+          ensure
+            batch.release
           end
 
-          @spills.each do |sf|
+          # Reset in-memory state immediately so pool memory is reclaimed
+          release_state
+          @approx_state_bytes = 0_i64
+          if recreate_state
+            @table = Columnar::FlatGroupTable.new(pool: @pool)
+            @accumulators = @aggr_specs.map(&.create_accumulator(@pool))
+          end
+        end
+
+        private def next_merged_spill_message : StreamMessage
+          disk = @disk.not_nil!
+          s_schema = ensure_spill_schema
+
+          while @merge_bucket_idx < SPILL_PARTITIONS
             @cancellation.check!
-            reader = disk.open_spill_reader(sf, s_schema, @pool)
+            p = @merge_bucket_idx
+            @merge_bucket_idx += 1
+
+            files = @spill_buckets[p]
+            next if files.empty?
+
+            tbl = Columnar::FlatGroupTable.new(pool: @pool)
+            accs = @aggr_specs.map(&.create_accumulator(@pool))
             begin
-              while (batch = reader.next_batch)
+              files.each do |sf|
                 @cancellation.check!
+                reader = disk.open_spill_reader(sf, s_schema, @pool)
                 begin
-                  next if batch.empty?
-                  merge_partial_spill_batch(batch, tbl)
+                  while (batch = reader.next_batch)
+                    @cancellation.check!
+                    begin
+                      next if batch.empty?
+                      merge_partial_spill_batch(batch, tbl, accs)
+                    ensure
+                      batch.release
+                    end
+                  end
                 ensure
-                  batch.release
+                  reader.close
+                end
+              end
+
+              # Reclaim disk space for this bucket immediately after reading it
+              files.each { |sf| disk.delete_spill(sf) }
+              files.clear
+
+              total_groups = tbl.group_count
+              if total_groups > 0
+                @merged_total_groups += total_groups.to_i64
+                check_max_groups!(@merged_total_groups)
+
+                cols = [] of Columnar::ColumnArray
+                begin
+                  cols.concat(tbl.decode_keys(@group_types, @pool))
+                  accs.each do |acc|
+                    if @mode.partial?
+                      cols.concat(acc.state(total_groups, @pool))
+                    else
+                      cols << acc.evaluate(total_groups, @pool)
+                    end
+                  end
+                  return Columnar::RecordBatch.new(@schema, cols, total_groups, nil)
+                rescue ex
+                  cols.each(&.release)
+                  raise ex
                 end
               end
             ensure
-              reader.close
+              tbl.release
+              accs.each(&.release)
             end
           end
+
           cleanup_spills
+          @merging_spills = false
+          @finished = true
+          @ready << Watermark::MAX
+          @ready << EndOfStream.new
+          @ready.shift
         end
 
-        private def merge_partial_spill_batch(batch : Columnar::RecordBatch, tbl : Columnar::FlatGroupTable) : Nil
+        private def merge_partial_spill_batch(
+          batch : Columnar::RecordBatch,
+          tbl : Columnar::FlatGroupTable,
+          accs : Array(GroupsAccumulator),
+        ) : Nil
           row_count = batch.row_count
           gids_buf = Columnar::AlignedBuffer.allocate(row_count * sizeof(Int32), pool: @pool, zero: false)
           gids_ptr = gids_buf.as_ptr(Int32)
@@ -387,12 +504,12 @@ module Querious
             end
 
             total_groups = tbl.group_count
-            check_max_groups!(total_groups)
+            check_max_groups!(@merged_total_groups + total_groups.to_i64)
 
             @aggr_specs.each_with_index do |_, idx|
               start_col, cnt = @spill_state_ranges[idx]
               state_cols = Array(Columnar::ColumnArray).new(cnt) { |k| batch[start_col + k] }
-              @accumulators[idx].merge_batch(state_cols, gids_ptr, row_count, total_groups)
+              accs[idx].merge_batch(state_cols, gids_ptr, row_count, total_groups)
             end
           ensure
             gids_buf.release
@@ -401,9 +518,14 @@ module Querious
 
         private def cleanup_spills : Nil
           if disk = @disk
-            @spills.each { |sf| disk.delete_spill(sf) }
+            @spill_buckets.each do |list|
+              list.each { |sf| disk.delete_spill(sf) }
+              list.clear
+            end
+          else
+            @spill_buckets.each(&.clear)
           end
-          @spills.clear
+          @has_spilled = false
         end
 
         private def accumulate_batch(batch : Columnar::RecordBatch) : Nil
@@ -615,7 +737,6 @@ module Querious
         end
 
         private def emit_final : Nil
-          merge_spilled_states! unless @spills.empty?
           total_groups = if tbl = @table
                            tbl.group_count
                          else

@@ -55,13 +55,25 @@ module Querious
     end
   end
 
-  # Per-session execution configuration (timeouts, cardinality guards, spill budget).
+  # Raised when a query scans more bytes than its configured `scan_bytes_limit`.
+  class ScanLimitError < Error
+    getter scanned_bytes : Int64
+    getter limit_bytes : Int64
+
+    def initialize(@scanned_bytes : Int64, @limit_bytes : Int64, message : String? = nil)
+      super(message || "Scan byte limit exceeded: scanned #{@scanned_bytes} bytes, limit #{@limit_bytes} bytes")
+    end
+  end
+
+  # Per-session execution configuration (timeouts, cardinality guards, spill & scan/memory budgets).
   struct SessionConfig
     getter query_timeout : Time::Span?
     getter max_groups : Int64?
     getter spill_memory_budget : Int64?
     getter batch_size : Int32
     getter target_partitions : Int32
+    getter scan_bytes_limit : Int64?
+    getter memory_limit_bytes : Int64?
 
     def initialize(
       @query_timeout : Time::Span? = nil,
@@ -69,8 +81,16 @@ module Querious
       @spill_memory_budget : Int64? = nil,
       @batch_size : Int32 = 8_192,
       @target_partitions : Int32 = 1,
+      @scan_bytes_limit : Int64? = nil,
+      @memory_limit_bytes : Int64? = nil,
     )
       raise ArgumentError.new("target_partitions must be >= 1") if @target_partitions < 1
+      if (sl = @scan_bytes_limit) && sl < 0
+        raise ArgumentError.new("scan_bytes_limit cannot be negative: #{sl}")
+      end
+      if (ml = @memory_limit_bytes) && ml < 0
+        raise ArgumentError.new("memory_limit_bytes cannot be negative: #{ml}")
+      end
     end
   end
 
@@ -97,6 +117,19 @@ module Querious
     )
       raise ArgumentError.new("target_partitions must be >= 1") if @target_partitions < 1
     end
+
+    # Dispatches work onto `@execution_context` when compiled with `-Dexecution_context`
+    # (or falls back to standard `spawn` otherwise) so parallel execution contexts are
+    # utilized across multi-core workloads.
+    {% if flag?(:execution_context) %}
+      def spawn_work(&block : ->) : Fiber
+        @execution_context.spawn(&block)
+      end
+    {% else %}
+      def spawn_work(&block : ->) : Fiber
+        spawn(&block)
+      end
+    {% end %}
 
     # Builds a multi-core `RuntimeEnv` sized to `System.cpu_count`, using
     # `Fiber::ExecutionContext::Parallel` when compiled with `-Dexecution_context`.
@@ -133,9 +166,13 @@ module Querious
     getter cancellation : CancellationToken
     getter max_groups : Int64?
     getter query_timeout : Time::Span?
+    getter scan_bytes_limit : Int64?
+    getter memory_limit_bytes : Int64?
 
     @disk_manager : DiskManager?
     @spill_memory_budget : Int64?
+    @scanned_bytes = Atomic(Int64).new(0_i64)
+    @query_memory_pool : Columnar::MemoryPool?
 
     def initialize(
       @runtime_env : RuntimeEnv = RuntimeEnv.new,
@@ -144,18 +181,37 @@ module Querious
       @query_timeout : Time::Span? = nil,
       @disk_manager : DiskManager? = nil,
       @spill_memory_budget : Int64? = nil,
+      @scan_bytes_limit : Int64? = nil,
+      @memory_limit_bytes : Int64? = nil,
     )
+      if (sl = @scan_bytes_limit) && sl < 0
+        raise ArgumentError.new("scan_bytes_limit cannot be negative: #{sl}")
+      end
+      if (ml = @memory_limit_bytes) && ml < 0
+        raise ArgumentError.new("memory_limit_bytes cannot be negative: #{ml}")
+      end
       if qt = @query_timeout
         @cancellation.apply_timeout!(qt)
       end
+      @query_memory_pool = if ml = @memory_limit_bytes
+                             env_limit = @runtime_env.memory_pool.limit_bytes
+                             eff = env_limit ? Math.min(env_limit, ml) : ml
+                             Columnar::MemoryPool.new(limit_bytes: eff, max_cache_bytes: 0_i64)
+                           else
+                             nil
+                           end
     end
 
     def memory_pool : Columnar::MemoryPool
-      @runtime_env.memory_pool
+      @query_memory_pool || @runtime_env.memory_pool
     end
 
     def execution_context : Fiber::ExecutionContext
       @runtime_env.execution_context
+    end
+
+    def spawn_work(&block : ->) : Fiber
+      @runtime_env.spawn_work(&block)
     end
 
     def channel_capacity : Int32
@@ -172,6 +228,30 @@ module Querious
 
     def spill_memory_budget : Int64?
       @spill_memory_budget || @runtime_env.spill_memory_budget
+    end
+
+    def scanned_bytes : Int64
+      @scanned_bytes.get
+    end
+
+    # Atomically adds `bytes` to this query's scanned-byte total and raises
+    # `ScanLimitError` if `scan_bytes_limit` is exceeded.
+    def record_scan_bytes!(bytes : Int64) : Int64
+      return @scanned_bytes.get if bytes <= 0_i64
+      total = @scanned_bytes.add(bytes) + bytes
+      if (limit = @scan_bytes_limit) && total > limit
+        raise ScanLimitError.new(total, limit)
+      end
+      total
+    end
+
+    def check_memory_limit! : Nil
+      if ml = @memory_limit_bytes
+        used = memory_pool.used_bytes
+        if used > ml
+          raise MemoryLimitError.new(0_i64, used, ml)
+        end
+      end
     end
 
     def cancel(reason : String? = nil) : Nil

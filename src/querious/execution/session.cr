@@ -230,10 +230,10 @@ module Querious
     getter object_stores : IOStore::ObjectStoreRegistry
     getter default_catalog_name : String
     getter default_schema_name : String
-    property dialect : SQL::SqlDialect
-    property config : SessionConfig
 
     @mutex = Mutex.new
+    @dialect : SQL::SqlDialect
+    @config : SessionConfig
     @catalogs : Hash(String, CatalogProvider)
     @udfs : Hash(String, ScalarUDF)
 
@@ -255,6 +255,22 @@ module Querious
 
     def memory_pool : Columnar::MemoryPool
       @runtime_env.memory_pool
+    end
+
+    def dialect : SQL::SqlDialect
+      @mutex.synchronize { @dialect }
+    end
+
+    def dialect=(value : SQL::SqlDialect) : SQL::SqlDialect
+      @mutex.synchronize { @dialect = value }
+    end
+
+    def config : SessionConfig
+      @mutex.synchronize { @config }
+    end
+
+    def config=(value : SessionConfig) : SessionConfig
+      @mutex.synchronize { @config = value }
     end
 
     def default_catalog : CatalogProvider
@@ -382,7 +398,7 @@ module Querious
     end
 
     # Parses and plans a SQL query string into a `LogicalPlanBuilder`.
-    def sql(query : String, dialect : SQL::SqlDialect = @dialect) : LogicalPlanBuilder
+    def sql(query : String, dialect : SQL::SqlDialect = self.dialect) : LogicalPlanBuilder
       stmt = SQL::Parser.parse(query, dialect)
       plan = SQL::SqlToRel.new(self).plan_statement(stmt)
       LogicalPlanBuilder.new(plan)
@@ -397,8 +413,9 @@ module Querious
     end
 
     def create_physical_plan(plan : LogicalPlan) : ExecutionPlan
-      raw_phys = @planner.create_physical_plan(optimize(plan), @runtime_env, @config)
-      target_parts = Math.max(@runtime_env.target_partitions, @config.target_partitions)
+      cfg_snap = self.config
+      raw_phys = @planner.create_physical_plan(optimize(plan), @runtime_env, cfg_snap)
+      target_parts = Math.max(@runtime_env.target_partitions, cfg_snap.target_partitions)
       cfg = PhysicalOptimizerConfig.new(target_partitions: target_parts)
       @physical_optimizer.optimize(raw_phys, cfg)
     end
@@ -411,6 +428,7 @@ module Querious
       plan : LogicalPlan,
       cancellation : CancellationToken = CancellationToken.new,
     ) : RecordBatchStream
+      cfg_snap = self.config
       phys = create_physical_plan(plan)
       if phys.output_partitions > 1
         phys = Physical::CoalescePartitionsExec.new(phys)
@@ -418,10 +436,12 @@ module Querious
       ctx = TaskContext.new(
         @runtime_env,
         cancellation,
-        max_groups: @config.max_groups,
-        query_timeout: @config.query_timeout,
+        max_groups: cfg_snap.max_groups,
+        query_timeout: cfg_snap.query_timeout,
         disk_manager: @runtime_env.disk_manager,
-        spill_memory_budget: @config.spill_memory_budget || @runtime_env.spill_memory_budget,
+        spill_memory_budget: cfg_snap.spill_memory_budget || @runtime_env.spill_memory_budget,
+        scan_bytes_limit: cfg_snap.scan_bytes_limit,
+        memory_limit_bytes: cfg_snap.memory_limit_bytes,
       )
       phys.execute(0, ctx)
     end

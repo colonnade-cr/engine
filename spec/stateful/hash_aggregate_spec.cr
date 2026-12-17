@@ -192,4 +192,174 @@ describe Querious::Physical::HashAggregateExec do
       tbl.release
     end
   end
+
+  it "spills and hash-partition merges in Single, Partial, and Final modes under a tight spill_memory_budget with zero leaks" do
+    with_checked_pool do |pool|
+      disk = Querious::DiskManager.new
+      begin
+        agg_schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("grp", Querious::Columnar::DataType.int32, nullable: false),
+          Querious::Columnar::Field.new("val", Querious::Columnar::DataType.int64, nullable: false),
+        ])
+
+        # 8 batches x 40 rows across 64 distinct groups -> exceeds 16 spill partitions & triggers multiple spills!
+        batches = (0...8).map do |bi|
+          grps = (0...40).map { |i| ((bi * 40 + i) % 64).to_i32 }
+          vals = (0...40).map { |i| ((bi * 40 + i) + 1).to_i64 }
+          Querious::Columnar::RecordBatch.new(agg_schema, [
+            Querious::Columnar::Int32Array.from_values(grps, pool: pool),
+            Querious::Columnar::Int64Array.from_values(vals, pool: pool),
+          ] of Querious::Columnar::ColumnArray)
+        end
+
+        # Compute exact expected sums & counts per group
+        expected_sum = Hash(Int32, Int64).new(0_i64)
+        expected_cnt = Hash(Int32, Int64).new(0_i64)
+        320.times do |idx|
+          g = (idx % 64).to_i32
+          expected_sum[g] += (idx + 1).to_i64
+          expected_cnt[g] += 1_i64
+        end
+
+        begin
+          # 1. Single mode spill via Session (target_partitions: 1)
+          env1 = Querious::RuntimeEnv.new(memory_pool: pool, disk_manager: disk, spill_memory_budget: 256_i64, target_partitions: 1)
+          sess1 = Querious::Session.new(env1, config: Querious::SessionConfig.new(spill_memory_budget: 256_i64, target_partitions: 1))
+          t1 = sess1.register_batches("agg_data", agg_schema, batches.map(&.retain))
+          begin
+            spills_before = disk.spill_files_created
+            out1 = sess1.collect(sess1.sql("SELECT grp, SUM(val) AS s, COUNT(*) AS c, AVG(val) AS a FROM agg_data GROUP BY grp"))
+            begin
+              disk.spill_files_created.should be > spills_before
+              got_sum = {} of Int32 => Int64
+              got_cnt = {} of Int32 => Int64
+              out1.each do |b|
+                gcol = b["grp"].as(Querious::Columnar::Int32Array)
+                scol = b["s"].as(Querious::Columnar::Int64Array)
+                ccol = b["c"].as(Querious::Columnar::Int64Array)
+                acol = b["a"].as(Querious::Columnar::Float64Array)
+                b.row_count.times do |r|
+                  k = gcol[r].not_nil!
+                  got_sum[k] = scol[r].not_nil!
+                  got_cnt[k] = ccol[r].not_nil!
+                  acol[r].not_nil!.should be_close(expected_sum[k].to_f64 / expected_cnt[k].to_f64, 1e-6)
+                end
+              end
+              got_sum.should eq(expected_sum)
+              got_cnt.should eq(expected_cnt)
+            ensure
+              out1.each(&.release)
+            end
+            disk.active_spill_files.should eq(0_i64)
+          ensure
+            t1.release
+          end
+
+          # 2. Distributed two-phase Partial -> Repartition(Hash) -> Final mode spill (target_partitions: 4)
+          env4 = Querious::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: 4, disk_manager: disk, spill_memory_budget: 256_i64)
+          sess4 = Querious::Session.new(env4, config: Querious::SessionConfig.new(spill_memory_budget: 256_i64, target_partitions: 4))
+          t4 = sess4.register_batches("agg_data", agg_schema, batches.map(&.retain))
+          begin
+            phys = sess4.create_physical_plan(sess4.sql("SELECT grp, SUM(val) AS s, COUNT(*) AS c, AVG(val) AS a FROM agg_data GROUP BY grp"))
+            phys.explain.should contain("mode=Partial")
+            phys.explain.should contain("mode=Final")
+
+            spills_before = disk.spill_files_created
+            out4 = sess4.collect(sess4.sql("SELECT grp, SUM(val) AS s, COUNT(*) AS c, AVG(val) AS a FROM agg_data GROUP BY grp"))
+            begin
+              disk.spill_files_created.should be > spills_before
+              got_sum = {} of Int32 => Int64
+              got_cnt = {} of Int32 => Int64
+              out4.each do |b|
+                gcol = b["grp"].as(Querious::Columnar::Int32Array)
+                scol = b["s"].as(Querious::Columnar::Int64Array)
+                ccol = b["c"].as(Querious::Columnar::Int64Array)
+                acol = b["a"].as(Querious::Columnar::Float64Array)
+                b.row_count.times do |r|
+                  k = gcol[r].not_nil!
+                  got_sum[k] = scol[r].not_nil!
+                  got_cnt[k] = ccol[r].not_nil!
+                  acol[r].not_nil!.should be_close(expected_sum[k].to_f64 / expected_cnt[k].to_f64, 1e-6)
+                end
+              end
+              got_sum.should eq(expected_sum)
+              got_cnt.should eq(expected_cnt)
+            ensure
+              out4.each(&.release)
+            end
+            disk.active_spill_files.should eq(0_i64)
+          ensure
+            t4.release
+          end
+
+          # 3. Direct Partial-only and Final-only operator spill verification
+          grp_expr = Querious::PhysicalColumn.new("grp", 0, Querious::Columnar::DataType.int32, false).as(Querious::PhysicalExpr)
+          val_expr = Querious::PhysicalColumn.new("val", 1, Querious::Columnar::DataType.int64, false).as(Querious::PhysicalExpr)
+          partial_specs = [
+            Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::Sum, val_expr, "s"),
+            Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::CountAll, nil, "c"),
+          ]
+          partial_schema = Querious::Columnar::Schema.new([
+            Querious::Columnar::Field.new("grp", Querious::Columnar::DataType.int32, nullable: false),
+            Querious::Columnar::Field.new("__state_0_0", Querious::Columnar::DataType.int64, nullable: true),
+            Querious::Columnar::Field.new("__state_1_0", Querious::Columnar::DataType.int64, nullable: false),
+          ])
+          src = Querious::Physical::MemorySourceExec.new(agg_schema, batches)
+          partial_exec = Querious::Physical::HashAggregateExec.new(
+            src, [grp_expr], partial_specs, partial_schema, nil, Querious::Physical::AggregateMode::Partial
+          )
+          ctx = Querious::TaskContext.new(env1, disk_manager: disk, spill_memory_budget: 128_i64)
+          spills_before_partial = disk.spill_files_created
+          partial_batches = partial_exec.execute(0, ctx).collect_batches
+          begin
+            disk.spill_files_created.should be > spills_before_partial
+            disk.active_spill_files.should eq(0_i64)
+
+            # Now feed partial_batches into a Final-mode HashAggregateExec with tight spill budget!
+            final_specs = [
+              Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::Sum, nil, "s", arg_type: Querious::Columnar::DataType.int64, state_indices: [1]),
+              Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::CountAll, nil, "c", state_indices: [2]),
+            ]
+            final_schema = Querious::Columnar::Schema.new([
+              Querious::Columnar::Field.new("grp", Querious::Columnar::DataType.int32, nullable: false),
+              Querious::Columnar::Field.new("s", Querious::Columnar::DataType.int64, nullable: true),
+              Querious::Columnar::Field.new("c", Querious::Columnar::DataType.int64, nullable: false),
+            ])
+            final_src = Querious::Physical::MemorySourceExec.new(partial_schema, partial_batches)
+            final_exec = Querious::Physical::HashAggregateExec.new(
+              final_src, [grp_expr], final_specs, final_schema, nil, Querious::Physical::AggregateMode::Final
+            )
+            spills_before_final = disk.spill_files_created
+            final_batches = final_exec.execute(0, ctx).collect_batches
+            begin
+              disk.spill_files_created.should be > spills_before_final
+              got_sum = {} of Int32 => Int64
+              got_cnt = {} of Int32 => Int64
+              final_batches.each do |b|
+                gcol = b["grp"].as(Querious::Columnar::Int32Array)
+                scol = b["s"].as(Querious::Columnar::Int64Array)
+                ccol = b["c"].as(Querious::Columnar::Int64Array)
+                b.row_count.times do |r|
+                  k = gcol[r].not_nil!
+                  got_sum[k] = scol[r].not_nil!
+                  got_cnt[k] = ccol[r].not_nil!
+                end
+              end
+              got_sum.should eq(expected_sum)
+              got_cnt.should eq(expected_cnt)
+              disk.active_spill_files.should eq(0_i64)
+            ensure
+              final_batches.each(&.release)
+            end
+          ensure
+            partial_batches.each(&.release)
+          end
+        ensure
+          batches.each(&.release)
+        end
+      ensure
+        disk.cleanup
+      end
+    end
+  end
 end

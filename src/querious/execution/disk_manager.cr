@@ -461,27 +461,37 @@ module Querious
     end
   end
 
-  # Manages temporary spill files on disk, executing blocking file I/O on a
-  # dedicated `Fiber::ExecutionContext::Isolated` thread so parallel compute
-  # workers never stall on disk writes or reads.
+  # Manages temporary spill files on disk, executing blocking file I/O across
+  # a pool of dedicated `Fiber::ExecutionContext::Isolated` workers so parallel
+  # compute workers never stall or serialize on disk writes and reads.
   class DiskManager
     getter base_dir : String
+    getter io_workers : Int32
 
     @io_jobs : Channel(Proc(Nil))
-    @io_context : Fiber::ExecutionContext::Isolated
+    @io_contexts : Array(Fiber::ExecutionContext::Isolated)
+    @closed = Atomic(Bool).new(false)
     @next_id = Atomic(Int64).new(0_i64)
     @spilled_bytes = Atomic(Int64).new(0_i64)
     @spill_files_created = Atomic(Int64).new(0_i64)
     @active_spill_files = Atomic(Int64).new(0_i64)
 
-    def initialize(base_dir : String? = nil)
+    def initialize(base_dir : String? = nil, @io_workers : Int32 = 4)
+      raise ArgumentError.new("io_workers must be >= 1") if @io_workers < 1
       @base_dir = base_dir || File.join(Dir.tempdir, "querious-spill-#{Process.pid}-#{Random.rand(1_000_000)}")
       Dir.mkdir_p(@base_dir)
-      jobs = Channel(Proc(Nil)).new(16)
+      jobs = Channel(Proc(Nil)).new(Math.max(16, @io_workers * 8))
       @io_jobs = jobs
-      @io_context = Fiber::ExecutionContext::Isolated.new("querious-disk-io") do
-        while (job = jobs.receive?)
-          job.call
+      worker_count = {% if flag?(:execution_context) %}
+                       @io_workers
+                     {% else %}
+                       1
+                     {% end %}
+      @io_contexts = Array(Fiber::ExecutionContext::Isolated).new(worker_count) do |idx|
+        Fiber::ExecutionContext::Isolated.new("querious-disk-io-#{idx}") do
+          while (job = jobs.receive?)
+            job.call
+          end
         end
       end
     end
@@ -575,6 +585,7 @@ module Querious
     end
 
     def cleanup : Nil
+      return if @closed.swap(true)
       run_on_io do
         FileUtils.rm_rf(@base_dir) if Dir.exists?(@base_dir)
         @active_spill_files.set(0_i64)

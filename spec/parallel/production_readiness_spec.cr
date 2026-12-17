@@ -457,4 +457,126 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
       batch.release
     end
   end
+
+  it "enforces per-query scan_bytes_limit (ScanLimitError), memory_limit_bytes, multi-worker DiskManager, RuntimeEnv#spawn_work, and Session thread safety" do
+    with_checked_pool do |pool|
+      # 1. Multi-worker DiskManager concurrent spill/read/delete with zero leaks
+      disk = Querious::DiskManager.new(io_workers: 4)
+      disk.io_workers.should eq(4)
+      begin
+        s_schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("v", Querious::Columnar::DataType.int64, nullable: false),
+        ])
+        env_par = Querious::RuntimeEnv.default_parallel(memory_pool: pool)
+        done = Channel(Nil).new(8)
+        8.times do |w|
+          env_par.spawn_work do
+            b = Querious::Columnar::RecordBatch.new(s_schema, [
+              Querious::Columnar::Int64Array.from_values([w.to_i64, (w * 10).to_i64], pool: pool),
+            ] of Querious::Columnar::ColumnArray)
+            begin
+              sf = disk.spill_batches([b], pool)
+              loaded = disk.read_spill(sf, s_schema, pool)
+              begin
+                loaded.size.should eq(1)
+                loaded[0]["v"].as(Querious::Columnar::Int64Array).to_a.should eq([w.to_i64, (w * 10).to_i64])
+              ensure
+                loaded.each(&.release)
+              end
+              disk.delete_spill(sf)
+            ensure
+              b.release
+            end
+            done.send(nil)
+          end
+        end
+        8.times { done.receive }
+        disk.spill_files_created.should eq(8_i64)
+        disk.active_spill_files.should eq(0_i64)
+      ensure
+        disk.cleanup
+      end
+
+      # 2. Per-query scan_bytes_limit raises ScanLimitError on MemorySourceExec & ChannelSourceExec with zero leaks
+      schema = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: false),
+        Querious::Columnar::Field.new("payload", Querious::Columnar::DataType.utf8_view, nullable: false),
+      ])
+      batches = (0...4).map do |i|
+        Querious::Columnar::RecordBatch.new(schema, [
+          Querious::Columnar::Int64Array.from_values((0...16).map { |j| (i * 16 + j).to_i64 }, pool: pool),
+          Querious::Columnar::Utf8ViewArray.from_values((0...16).map { |j| "x" * 64 + "#{i}_#{j}" }, pool: pool),
+        ] of Querious::Columnar::ColumnArray)
+      end
+
+      begin
+        # TaskContext atomic counter
+        ctx = Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: pool), scan_bytes_limit: 500_i64)
+        ctx.record_scan_bytes!(200_i64).should eq(200_i64)
+        ctx.scanned_bytes.should eq(200_i64)
+        err = expect_raises(Querious::ScanLimitError) { ctx.record_scan_bytes!(400_i64) }
+        err.scanned_bytes.should eq(600_i64)
+        err.limit_bytes.should eq(500_i64)
+
+        # Session with tight scan_bytes_limit aborts MemorySourceExec cleanly
+        s_scan = Querious::Session.new(
+          Querious::RuntimeEnv.new(memory_pool: pool),
+          config: Querious::SessionConfig.new(scan_bytes_limit: 512_i64)
+        )
+        t_scan = s_scan.register_batches("big", schema, batches.map(&.retain))
+        begin
+          expect_raises(Querious::ScanLimitError) do
+            s_scan.collect(s_scan.sql("SELECT k, payload FROM big"))
+          end
+        ensure
+          t_scan.release
+        end
+
+        # ChannelSourceExec enforces scan_bytes_limit cleanly
+        ch = Channel(Querious::StreamMessage).new(4)
+        ch.send(batches[0].retain)
+        ch.send(Querious::EndOfStream.new)
+        s_ch = Querious::Session.new(
+          Querious::RuntimeEnv.new(memory_pool: pool),
+          config: Querious::SessionConfig.new(scan_bytes_limit: 128_i64)
+        )
+        s_ch.register_stream("live_big", schema, ch)
+        expect_raises(Querious::ScanLimitError) do
+          s_ch.collect(s_ch.table("live_big"))
+        end
+
+        # 3. Per-query memory_limit_bytes enforces MemoryLimitError cleanly
+        s_mem = Querious::Session.new(
+          Querious::RuntimeEnv.new(memory_pool: pool),
+          config: Querious::SessionConfig.new(memory_limit_bytes: 128_i64)
+        )
+        t_mem = s_mem.register_batches("big_mem", schema, batches.map(&.retain))
+        begin
+          expect_raises(Querious::MemoryLimitError) do
+            s_mem.collect(s_mem.sql("SELECT k, COUNT(*) FROM big_mem GROUP BY k"))
+          end
+        ensure
+          t_mem.release
+        end
+
+        # 4. Concurrent Session#dialect= and Session#config= thread safety
+        s_conc = Querious::Session.new(Querious::RuntimeEnv.default_parallel(memory_pool: pool))
+        conc_done = Channel(Nil).new(4)
+        4.times do |i|
+          s_conc.runtime_env.spawn_work do
+            20.times do |j|
+              s_conc.config = Querious::SessionConfig.new(batch_size: 1024 + i * 100 + j)
+              s_conc.dialect = Querious::SQL::StreamingDialect.new
+              s_conc.config.batch_size.should be >= 1024
+              s_conc.dialect.should_not be_nil
+            end
+            conc_done.send(nil)
+          end
+        end
+        4.times { conc_done.receive }
+      ensure
+        batches.each(&.release)
+      end
+    end
+  end
 end
