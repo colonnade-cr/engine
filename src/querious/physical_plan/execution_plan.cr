@@ -50,7 +50,12 @@ module Querious
     # Intended for bounded streams or bounded slices (`Limit`).
     def collect_batches : Array(Columnar::RecordBatch)
       out = [] of Columnar::RecordBatch
-      each_batch { |b| out << b }
+      begin
+        each_batch { |b| out << b }
+      rescue ex
+        out.each(&.release)
+        raise ex
+      end
       out
     end
   end

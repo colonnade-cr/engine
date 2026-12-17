@@ -120,41 +120,46 @@ module Querious
 
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         upstream = @input.execute(partition, context)
-        if @emit_mode.changes?
-          ChangelogHashAggStream.new(
-            upstream,
-            @group_exprs,
-            @aggr_specs,
-            @schema,
-            context.memory_pool,
-            context.cancellation,
-            context.max_groups
-          )
-        elsif w = @window
-          WindowedHashAggStream.new(
-            upstream,
-            @group_exprs,
-            @aggr_specs,
-            @schema,
-            w,
-            @time_col_index.not_nil!,
-            context.memory_pool,
-            context.cancellation,
-            context.max_groups
-          )
-        else
-          BoundedHashAggStream.new(
-            upstream,
-            @group_exprs,
-            @aggr_specs,
-            @schema,
-            @mode,
-            context.memory_pool,
-            context.cancellation,
-            context.max_groups,
-            context.disk_manager,
-            context.spill_memory_budget
-          )
+        begin
+          if @emit_mode.changes?
+            ChangelogHashAggStream.new(
+              upstream,
+              @group_exprs,
+              @aggr_specs,
+              @schema,
+              context.memory_pool,
+              context.cancellation,
+              context.max_groups
+            )
+          elsif w = @window
+            WindowedHashAggStream.new(
+              upstream,
+              @group_exprs,
+              @aggr_specs,
+              @schema,
+              w,
+              @time_col_index.not_nil!,
+              context.memory_pool,
+              context.cancellation,
+              context.max_groups
+            )
+          else
+            BoundedHashAggStream.new(
+              upstream,
+              @group_exprs,
+              @aggr_specs,
+              @schema,
+              @mode,
+              context.memory_pool,
+              context.cancellation,
+              context.max_groups,
+              context.disk_manager,
+              context.spill_memory_budget
+            )
+          end
+        rescue ex
+          upstream.close
+          raise ex
         end
       end
 
@@ -222,8 +227,18 @@ module Querious
           @spill_budget = nil,
         )
           @group_types = @group_exprs.map(&.data_type)
-          @table = @group_exprs.empty? ? nil : Columnar::FlatGroupTable.new(pool: @pool)
-          @accumulators = @aggr_specs.map(&.create_accumulator(@pool))
+          tbl : Columnar::FlatGroupTable? = nil
+          accs = Array(GroupsAccumulator).new(@aggr_specs.size)
+          begin
+            tbl = @group_exprs.empty? ? nil : Columnar::FlatGroupTable.new(pool: @pool, max_groups: @max_groups)
+            @aggr_specs.each { |s| accs << s.create_accumulator(@pool) }
+          rescue ex
+            tbl.try(&.release)
+            accs.each(&.release)
+            raise ex
+          end
+          @table = tbl
+          @accumulators = accs
         end
 
         def next_message : StreamMessage
@@ -403,8 +418,18 @@ module Querious
           release_state
           @approx_state_bytes = 0_i64
           if recreate_state
-            @table = Columnar::FlatGroupTable.new(pool: @pool)
-            @accumulators = @aggr_specs.map(&.create_accumulator(@pool))
+            new_tbl : Columnar::FlatGroupTable? = nil
+            new_accs = Array(GroupsAccumulator).new(@aggr_specs.size)
+            begin
+              new_tbl = Columnar::FlatGroupTable.new(pool: @pool, max_groups: @max_groups)
+              @aggr_specs.each { |s| new_accs << s.create_accumulator(@pool) }
+            rescue ex
+              new_tbl.try(&.release)
+              new_accs.each(&.release)
+              raise ex
+            end
+            @table = new_tbl
+            @accumulators = new_accs
           end
         end
 
@@ -420,9 +445,10 @@ module Querious
             files = @spill_buckets[p]
             next if files.empty?
 
-            tbl = Columnar::FlatGroupTable.new(pool: @pool)
-            accs = @aggr_specs.map(&.create_accumulator(@pool))
+            tbl = Columnar::FlatGroupTable.new(pool: @pool, max_groups: @max_groups)
+            accs = Array(GroupsAccumulator).new(@aggr_specs.size)
             begin
+              @aggr_specs.each { |s| accs << s.create_accumulator(@pool) }
               files.each do |sf|
                 @cancellation.check!
                 reader = disk.open_spill_reader(sf, s_schema, @pool)
@@ -582,14 +608,15 @@ module Querious
             @aggr_specs.each_with_index do |spec, idx|
               acc = @accumulators[idx]
               if @mode.final?
-                state_cols = spec.state_indices.map do |si|
-                  if sel = batch.selection
-                    Columnar::Kernels.take(batch[si], sel, @pool)
-                  else
-                    batch[si].retain
-                  end
-                end
+                state_cols = Array(Columnar::ColumnArray).new(spec.state_indices.size)
                 begin
+                  spec.state_indices.each do |si|
+                    if sel = batch.selection
+                      state_cols << Columnar::Kernels.take(batch[si], sel, @pool)
+                    else
+                      state_cols << batch[si].retain
+                    end
+                  end
                   acc.merge_batch(state_cols, gids_ptr, row_count, total_groups)
                 ensure
                   state_cols.each(&.release)
@@ -792,9 +819,20 @@ module Querious
           has_group_keys : Bool,
           aggr_specs : Array(PhysicalAggregateSpec),
           pool : Columnar::MemoryPool,
+          max_groups : Int64? = nil,
         )
-          @table = has_group_keys ? Columnar::FlatGroupTable.new(16, pool: pool) : nil
-          @accumulators = aggr_specs.map(&.create_accumulator(pool))
+          tbl : Columnar::FlatGroupTable? = nil
+          accs = Array(GroupsAccumulator).new(aggr_specs.size)
+          begin
+            tbl = has_group_keys ? Columnar::FlatGroupTable.new(16, pool: pool, max_groups: max_groups) : nil
+            aggr_specs.each { |s| accs << s.create_accumulator(pool) }
+          rescue ex
+            tbl.try(&.release)
+            accs.each(&.release)
+            raise ex
+          end
+          @table = tbl
+          @accumulators = accs
         end
 
         def group_count : Int32
@@ -956,7 +994,7 @@ module Querious
                 end
 
                 state = @windows[w_end] ||= WindowState.new(
-                  w_start, w_end, !@group_exprs.empty?, @aggr_specs, @pool
+                  w_start, w_end, !@group_exprs.empty?, @aggr_specs, @pool, @max_groups
                 )
                 state.has_rows = true
 
@@ -1100,8 +1138,17 @@ module Querious
           @max_groups = nil,
         )
           @group_types = @group_exprs.map(&.data_type)
-          @table = @group_exprs.empty? ? nil : Columnar::FlatGroupTable.new(64, pool: @pool)
-          @accumulators = @aggr_specs.map { |s| RetractableAccumulatorFactory.create(s.func, s.arg_type) }
+          tbl : Columnar::FlatGroupTable? = nil
+          accs = Array(RetractableAccumulator).new(@aggr_specs.size)
+          begin
+            tbl = @group_exprs.empty? ? nil : Columnar::FlatGroupTable.new(64, pool: @pool, max_groups: @max_groups)
+            @aggr_specs.each { |s| accs << RetractableAccumulatorFactory.create(s.func, s.arg_type) }
+          rescue ex
+            tbl.try(&.release)
+            raise ex
+          end
+          @table = tbl
+          @accumulators = accs
         end
 
         def next_message : StreamMessage
@@ -1140,28 +1187,32 @@ module Querious
           group_ids_buf = Columnar::AlignedBuffer.allocate(row_count * sizeof(Int32), pool: @pool, zero: false)
           gids_ptr = group_ids_buf.as_ptr(Int32)
 
-          # Extract logical-row ops (if input is itself a changelog stream)
-          ops_arr : Columnar::Int8Array? = if o = batch.ops
-            if sel = batch.selection
-              Columnar::Kernels.take_primitive(o, sel, @pool)
-            else
-              o.retain
-            end
-          else
-            nil
-          end
-
+          ops_arr : Columnar::Int8Array? = nil
           touched = [] of Int32
           touched_set = Set(Int32).new
 
           begin
+            # Extract logical-row ops (if input is itself a changelog stream)
+            if o = batch.ops
+              ops_arr = if sel = batch.selection
+                          Columnar::Kernels.take_primitive(o, sel, @pool)
+                        else
+                          o.retain
+                        end
+            end
+
             total_groups = 1
             if tbl = @table
               group_cols = Array(Columnar::ColumnArray).new(@group_exprs.size)
               begin
                 @group_exprs.each do |ge|
                   raw = ge.evaluate(batch, @pool)
-                  dense = Querious.materialize_if_constant(raw, @pool)
+                  dense = begin
+                    Querious.materialize_if_constant(raw, @pool)
+                  rescue ex
+                    raw.release
+                    raise ex
+                  end
                   raw.release unless dense.same?(raw)
                   group_cols << dense
                 end

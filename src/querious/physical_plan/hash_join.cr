@@ -71,7 +71,7 @@ module Querious
         if probe_parts > 1 && build_parts == 1
           coord = @build_mutex.synchronize do
             key = context.object_id
-            @shared_builds[key] ||= SharedBuildCoordinator.new(
+            c = @shared_builds[key] ||= SharedBuildCoordinator.new(
               build_plan,
               @build_left ? @left_key_indices : @right_key_indices,
               probe_plan.schema,
@@ -82,29 +82,43 @@ module Querious
               context,
               -> { @build_mutex.synchronize { @shared_builds.delete(key); nil } }
             )
+            c.register_attempt!
+            c
           end
 
-          probe_stream = probe_plan.execute(partition, context)
-          HashJoinStream.new(
-            @build_left ? nil : probe_stream,
-            @build_left ? probe_stream : nil,
-            @left.schema,
-            @right.schema,
-            @left_key_indices,
-            @right_key_indices,
-            @join_type,
-            @schema,
-            context.memory_pool,
-            @build_left,
-            context.cancellation,
-            context.disk_manager,
-            context.spill_memory_budget,
-            shared_build: coord
-          )
+          begin
+            probe_stream = probe_plan.execute(partition, context)
+            stream = HashJoinStream.new(
+              @build_left ? nil : probe_stream,
+              @build_left ? probe_stream : nil,
+              @left.schema,
+              @right.schema,
+              @left_key_indices,
+              @right_key_indices,
+              @join_type,
+              @schema,
+              context.memory_pool,
+              @build_left,
+              context.cancellation,
+              context.disk_manager,
+              context.spill_memory_budget,
+              shared_build: coord
+            )
+            coord.register_started!
+            stream
+          rescue ex
+            coord.abort_startup!
+            raise ex
+          end
         else
           build_part = build_parts == 1 ? 0 : partition
           left_stream = @build_left ? @left.execute(build_part, context) : @left.execute(partition, context)
-          right_stream = @build_left ? @right.execute(partition, context) : @right.execute(build_part, context)
+          right_stream = begin
+            @build_left ? @right.execute(partition, context) : @right.execute(build_part, context)
+          rescue ex
+            left_stream.close
+            raise ex
+          end
           HashJoinStream.new(
             left_stream,
             right_stream,
@@ -163,9 +177,14 @@ module Querious
 
         @build_mutex = Mutex.new
         @matched_mutex = Mutex.new
+        @state_mutex = Mutex.new
         @built = false
         @build_error : Exception? = nil
-        @remaining_partitions : Atomic(Int32)
+        @total_partitions : Int32
+        @in_flight_starts : Int32 = 0
+        @started_streams : Int32 = 0
+        @finished_streams : Int32 = 0
+        @startup_failed : Bool = false
         @released = Atomic(Bool).new(false)
 
         def initialize(
@@ -184,7 +203,7 @@ module Querious
           @disk = @context.disk_manager
           @spill_budget = @context.spill_memory_budget
           @reservation = Columnar::MemoryReservation.new(@pool)
-          @remaining_partitions = Atomic(Int32).new(total_probe_partitions)
+          @total_partitions = total_probe_partitions
           @build_part_spills = Array(Array(SpillFile)).new(HashJoinStream::SPILL_PARTITIONS) { [] of SpillFile }
 
           if @build_keys.size == 1 && probe_keys.size == 1
@@ -192,6 +211,28 @@ module Querious
             pt = probe_schema[probe_keys[0]].data_type
             @single_raw_key = (bt.kind == pt.kind) && HashJoinStream.raw_key_supported?(bt)
           end
+        end
+
+        def register_attempt! : Nil
+          @state_mutex.synchronize do
+            @in_flight_starts += 1
+          end
+        end
+
+        def register_started! : Nil
+          @state_mutex.synchronize do
+            @in_flight_starts -= 1
+            @started_streams += 1
+          end
+        end
+
+        def abort_startup! : Nil
+          should_release = @state_mutex.synchronize do
+            @in_flight_starts -= 1
+            @startup_failed = true
+            @in_flight_starts == 0 && @finished_streams == @started_streams
+          end
+          release_all! if should_release
         end
 
         def ensure_built! : Nil
@@ -221,10 +262,21 @@ module Querious
         end
 
         def finish_partition(emit_unmatched : Bool, &block : Columnar::RecordBatch, Array(Bool) -> Nil) : Nil
-          prev = @remaining_partitions.sub(1)
-          if prev == 1
+          is_normal_last = false
+          should_release = false
+          @state_mutex.synchronize do
+            @finished_streams += 1
+            if !@startup_failed && @finished_streams == @total_partitions
+              is_normal_last = true
+              should_release = true
+            elsif @startup_failed && @in_flight_starts == 0 && @finished_streams == @started_streams
+              should_release = true
+            end
+          end
+
+          if should_release
             begin
-              if emit_unmatched && (bb = @build_batch) && (rm = @right_matched)
+              if is_normal_last && emit_unmatched && (bb = @build_batch) && (rm = @right_matched)
                 yield bb, rm
               end
             ensure
@@ -234,7 +286,10 @@ module Querious
         end
 
         def finalize : Nil
-          release_all!
+          # Never acquire any mutex (including HashJoinExec#@build_mutex via @on_cleanup)
+          # inside a GC finalizer to avoid deadlocking the GC thread.
+          return if @released.swap(true)
+          release_build_resources!
         end
 
         private def build_once! : Nil
@@ -415,7 +470,7 @@ module Querious
         @grace_part_idx = 0
         @build_part_spills = Array(Array(SpillFile)).new(SPILL_PARTITIONS) { [] of SpillFile }
         @probe_part_spills = Array(Array(SpillFile)).new(SPILL_PARTITIONS) { [] of SpillFile }
-        @closed = false
+        @closed = Atomic(Bool).new(false)
         @build_batch : Columnar::RecordBatch? = nil
         @table : Columnar::FlatGroupTable? = nil
         @build_rows_by_group = [] of Array(Int32)
@@ -539,7 +594,7 @@ module Querious
 
         def next_message : StreamMessage
           return @ready.shift unless @ready.empty?
-          return EndOfStream.new if @closed
+          return EndOfStream.new if @closed.get
           @cancellation.check!
 
           ensure_built!
@@ -580,8 +635,7 @@ module Querious
         end
 
         def close : Nil
-          return if @closed
-          @closed = true
+          return if @closed.swap(true)
           release_build_state
           cleanup_grace_spills
           release_shared_partition!(emit_unmatched: false)

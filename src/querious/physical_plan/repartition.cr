@@ -220,9 +220,17 @@ module Querious
 
                 sel = Columnar::SelectionVector.from_indices(rows, pool: pool)
                 begin
-                  out_cols = dense.columns.map { |c| Columnar::Kernels.take(c, sel, pool) }
-                  out_ops = dense.ops.try { |o| Columnar::Kernels.take_primitive(o, sel, pool) }
-                  out_batch = Columnar::RecordBatch.new(dense.schema, out_cols, rows.size, nil, out_ops)
+                  out_cols = Array(Columnar::ColumnArray).new(dense.columns.size)
+                  out_ops : Columnar::Int8Array? = nil
+                  out_batch = begin
+                    dense.columns.each { |c| out_cols << Columnar::Kernels.take(c, sel, pool) }
+                    out_ops = dense.ops.try { |o| Columnar::Kernels.take_primitive(o, sel, pool) }
+                    Columnar::RecordBatch.new(dense.schema, out_cols, rows.size, nil, out_ops)
+                  rescue ex
+                    out_cols.each(&.release)
+                    out_ops.try(&.release)
+                    raise ex
+                  end
                   send_to_partition(p, out_batch, cancel)
                 ensure
                   sel.release
@@ -339,14 +347,23 @@ module Querious
         m = @input.output_partitions
         return @input.execute(0, context) if m == 1
 
-        streams = Array(RecordBatchStream).new(m) { |p| @input.execute(p, context) }
+        streams = Array(RecordBatchStream).new(m)
+        begin
+          m.times { |p| streams << @input.execute(p, context) }
+        rescue ex
+          streams.each(&.close)
+          raise ex
+        end
         mux = Channel({Int32, StreamMessage}).new(context.channel_capacity * m)
+        producer_done = Channel(Nil).new(m)
+        active_producers = Atomic(Int32).new(m)
 
         m.times do |p|
           s = streams[p]
           context.execution_context.spawn do
             begin
               loop do
+                break if context.cancelled?
                 msg = s.next_message
                 begin
                   mux.send({p, msg})
@@ -363,6 +380,10 @@ module Querious
               end
             ensure
               s.close
+              if active_producers.sub(1) == 1
+                mux.close
+              end
+              producer_done.send(nil)
             end
           end
         end
@@ -421,12 +442,15 @@ module Querious
             end
           ensure
             aligner.release
+            context.cancel if ended_count < m
             mux.close
             while (rem = mux.receive?)
               m_msg = rem[1]
               m_msg.release if m_msg.is_a?(Columnar::RecordBatch)
             end
-            streams.each(&.close)
+            # Wait for all producer fibers to exit cleanly; each closes its own
+            # stream in its `ensure` block so `close` never races `next_message`.
+            m.times { producer_done.receive }
           end
         end
       end

@@ -362,4 +362,122 @@ describe Querious::Physical::HashAggregateExec do
       end
     end
   end
+
+  it "releases already-collected batches in RecordBatchStream#collect_batches when a later message raises" do
+    with_checked_pool do |pool|
+      stream = FailingAfterNBatchesStream.new(sales_schema, pool, ok_batches: 2)
+      expect_raises(Querious::Error, /mid-stream failure/) do
+        stream.collect_batches
+      end
+    end
+  end
+
+  it "enforces max_groups CardinalityLimitError in WindowedHashAggStream with zero leaks" do
+    with_checked_pool do |pool|
+      cfg = Querious::SessionConfig.new(max_groups: 2_i64)
+      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool), config: cfg)
+      b = make_sales_batch(
+        sales_schema,
+        pool,
+        [1_i64, 2_i64, 3_i64, 4_i64],
+        ["north", "south", "east", "west"],
+        [1.0, 2.0, 3.0, 4.0]
+      )
+      tbl = session.register_batches("win_events", sales_schema, [b])
+      begin
+        query = session.table("win_events").tumble(
+          "ts",
+          10.nanoseconds,
+          group_by: ["region"],
+          aggs: [col("amount").sum.alias("rev")]
+        )
+        expect_raises(Querious::CardinalityLimitError) do
+          session.collect(query)
+        end
+      ensure
+        tbl.release
+      end
+    end
+  end
+
+  it "leaks zero off-GC memory on HashAggregateExec error paths (initialize, Final take, and Changelog initialize)" do
+    with_checked_pool do |pool|
+      # 1. Final-mode take error mid-state-columns (AVG has 2 state columns: sum + count) on filtered batch
+      final_in_schema = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("grp", Querious::Columnar::DataType.int64, nullable: false),
+        Querious::Columnar::Field.new("s_sum", Querious::Columnar::DataType.float64, nullable: true),
+        Querious::Columnar::Field.new("s_cnt", Querious::Columnar::DataType.int64, nullable: false),
+      ])
+      sel = Querious::Columnar::SelectionVector.from_indices([0_u32, 1_u32, 2_u32, 3_u32], pool: pool)
+      filtered_batch = Querious::Columnar::RecordBatch.new(final_in_schema, [
+        Querious::Columnar::Int64Array.from_values([1_i64, 2_i64, 3_i64, 4_i64], pool: pool),
+        Querious::Columnar::Float64Array.from_values([10.0, 20.0, 30.0, 40.0], pool: pool),
+        Querious::Columnar::Int64Array.from_values([1_i64, 1_i64, 1_i64, 1_i64], pool: pool),
+      ] of Querious::Columnar::ColumnArray, 4, sel)
+
+      begin
+        # Tight per-query pool fails during accumulator/take allocation and must release all prior allocations
+        tight_pool = Querious::Columnar::MemoryPool.new(limit_bytes: 2048_i64, max_cache_bytes: 0_i64)
+        src = Querious::Physical::MemorySourceExec.new(final_in_schema, [filtered_batch])
+        grp_expr = Querious::PhysicalColumn.new("grp", 0, Querious::Columnar::DataType.int64, false).as(Querious::PhysicalExpr)
+        avg_spec = Querious::Physical::PhysicalAggregateSpec.new(
+          Querious::AggregateFunc::Avg,
+          nil,
+          "a",
+          arg_type: Querious::Columnar::DataType.float64,
+          state_indices: [1, 2],
+        )
+        out_schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("grp", Querious::Columnar::DataType.int64, nullable: false),
+          Querious::Columnar::Field.new("a", Querious::Columnar::DataType.float64, nullable: true),
+        ])
+        final_exec = Querious::Physical::HashAggregateExec.new(
+          src, [grp_expr], [avg_spec], out_schema, nil, Querious::Physical::AggregateMode::Final
+        )
+        ctx = Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: tight_pool))
+        expect_raises(Querious::MemoryLimitError) do
+          final_exec.execute(0, ctx).collect_batches
+        end
+        tight_pool.used_bytes.should eq(0_i64)
+
+        # 2. ChangelogHashAggStream init error (unsupported retractable aggregate after FlatGroupTable alloc)
+        bad_spec = Querious::Physical::PhysicalAggregateSpec.new(
+          Querious::AggregateFunc::ApproxCountDistinct,
+          Querious::PhysicalColumn.new("s_cnt", 2, Querious::Columnar::DataType.int64, false).as(Querious::PhysicalExpr),
+          "ndv"
+        )
+        bad_out_schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("grp", Querious::Columnar::DataType.int64, nullable: false),
+          Querious::Columnar::Field.new("ndv", Querious::Columnar::DataType.int64, nullable: false),
+        ])
+        bad_changelog = Querious::Physical::HashAggregateExec.new(
+          src, [grp_expr], [bad_spec], bad_out_schema, nil, Querious::Physical::AggregateMode::Single, Querious::EmitMode::Changes
+        )
+        expect_raises(Querious::UnsupportedError) do
+          bad_changelog.execute(0, Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: pool)))
+        end
+      ensure
+        filtered_batch.release
+      end
+    end
+  end
+end
+
+private class FailingAfterNBatchesStream < Querious::RecordBatchStream
+  getter schema : Querious::Columnar::Schema
+  @emitted = 0
+
+  def initialize(@schema, @pool : Querious::Columnar::MemoryPool, @ok_batches : Int32)
+  end
+
+  def next_message : Querious::StreamMessage
+    if @emitted >= @ok_batches
+      raise Querious::Error.new("mid-stream failure")
+    end
+    @emitted += 1
+    make_sales_batch(@schema, @pool, [@emitted.to_i64], ["east"], [10.0])
+  end
+
+  def close : Nil
+  end
 end
