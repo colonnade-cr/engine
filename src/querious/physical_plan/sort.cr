@@ -334,10 +334,10 @@ module Querious
             if col.null_count == 0
               asc = @exprs[0].asc?
               case col
-              when Columnar::Int64Array   then return top_k_prim(col.values_ptr, rc, k, asc)
-              when Columnar::UInt64Array  then return top_k_prim(col.values_ptr, rc, k, asc)
-              when Columnar::Int32Array   then return top_k_prim(col.values_ptr, rc, k, asc)
-              when Columnar::UInt32Array  then return top_k_prim(col.values_ptr, rc, k, asc)
+              when Columnar::Int64Array  then return top_k_prim(col.values_ptr, rc, k, asc)
+              when Columnar::UInt64Array then return top_k_prim(col.values_ptr, rc, k, asc)
+              when Columnar::Int32Array  then return top_k_prim(col.values_ptr, rc, k, asc)
+              when Columnar::UInt32Array then return top_k_prim(col.values_ptr, rc, k, asc)
               end
             end
           end

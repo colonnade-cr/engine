@@ -1104,13 +1104,13 @@ module Querious
             build_sel = Columnar::SelectionVector.new(build_sel_buf, out_n)
             build_buf_owned = false
             probe_sel : Columnar::SelectionVector? = if probe_is_identity
-                                                       probe_sel_buf.release
-                                                       probe_buf_owned = false
-                                                       nil
-                                                     else
-                                                       probe_buf_owned = false
-                                                       Columnar::SelectionVector.new(probe_sel_buf, out_n)
-                                                     end
+              probe_sel_buf.release
+              probe_buf_owned = false
+              nil
+            else
+              probe_buf_owned = false
+              Columnar::SelectionVector.new(probe_sel_buf, out_n)
+            end
 
             begin
               build = @build_batch.not_nil!

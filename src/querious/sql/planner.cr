@@ -293,26 +293,26 @@ module Querious
 
         fmt = (stmt.options["format"]? || infer_format_from_uri(stmt.location)).upcase
         written : Int64 = case fmt
-                          when "CSV"
-                            has_header = stmt.options["header"]?.try { |v| v.downcase != "false" }
-                            delim_str = stmt.options["delimiter"]?
-                            delim = delim_str && !delim_str.empty? ? delim_str[0] : ','
-                            csv_opts = IOFormat::CsvOptions.new(
-                              has_header: has_header.nil? ? true : has_header,
-                              delimiter: delim,
-                            )
-                            @session.write_csv(source_plan, stmt.location, csv_opts)
-                          when "IPC", "ARROW"
-                            @session.write_ipc(source_plan, stmt.location)
-                          when "NDJSON", "JSON", "JSONL"
-                            @session.write_ndjson(source_plan, stmt.location)
-                          else
-                            if writer = @session.copy_writer?(fmt)
-                              writer.call(@session, source_plan, stmt.location, stmt.options)
-                            else
-                              raise UnsupportedError.new("Unsupported COPY output format #{fmt.inspect}")
-                            end
-                          end
+        when "CSV"
+          has_header = stmt.options["header"]?.try { |v| v.downcase != "false" }
+          delim_str = stmt.options["delimiter"]?
+          delim = delim_str && !delim_str.empty? ? delim_str[0] : ','
+          csv_opts = IOFormat::CsvOptions.new(
+            has_header: has_header.nil? ? true : has_header,
+            delimiter: delim,
+          )
+          @session.write_csv(source_plan, stmt.location, csv_opts)
+        when "IPC", "ARROW"
+          @session.write_ipc(source_plan, stmt.location)
+        when "NDJSON", "JSON", "JSONL"
+          @session.write_ndjson(source_plan, stmt.location)
+        else
+          if writer = @session.copy_writer?(fmt)
+            writer.call(@session, source_plan, stmt.location, stmt.options)
+          else
+            raise UnsupportedError.new("Unsupported COPY output format #{fmt.inspect}")
+          end
+        end
 
         count_schema = Columnar::Schema.new([Columnar::Field.new("count", Columnar::DataType.int64, nullable: false)])
         Plan::Values.new([[LiteralExpr.new(ScalarValue.from(written)).as(LogicalExpr)]], count_schema)
@@ -363,9 +363,9 @@ module Querious
           ])
           rows = [] of Array(LogicalExpr)
           %w[count sum avg min max first last any_value bool_and bool_or bit_and bit_or bit_xor
-             corr covar_pop covar_samp median percentile_cont percentile_disc approx_percentile
-             approx_count_distinct stddev stddev_pop stddev_samp variance var_pop var_samp
-             string_agg array_agg].each do |fn|
+            corr covar_pop covar_samp median percentile_cont percentile_disc approx_percentile
+            approx_count_distinct stddev stddev_pop stddev_samp variance var_pop var_samp
+            string_agg array_agg].each do |fn|
             rows << [LiteralExpr.new(ScalarValue.from(fn)).as(LogicalExpr), LiteralExpr.new(ScalarValue.from("AGGREGATE")).as(LogicalExpr)]
           end
           %w[row_number rank dense_rank ntile percent_rank cume_dist lag lead first_value last_value nth_value].each do |fn|
@@ -445,9 +445,9 @@ module Querious
 
       private def parse_bool_setting(v : String) : Bool
         case v.downcase
-        when "true", "1", "yes", "on"   then true
-        when "false", "0", "no", "off"  then false
-        else raise ArgumentError.new("Invalid boolean setting value #{v.inspect}")
+        when "true", "1", "yes", "on"  then true
+        when "false", "0", "no", "off" then false
+        else                                raise ArgumentError.new("Invalid boolean setting value #{v.inspect}")
         end
       end
 
@@ -2460,14 +2460,14 @@ module Querious
 
       private def map_extended_op(op : SqlExtendedOp) : ExtendedBinaryOp
         case op
-        when .mod?                then ExtendedBinaryOp::Mod
-        when .concat?             then ExtendedBinaryOp::Concat
-        when .bit_and?            then ExtendedBinaryOp::BitAnd
-        when .bit_or?             then ExtendedBinaryOp::BitOr
-        when .bit_xor?            then ExtendedBinaryOp::BitXor
-        when .shift_left?         then ExtendedBinaryOp::ShiftLeft
-        when .shift_right?        then ExtendedBinaryOp::ShiftRight
-        when .is_distinct_from?   then ExtendedBinaryOp::IsDistinctFrom
+        when .mod?                  then ExtendedBinaryOp::Mod
+        when .concat?               then ExtendedBinaryOp::Concat
+        when .bit_and?              then ExtendedBinaryOp::BitAnd
+        when .bit_or?               then ExtendedBinaryOp::BitOr
+        when .bit_xor?              then ExtendedBinaryOp::BitXor
+        when .shift_left?           then ExtendedBinaryOp::ShiftLeft
+        when .shift_right?          then ExtendedBinaryOp::ShiftRight
+        when .is_distinct_from?     then ExtendedBinaryOp::IsDistinctFrom
         when .is_not_distinct_from? then ExtendedBinaryOp::IsNotDistinctFrom
         else
           raise UnsupportedError.new("Unsupported extended operator #{op}")

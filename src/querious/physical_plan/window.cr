@@ -701,16 +701,16 @@ module Querious
           n : Int32,
         ) : Columnar::ColumnArray
           case src
-          when Columnar::Int8Array     then lag_default_prim(Int8, src, default_col, gather_idx, n)
-          when Columnar::Int16Array    then lag_default_prim(Int16, src, default_col, gather_idx, n)
-          when Columnar::Int32Array    then lag_default_prim(Int32, src, default_col, gather_idx, n)
-          when Columnar::Int64Array    then lag_default_prim(Int64, src, default_col, gather_idx, n)
-          when Columnar::UInt8Array    then lag_default_prim(UInt8, src, default_col, gather_idx, n)
-          when Columnar::UInt16Array   then lag_default_prim(UInt16, src, default_col, gather_idx, n)
-          when Columnar::UInt32Array   then lag_default_prim(UInt32, src, default_col, gather_idx, n)
-          when Columnar::UInt64Array   then lag_default_prim(UInt64, src, default_col, gather_idx, n)
-          when Columnar::Float32Array  then lag_default_prim(Float32, src, default_col, gather_idx, n)
-          when Columnar::Float64Array  then lag_default_prim(Float64, src, default_col, gather_idx, n)
+          when Columnar::Int8Array    then lag_default_prim(Int8, src, default_col, gather_idx, n)
+          when Columnar::Int16Array   then lag_default_prim(Int16, src, default_col, gather_idx, n)
+          when Columnar::Int32Array   then lag_default_prim(Int32, src, default_col, gather_idx, n)
+          when Columnar::Int64Array   then lag_default_prim(Int64, src, default_col, gather_idx, n)
+          when Columnar::UInt8Array   then lag_default_prim(UInt8, src, default_col, gather_idx, n)
+          when Columnar::UInt16Array  then lag_default_prim(UInt16, src, default_col, gather_idx, n)
+          when Columnar::UInt32Array  then lag_default_prim(UInt32, src, default_col, gather_idx, n)
+          when Columnar::UInt64Array  then lag_default_prim(UInt64, src, default_col, gather_idx, n)
+          when Columnar::Float32Array then lag_default_prim(Float32, src, default_col, gather_idx, n)
+          when Columnar::Float64Array then lag_default_prim(Float64, src, default_col, gather_idx, n)
           when Columnar::BooleanArray
             words = Columnar::ValidityBitmap.words_for_bits(n)
             val_buf = Columnar::AlignedBuffer.allocate(words * 8, pool: @pool, zero: true)

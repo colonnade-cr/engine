@@ -1822,14 +1822,14 @@ module Querious
 
       private def exact_int64?(v) : Int64?
         case v
-        when Int8    then v.to_i64
-        when Int16   then v.to_i64
-        when Int32   then v.to_i64
-        when Int64   then v
-        when UInt8   then v.to_i64
-        when UInt16  then v.to_i64
-        when UInt32  then v.to_i64
-        when UInt64  then v <= Int64::MAX.to_u64 ? v.to_i64 : nil
+        when Int8   then v.to_i64
+        when Int16  then v.to_i64
+        when Int32  then v.to_i64
+        when Int64  then v
+        when UInt8  then v.to_i64
+        when UInt16 then v.to_i64
+        when UInt32 then v.to_i64
+        when UInt64 then v <= Int64::MAX.to_u64 ? v.to_i64 : nil
         when Float64
           return nil unless v.finite?
           return nil if v < -9_007_199_254_740_992.0 || v > 9_007_199_254_740_992.0

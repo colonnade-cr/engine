@@ -582,9 +582,9 @@ module Querious
 
     def self.parse_bool_str(s : String) : Bool?
       case s
-      when "true", "t", "1", "yes", "y", "on"   then true
-      when "false", "f", "0", "no", "n", "off"  then false
-      else                                           nil
+      when "true", "t", "1", "yes", "y", "on"  then true
+      when "false", "f", "0", "no", "n", "off" then false
+      else                                          nil
       end
     end
 
@@ -659,13 +659,13 @@ module Querious
         amount = parts[i].to_i64?
         return nil unless amount
         case parts[i + 1].upcase
-        when "Y", "YR", "YRS", "YEAR", "YEARS"        then months += (amount * 12_i64).to_i32
-        when "MON", "MONS", "MONTH", "MONTHS"         then months += amount.to_i32
-        when "W", "WK", "WKS", "WEEK", "WEEKS"        then days += (amount * 7_i64).to_i32
-        when "D", "DAY", "DAYS"                       then days += amount.to_i32
-        when "H", "HR", "HRS", "HOUR", "HOURS"        then nanos += amount * 3_600_000_000_000_i64
-        when "M", "MIN", "MINS", "MINUTE", "MINUTES"  then nanos += amount * 60_000_000_000_i64
-        when "S", "SEC", "SECS", "SECOND", "SECONDS"  then nanos += amount * 1_000_000_000_i64
+        when "Y", "YR", "YRS", "YEAR", "YEARS"       then months += (amount * 12_i64).to_i32
+        when "MON", "MONS", "MONTH", "MONTHS"        then months += amount.to_i32
+        when "W", "WK", "WKS", "WEEK", "WEEKS"       then days += (amount * 7_i64).to_i32
+        when "D", "DAY", "DAYS"                      then days += amount.to_i32
+        when "H", "HR", "HRS", "HOUR", "HOURS"       then nanos += amount * 3_600_000_000_000_i64
+        when "M", "MIN", "MINS", "MINUTE", "MINUTES" then nanos += amount * 60_000_000_000_i64
+        when "S", "SEC", "SECS", "SECOND", "SECONDS" then nanos += amount * 1_000_000_000_i64
         when "MS", "MSEC", "MILLISECOND", "MILLISECONDS"
           nanos += amount * 1_000_000_i64
         when "US", "USEC", "MICROSECOND", "MICROSECONDS"
@@ -874,9 +874,9 @@ module Querious
       {% end %}
 
       case target.kind
-      when .int8?    then Columnar::Kernels.cast_numeric(arr, Int8, pool, strict)
-      when .int16?   then Columnar::Kernels.cast_numeric(arr, Int16, pool, strict)
-      when .int32?   then Columnar::Kernels.cast_numeric(arr, Int32, pool, strict)
+      when .int8?  then Columnar::Kernels.cast_numeric(arr, Int8, pool, strict)
+      when .int16? then Columnar::Kernels.cast_numeric(arr, Int16, pool, strict)
+      when .int32? then Columnar::Kernels.cast_numeric(arr, Int32, pool, strict)
       when .date32?
         casted = Columnar::Kernels.cast_numeric(arr, Int32, pool, strict)
         Columnar::Int32Array.new(casted.values, casted.length, casted.validity, target)
@@ -3048,16 +3048,16 @@ module Querious
       return nil if sv.null?
       raw = sv.value
       i64 : Int64? = case raw
-                     when Int64  then raw
-                     when Int32  then raw.to_i64
-                     when Int16  then raw.to_i64
-                     when Int8   then raw.to_i64
-                     when UInt32 then raw.to_i64
-                     when UInt16 then raw.to_i64
-                     when UInt8  then raw.to_i64
-                     when UInt64 then raw <= Int64::MAX.to_u64 ? raw.to_i64 : nil
-                     else             nil
-                     end
+      when Int64  then raw
+      when Int32  then raw.to_i64
+      when Int16  then raw.to_i64
+      when Int8   then raw.to_i64
+      when UInt32 then raw.to_i64
+      when UInt16 then raw.to_i64
+      when UInt8  then raw.to_i64
+      when UInt64 then raw <= Int64::MAX.to_u64 ? raw.to_i64 : nil
+      else             nil
+      end
       return nil unless i64
 
       case target.kind

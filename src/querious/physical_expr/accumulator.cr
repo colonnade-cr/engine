@@ -1778,8 +1778,8 @@ module Querious
 
     private def build_flat_values(vals : Array(ScalarValue), pool : Columnar::MemoryPool) : Columnar::ColumnArray
       case @elem_type.kind
-      when .int8?   then Columnar::Int8Array.from_nullable(vals.map(&.value.as?(Int8)), pool: pool)
-      when .int16?  then Columnar::Int16Array.from_nullable(vals.map(&.value.as?(Int16)), pool: pool)
+      when .int8?  then Columnar::Int8Array.from_nullable(vals.map(&.value.as?(Int8)), pool: pool)
+      when .int16? then Columnar::Int16Array.from_nullable(vals.map(&.value.as?(Int16)), pool: pool)
       when .int32?, .date32?
         Columnar::Int32Array.from_nullable(vals.map(&.value.as?(Int32)), pool: pool, data_type: @elem_type)
       when .int64?, .timestamp?, .duration?
@@ -1924,9 +1924,9 @@ module Querious
         dt = arg_type || raise TypeError.new("SUM requires an argument")
         case dt.kind
         when .int8?, .int16?, .int32?, .int64?, .uint8?, .uint16?, .uint32? then Columnar::DataType.int64
-        when .uint64?                                                        then Columnar::DataType.uint64
-        when .float32?, .float64?                                            then Columnar::DataType.float64
-        when .decimal128?                                                    then Columnar::DataType.decimal128(38, dt.decimal_scale)
+        when .uint64?                                                       then Columnar::DataType.uint64
+        when .float32?, .float64?                                           then Columnar::DataType.float64
+        when .decimal128?                                                   then Columnar::DataType.decimal128(38, dt.decimal_scale)
         else
           raise TypeError.new("SUM does not support #{dt}")
         end
