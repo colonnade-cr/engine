@@ -3,6 +3,7 @@ require "../expr/udf"
 require "../optimizer/rules"
 require "../catalog/catalog"
 require "../catalog/tables"
+require "../catalog/information_schema"
 require "../physical_plan/sources"
 require "../physical_plan/operators"
 require "../physical_plan/set_ops"
@@ -14,10 +15,13 @@ require "../physical_plan/sort"
 require "../physical_plan/external_sort"
 require "../physical_plan/window"
 require "../physical_plan/repartition"
+require "../physical_plan/values"
+require "../physical_plan/advanced_operators"
 require "../physical_optimizer/physical_optimizer"
 require "../io/csv"
 require "../io/ipc"
 require "../sql/planner"
+require "./dataframe"
 
 module Querious
   # Translates an optimized `LogicalPlan` into an executable `ExecutionPlan`.
@@ -43,10 +47,27 @@ module Querious
         Physical::ExplainExec.new(plan.schema, plan.rows)
       when Plan::TableScan
         exec = plan.provider.scan(plan.projection, plan.filters, plan.fetch)
-        if exec.statistics.nil? && (stats = plan.provider.statistics)
+        if exec.statistics.nil? && plan.filters.empty? && plan.fetch.nil? && (stats = plan.provider.statistics)
           exec.override_statistics = stats
         end
         exec
+      when Plan::Values
+        empty_schema = Columnar::Schema.new([] of Columnar::Field)
+        phys_rows = plan.rows.map do |row|
+          row.map { |e| PhysicalExprCompiler.compile(e, empty_schema) }
+        end
+        Physical::ValuesExec.new(plan.schema, phys_rows)
+      when Plan::ScalarSubqueryCheck
+        Physical::ScalarSubqueryCheckExec.new(create_physical_plan(plan.input, runtime_env, config))
+      when Plan::RecursiveCte
+        Physical::RecursiveCteExec.new(
+          plan.name,
+          create_physical_plan(plan.anchor, runtime_env, config),
+          create_physical_plan(plan.recursive_term, runtime_env, config),
+          plan.working_table,
+          plan.distinct?,
+          plan.max_iterations,
+        )
       when Plan::Filter
         build_filter(plan, runtime_env, config)
       when Plan::Projection
@@ -133,8 +154,30 @@ module Querious
                    else
                      nil
                    end
+        second_phys = if se = unwrapped.second_expr
+                        PhysicalExprCompiler.compile(se, in_schema)
+                      else
+                        nil
+                      end
+        filter_phys = if fe = unwrapped.filter
+                        PhysicalExprCompiler.compile(fe, in_schema)
+                      else
+                        nil
+                      end
+        order_phys = Array({PhysicalExpr, Bool, Bool}).new(unwrapped.order_by.size)
+        unwrapped.order_by.each do |oe, asc, nf|
+          order_phys << {PhysicalExprCompiler.compile(oe, in_schema).as(PhysicalExpr), asc, nf}
+        end
         aggr_specs << Physical::PhysicalAggregateSpec.new(
-          unwrapped.func, arg_phys, a.output_name, quantile: unwrapped.quantile, delimiter: unwrapped.delimiter
+          unwrapped.func,
+          arg_phys,
+          a.output_name,
+          quantile: unwrapped.quantile,
+          delimiter: unwrapped.delimiter,
+          second_arg_expr: second_phys,
+          filter_expr: filter_phys,
+          order_by: order_phys,
+          udaf: unwrapped.udaf,
         )
       end
       Physical::HashAggregateExec.new(
@@ -155,10 +198,48 @@ module Querious
         Physical::SymmetricHashJoinExec.new(
           left_exec, right_exec, left_keys, right_keys, plan.schema, plan.interval
         )
+      elsif plan.on.empty? || (plan.filter && !plan.join_type.inner?)
+        # Build combined [left..., right...] schema for predicate evaluation
+        left_fields = left_exec.schema.fields
+        right_fields = right_exec.schema.fields
+        combined_fields = left_fields.dup
+        left_names = left_fields.map(&.name).to_set
+        right_out_names = Array(String).new(right_fields.size)
+        right_fields.each_with_index do |rf, idx|
+          rname = if idx < plan.right_output_names.size
+                    plan.right_output_names[idx]
+                  else
+                    left_names.includes?(rf.name) ? "#{rf.name}#{plan.right_suffix}" : rf.name
+                  end
+          right_out_names << rname
+          combined_fields << Columnar::Field.new(rname, rf.data_type, nullable: true)
+        end
+        filter_schema = Columnar::Schema.new(combined_fields)
+
+        preds = [] of LogicalExpr
+        plan.on.each_with_index do |(lk, rk), _|
+          r_idx = right_exec.schema.index_of(rk)
+          r_out = right_out_names[r_idx]
+          preds << BinaryExpr.new(ColumnExpr.new(lk), BinaryOp::Eq, ColumnExpr.new(r_out))
+        end
+        if f = plan.filter
+          preds << f
+        end
+        combined_pred = LogicalExpr.combine_conjuncts(preds) || LiteralExpr.new(ScalarValue.from(true))
+        phys_pred = PhysicalExprCompiler.compile(combined_pred, filter_schema)
+        Physical::NestedLoopJoinExec.new(
+          left_exec, right_exec, phys_pred, plan.join_type, plan.schema, filter_schema
+        )
       else
-        Physical::HashJoinExec.new(
+        hj = Physical::HashJoinExec.new(
           left_exec, right_exec, left_keys, right_keys, plan.join_type, plan.schema
         )
+        if f = plan.filter
+          phys_pred = PhysicalExprCompiler.compile(f, hj.schema)
+          Physical::FilterExec.new(hj, phys_pred, @compact_threshold)
+        else
+          hj
+        end
       end
     end
 
@@ -212,7 +293,8 @@ module Querious
           orders,
           we.output_name,
           we.data_type(in_schema),
-          frame: unwrapped.frame
+          frame: unwrapped.frame,
+          udwf: unwrapped.udwf,
         )
       end
 
@@ -231,11 +313,19 @@ module Querious
     getter default_catalog_name : String
     getter default_schema_name : String
 
+    alias ExternalFormatHandler = Proc(Session, String, String, Columnar::Schema?, Hash(String, String), TableProvider)
+    alias CopyWriterHandler = Proc(Session, LogicalPlan, String, Hash(String, String), Int64)
+
     @mutex = Mutex.new
     @dialect : SQL::SqlDialect
     @config : SessionConfig
     @catalogs : Hash(String, CatalogProvider)
     @udfs : Hash(String, ScalarUDF)
+    @udafs : Hash(String, AggregateUDF)
+    @udwfs : Hash(String, WindowUDF)
+    @udtfs : Hash(String, TableFunction)
+    @external_formats : Hash(String, ExternalFormatHandler)
+    @copy_writers : Hash(String, CopyWriterHandler)
 
     def initialize(
       @runtime_env : RuntimeEnv = RuntimeEnv.new,
@@ -251,6 +341,49 @@ module Querious
       @catalogs = {} of String => CatalogProvider
       @catalogs[@default_catalog_name] = MemoryCatalogProvider.new(@default_schema_name)
       @udfs = {} of String => ScalarUDF
+      @udafs = {} of String => AggregateUDF
+      @udwfs = {} of String => WindowUDF
+      @udtfs = {} of String => TableFunction
+      @external_formats = {} of String => ExternalFormatHandler
+      @copy_writers = {} of String => CopyWriterHandler
+      register_builtin_external_formats
+      ensure_information_schema! if @config.information_schema?
+    end
+
+    private def register_builtin_external_formats : Nil
+      register_external_format("CSV") do |sess, _name, uri, schema, opts|
+        store, path = sess.object_stores.resolve(uri)
+        has_header = opts["has_header"]?.try { |v| v.downcase != "false" }
+        delim_str = opts["delimiter"]?
+        delim = delim_str && !delim_str.empty? ? delim_str[0] : ','
+        csv_opts = IOFormat::CsvOptions.new(
+          delimiter: delim,
+          has_header: has_header.nil? ? true : has_header,
+        )
+        IOFormat::CsvTable.new(store, path, schema, csv_opts)
+      end
+
+      ipc_handler = ->(sess : Session, _name : String, uri : String, _schema : Columnar::Schema?, _opts : Hash(String, String)) : TableProvider do
+        store, path = sess.object_stores.resolve(uri)
+        IOFormat::IpcTable.new(store, path)
+      end
+      @external_formats["IPC"] = ipc_handler
+      @external_formats["ARROW"] = ipc_handler
+
+      ndjson_handler = ->(sess : Session, _name : String, uri : String, schema : Columnar::Schema?, _opts : Hash(String, String)) : TableProvider do
+        store, path = sess.object_stores.resolve(uri)
+        NdjsonTable.new(store, path, schema)
+      end
+      @external_formats["NDJSON"] = ndjson_handler
+      @external_formats["JSON"] = ndjson_handler
+      @external_formats["JSONL"] = ndjson_handler
+    end
+
+    def ensure_information_schema! : Nil
+      cat = default_catalog
+      unless cat.schema?("information_schema")
+        cat.register_schema("information_schema", EngineInformationSchemaProvider.new(self))
+      end
     end
 
     def memory_pool : Columnar::MemoryPool
@@ -271,10 +404,16 @@ module Querious
 
     def config=(value : SessionConfig) : SessionConfig
       @mutex.synchronize { @config = value }
+      ensure_information_schema! if value.information_schema?
+      value
     end
 
     def default_catalog : CatalogProvider
       @mutex.synchronize { @catalogs[@default_catalog_name] }
+    end
+
+    def catalog_names : Array(String)
+      @mutex.synchronize { @catalogs.keys }
     end
 
     def register_catalog(name : String, provider : CatalogProvider) : Nil
@@ -297,6 +436,27 @@ module Querious
       cat = catalog?(cat_name) || raise SchemaError.new("Catalog #{cat_name.inspect} not found")
       sch = cat.schema?(sch_name) || raise SchemaError.new("Schema #{sch_name.inspect} not found in catalog #{cat_name.inspect}")
       sch.register_table(ref.table, provider)
+    end
+
+    def deregister_table(name : String, release_memory : Bool = false) : TableProvider?
+      ref = TableReference.parse(name)
+      cat_name = ref.catalog || @default_catalog_name
+      sch_name = ref.schema || @default_schema_name
+      cat = catalog?(cat_name) || return nil
+      sch = cat.schema?(sch_name) || return nil
+      removed = sch.deregister_table(ref.table)
+      if release_memory && removed.is_a?(MemoryTable)
+        removed.release
+      end
+      removed
+    end
+
+    def table_exists?(ref : TableReference) : Bool
+      cat_name = ref.catalog || @default_catalog_name
+      sch_name = ref.schema || @default_schema_name
+      cat = catalog?(cat_name) || return false
+      sch = cat.schema?(sch_name) || return false
+      !sch.table?(ref.table).nil?
     end
 
     def resolve_table(ref : TableReference) : TableProvider
@@ -350,6 +510,29 @@ module Querious
       tbl
     end
 
+    def register_ndjson(name : String, uri : String, schema : Columnar::Schema? = nil) : NdjsonTable
+      store, path = @object_stores.resolve(uri)
+      tbl = NdjsonTable.new(store, path, schema)
+      register_table(name, tbl)
+      tbl
+    end
+
+    def register_external_format(format : String, &block : Session, String, String, Columnar::Schema?, Hash(String, String) -> TableProvider) : Nil
+      @mutex.synchronize { @external_formats[format.upcase] = block }
+    end
+
+    def external_format_handler?(format : String) : ExternalFormatHandler?
+      @mutex.synchronize { @external_formats[format.upcase]? }
+    end
+
+    def register_copy_writer(format : String, &block : Session, LogicalPlan, String, Hash(String, String) -> Int64) : Nil
+      @mutex.synchronize { @copy_writers[format.upcase] = block }
+    end
+
+    def copy_writer?(format : String) : CopyWriterHandler?
+      @mutex.synchronize { @copy_writers[format.upcase]? }
+    end
+
     def write_csv(
       plan : LogicalPlan | LogicalPlanBuilder,
       uri : String,
@@ -372,6 +555,59 @@ module Querious
       rows
     end
 
+    def write_ndjson(plan : LogicalPlan | LogicalPlanBuilder, uri : String) : Int64
+      store, path = @object_stores.resolve(uri)
+      rows = 0_i64
+      store.open_write(path) do |io|
+        stream = execute_stream(plan)
+        begin
+          sch = stream.schema
+          loop do
+            msg = stream.next_message
+            case msg
+            when EndOfStream
+              break
+            when Columnar::RecordBatch
+              begin
+                if sel = msg.selection
+                  sel_ptr = sel.indices_ptr
+                  sel.length.times do |k|
+                    r = sel_ptr[k].to_i32
+                    JSON.build(io) do |jb|
+                      jb.object do
+                        sch.fields.each_with_index do |f, c|
+                          jb.field(f.name) { write_json_value(jb, msg[c], r) }
+                        end
+                      end
+                    end
+                    io << '\n'
+                    rows += 1
+                  end
+                else
+                  msg.physical_row_count.times do |r|
+                    JSON.build(io) do |jb|
+                      jb.object do
+                        sch.fields.each_with_index do |f, c|
+                          jb.field(f.name) { write_json_value(jb, msg[c], r) }
+                        end
+                      end
+                    end
+                    io << '\n'
+                    rows += 1
+                  end
+                end
+              ensure
+                msg.release
+              end
+            end
+          end
+        ensure
+          stream.close
+        end
+      end
+      rows
+    end
+
     def register_udf(udf : ScalarUDF) : Nil
       @mutex.synchronize { @udfs[udf.name.downcase] = udf }
     end
@@ -380,9 +616,10 @@ module Querious
       name : String,
       returns : Columnar::DataType,
       nullable : Bool = true,
+      volatile : Bool = false,
       &block : Array(Columnar::ColumnArray), Columnar::MemoryPool -> Columnar::ColumnArray
     ) : ScalarUDF
-      udf = BlockScalarUDF.new(name, returns, nullable, &block)
+      udf = BlockScalarUDF.new(name, returns, nullable, volatile, &block)
       register_udf(udf)
       udf
     end
@@ -391,10 +628,83 @@ module Querious
       @mutex.synchronize { @udfs[name.downcase]? }
     end
 
+    def udf_names : Array(String)
+      @mutex.synchronize { @udfs.keys.sort }
+    end
+
+    def register_udaf(udaf : AggregateUDF) : Nil
+      @mutex.synchronize { @udafs[udaf.name.downcase] = udaf }
+    end
+
+    def register_udaf(
+      name : String,
+      returns : Columnar::DataType,
+      &factory : Columnar::MemoryPool -> GroupsAccumulator
+    ) : AggregateUDF
+      udaf = BlockAggregateUDF.new(name, returns) { |_arg_types, pool| factory.call(pool) }
+      register_udaf(udaf)
+      udaf
+    end
+
+    def udaf?(name : String) : AggregateUDF?
+      @mutex.synchronize { @udafs[name.downcase]? }
+    end
+
+    def udaf_names : Array(String)
+      @mutex.synchronize { @udafs.keys.sort }
+    end
+
+    def register_udwf(udwf : WindowUDF) : Nil
+      @mutex.synchronize { @udwfs[udwf.name.downcase] = udwf }
+    end
+
+    def register_udwf(
+      name : String,
+      returns : Columnar::DataType,
+      &evaluator : Array(Columnar::ColumnArray), Array(Int32), Columnar::MemoryPool -> Columnar::ColumnArray
+    ) : WindowUDF
+      udwf = BlockWindowUDF.new(name, returns, &evaluator)
+      register_udwf(udwf)
+      udwf
+    end
+
+    def udwf?(name : String) : WindowUDF?
+      @mutex.synchronize { @udwfs[name.downcase]? }
+    end
+
+    def udwf_names : Array(String)
+      @mutex.synchronize { @udwfs.keys.sort }
+    end
+
+    def register_udtf(udtf : TableFunction) : Nil
+      @mutex.synchronize { @udtfs[udtf.name.downcase] = udtf }
+    end
+
+    def register_udtf(
+      name : String,
+      &block : Array(ScalarValue), Columnar::MemoryPool -> TableProvider
+    ) : TableFunction
+      udtf = BlockTableFunction.new(name, &block)
+      register_udtf(udtf)
+      udtf
+    end
+
+    def udtf?(name : String) : TableFunction?
+      @mutex.synchronize { @udtfs[name.downcase]? }
+    end
+
+    def udtf_names : Array(String)
+      @mutex.synchronize { @udtfs.keys.sort }
+    end
+
     def table(name : String) : LogicalPlanBuilder
       ref = TableReference.parse(name)
       provider = resolve_table(ref)
       LogicalPlanBuilder.scan(ref.to_s, provider)
+    end
+
+    def dataframe(name : String) : DataFrame
+      DataFrame.new(self, table(name))
     end
 
     # Parses and plans a SQL query string into a `LogicalPlanBuilder`.
@@ -402,6 +712,10 @@ module Querious
       stmt = SQL::Parser.parse(query, dialect)
       plan = SQL::SqlToRel.new(self).plan_statement(stmt)
       LogicalPlanBuilder.new(plan)
+    end
+
+    def sql_df(query : String, dialect : SQL::SqlDialect = self.dialect) : DataFrame
+      DataFrame.new(self, sql(query, dialect))
     end
 
     def optimize(plan : LogicalPlan) : LogicalPlan
@@ -416,7 +730,11 @@ module Querious
       cfg_snap = self.config
       raw_phys = @planner.create_physical_plan(optimize(plan), @runtime_env, cfg_snap)
       target_parts = Math.max(@runtime_env.target_partitions, cfg_snap.target_partitions)
-      cfg = PhysicalOptimizerConfig.new(target_partitions: target_parts)
+      cfg = PhysicalOptimizerConfig.new(
+        target_partitions: target_parts,
+        coalesce_batches: cfg_snap.coalesce_batches?,
+        batch_size: cfg_snap.batch_size,
+      )
       @physical_optimizer.optimize(raw_phys, cfg)
     end
 
@@ -442,6 +760,7 @@ module Querious
         spill_memory_budget: cfg_snap.spill_memory_budget || @runtime_env.spill_memory_budget,
         scan_bytes_limit: cfg_snap.scan_bytes_limit,
         memory_limit_bytes: cfg_snap.memory_limit_bytes,
+        state_store: @runtime_env.state_store,
       )
       phys.execute(0, ctx)
     end
@@ -460,6 +779,38 @@ module Querious
     # Extension hook overridden by `querious-metrics` to execute `EXPLAIN ANALYZE`.
     def run_explain_analyze(phys : ExecutionPlan) : String?
       nil
+    end
+
+    private def write_json_value(jb : JSON::Builder, col : Columnar::ColumnArray, r : Int32) : Nil
+      if col.is_a?(Columnar::ConstantArray)
+        write_json_value(jb, col.value, 0)
+        return
+      end
+      if col.is_a?(Columnar::NullColumnArray) || col.null?(r)
+        jb.null
+        return
+      end
+      case col
+      when Columnar::BooleanArray    then jb.bool(col.raw_value(r))
+      when Columnar::Int8Array       then jb.number(col.raw_value(r))
+      when Columnar::Int16Array      then jb.number(col.raw_value(r))
+      when Columnar::Int32Array      then jb.number(col.raw_value(r))
+      when Columnar::Int64Array      then jb.number(col.raw_value(r))
+      when Columnar::UInt8Array      then jb.number(col.raw_value(r))
+      when Columnar::UInt16Array     then jb.number(col.raw_value(r))
+      when Columnar::UInt32Array     then jb.number(col.raw_value(r))
+      when Columnar::UInt64Array     then jb.number(col.raw_value(r))
+      when Columnar::Float32Array    then jb.number(col.raw_value(r))
+      when Columnar::Float64Array    then jb.number(col.raw_value(r))
+      when Columnar::Utf8ViewArray   then jb.string(String.new(col.raw_bytes(r)))
+      when Columnar::BinaryViewArray then jb.string(col.raw_bytes(r).hexstring)
+      when Columnar::Decimal128Array then jb.string(col.raw_value(r).to_s)
+      when Columnar::IntervalArray   then jb.string(col[r].to_s)
+      when Columnar::DictionaryArray
+        write_json_value(jb, col.values, col.keys.raw_value(r).to_i32)
+      else
+        jb.string(col.class.name)
+      end
     end
   end
 end

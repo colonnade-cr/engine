@@ -1,6 +1,11 @@
 require "querious-columnar"
 
 module Querious
+  {% unless @type.has_constant?("ExecutionError") %}
+    class ExecutionError < Error
+    end
+  {% end %}
+
   # Whether a table, plan, or stream is finite (`Bounded`) or continuous (`Unbounded`).
   enum Boundedness : UInt8
     Bounded

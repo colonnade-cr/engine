@@ -120,7 +120,7 @@ module Querious
       end
     end
 
-    # Equi-join (bounded, stream-dimension lookup, or stream-stream interval join).
+    # Equi-join or non-equi join (bounded, stream-dimension lookup, or stream-stream interval join).
     class Join < LogicalPlan
       getter left : LogicalPlan
       getter right : LogicalPlan
@@ -128,6 +128,7 @@ module Querious
       getter join_type : JoinType
       getter interval : IntervalBound?
       getter right_suffix : String
+      getter filter : LogicalExpr?
       getter schema : Columnar::Schema
       # Maps each right output column index to its source column index in `right.schema`.
       getter right_output_names : Array(String)
@@ -139,8 +140,11 @@ module Querious
         @join_type : JoinType = JoinType::Inner,
         @interval : IntervalBound? = nil,
         @right_suffix : String = "_right",
+        @filter : LogicalExpr? = nil,
       )
-        raise ArgumentError.new("Join requires at least one equi-join key pair") if @on.empty?
+        if @on.empty? && @filter.nil?
+          raise ArgumentError.new("Join requires at least one equi-join key pair or join filter")
+        end
 
         ls = @left.schema
         rs = @right.schema
@@ -199,11 +203,12 @@ module Querious
         @right_suffix : String,
         @schema : Columnar::Schema,
         @right_output_names : Array(String),
+        @filter : LogicalExpr? = nil,
       )
       end
 
       def with_inputs_preserving_schema(new_left : LogicalPlan, new_right : LogicalPlan) : Join
-        Join.new(new_left, new_right, @on, @join_type, @interval, @right_suffix, @schema, @right_output_names)
+        Join.new(new_left, new_right, @on, @join_type, @interval, @right_suffix, @schema, @right_output_names, @filter)
       end
 
       def boundedness : Boundedness
@@ -219,12 +224,15 @@ module Querious
       end
 
       def with_new_children(children : Array(LogicalPlan)) : LogicalPlan
-        Join.new(children[0], children[1], @on, @join_type, @interval, @right_suffix)
+        Join.new(children[0], children[1], @on, @join_type, @interval, @right_suffix, @filter)
       end
 
       def describe(io : IO, indent : Int32 = 0) : Nil
         keys = @on.map { |l, r| "#{l} = #{r}" }.join(" AND ")
         parts = ["Join: type=#{@join_type} on=[#{keys}]"]
+        if f = @filter
+          parts << "filter=#{f}"
+        end
         if iv = @interval
           parts << iv.to_s
         end

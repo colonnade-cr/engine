@@ -350,23 +350,31 @@ module Querious
 
         private def emit_merged_chunk : Columnar::RecordBatch
           @cancellation.check!
-          # Pick up to `@out_batch_size` smallest rows across all active runs.
-          # Stop early if a cursor's current batch runs out and still has more spilled
+          # Binary min-heap over active run indices for O(N log K) k-way merge.
+          # Stops early if a cursor's current batch runs out and still has more spilled
           # batches so picks remain valid against currently loaded batches.
+          heap = Array(Int32).new(@runs.size)
+          @runs.each_with_index do |cur, idx|
+            heap << idx unless cur.batch_exhausted?
+          end
+          build_min_heap(heap)
+
           picks = Array({Int32, Int32}).new(@out_batch_size) # {run_idx, row_idx}
-          while picks.size < @out_batch_size
-            best_run = -1
-            @runs.each_with_index do |cur, idx|
-              next if cur.batch_exhausted?
-              if best_run == -1 || compare_cursors(cur, @runs[best_run]) < 0
-                best_run = idx
-              end
-            end
-            break if best_run == -1
+          while picks.size < @out_batch_size && !heap.empty?
+            best_run = heap[0]
             chosen = @runs[best_run]
             picks << {best_run, chosen.pos}
             chosen.pos += 1
-            break if chosen.batch_exhausted? && chosen.has_more_batches?
+            if chosen.batch_exhausted?
+              break if chosen.has_more_batches?
+              last = heap.pop
+              unless heap.empty?
+                heap[0] = last
+                sift_down_runs(heap, 0)
+              end
+            else
+              sift_down_runs(heap, 0)
+            end
           end
 
           # Build output columns by gathering from each picked {run_idx, row_idx}
@@ -387,6 +395,30 @@ module Querious
           end
 
           Columnar::RecordBatch.new(@input.schema, cols, picks.size, nil)
+        end
+
+        private def build_min_heap(heap : Array(Int32)) : Nil
+          return if heap.size <= 1
+          ((heap.size // 2) - 1).downto(0) { |i| sift_down_runs(heap, i) }
+        end
+
+        private def sift_down_runs(heap : Array(Int32), start : Int32) : Nil
+          size = heap.size
+          pos = start
+          item = heap[pos]
+          loop do
+            left = (pos << 1) + 1
+            break if left >= size
+            smallest = left
+            right = left + 1
+            if right < size && compare_cursors(@runs[heap[right]], @runs[heap[left]]) < 0
+              smallest = right
+            end
+            break unless compare_cursors(@runs[heap[smallest]], @runs[item]) < 0
+            heap[pos] = heap[smallest]
+            pos = smallest
+          end
+          heap[pos] = item
         end
 
         private def materialize_picked_rows(picks : Array({Int32, Int32})) : Array(Columnar::ColumnArray)
@@ -461,6 +493,83 @@ module Querious
               end
             end
             Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, out_len), vb.finish, out_len)
+          when .binary_view?
+            builder = Columnar::BinaryViewArrayBuilder.new(out_len, pool: @pool)
+            begin
+              picks.each do |run_idx, row_idx|
+                src = @runs[run_idx].batch[col_idx].as(Columnar::BinaryViewArray)
+                if src.null?(row_idx)
+                  builder.append_null
+                else
+                  builder.append(src.raw_bytes(row_idx))
+                end
+              end
+              builder.finish
+            rescue ex
+              builder.release
+              raise ex
+            end
+          when .decimal128?
+            builder = Columnar::Decimal128ArrayBuilder.new(dt, out_len, pool: @pool)
+            begin
+              picks.each do |run_idx, row_idx|
+                src = @runs[run_idx].batch[col_idx].as(Columnar::Decimal128Array)
+                if src.null?(row_idx)
+                  builder.append_null
+                else
+                  builder.append(src.raw_value(row_idx))
+                end
+              end
+              builder.finish
+            rescue ex
+              builder.release
+              raise ex
+            end
+          when .interval?
+            unit = dt.interval_unit || Columnar::IntervalUnit::MonthDayNano
+            builder = Columnar::IntervalArrayBuilder.new(unit, out_len, pool: @pool)
+            begin
+              picks.each do |run_idx, row_idx|
+                src = @runs[run_idx].batch[col_idx].as(Columnar::IntervalArray)
+                if v = src[row_idx]
+                  builder.append(v)
+                else
+                  builder.append_null
+                end
+              end
+              builder.finish
+            rescue ex
+              builder.release
+              raise ex
+            end
+          when .null?
+            Columnar::NullColumnArray.new(out_len)
+          when .list?, .struct?, .map?, .dictionary?
+            # Gather arbitrary nested/dictionary columns via concat_arrays + take (zero custom duplication)
+            run_offsets = Array(Int32).new(@runs.size)
+            acc_off = 0
+            col_slices = Array(Columnar::ColumnArray).new(@runs.size)
+            @runs.each do |cur|
+              run_offsets << acc_off
+              c = cur.batch[col_idx]
+              col_slices << c
+              acc_off += c.length
+            end
+            merged = Columnar::Kernels.concat_arrays(col_slices, @pool)
+            begin
+              sel_indices = Array(UInt32).new(out_len) do |i|
+                r_idx, row_idx = picks[i]
+                (run_offsets[r_idx] + row_idx).to_u32
+              end
+              sel = Columnar::SelectionVector.from_indices(sel_indices, pool: @pool)
+              begin
+                Columnar::Kernels.take(merged, sel, @pool)
+              ensure
+                sel.release
+              end
+            ensure
+              merged.release
+            end
           else
             raise UnsupportedError.new("ExternalSortExec merge does not support #{dt}")
           end
@@ -587,6 +696,25 @@ module Querious
               return c if c != 0
             end
             ba.size <=> bb.size
+          when Columnar::BinaryViewArray
+            ba = ca.raw_bytes(ra)
+            bb = cb.as(Columnar::BinaryViewArray).raw_bytes(rb)
+            min_len = Math.min(ba.size, bb.size)
+            if min_len > 0
+              c = Columnar::AlignedLibC.memcmp(ba.to_unsafe.as(Void*), bb.to_unsafe.as(Void*), min_len.to_u64)
+              return c if c != 0
+            end
+            ba.size <=> bb.size
+          when Columnar::Decimal128Array
+            ca.raw_value(ra) <=> cb.as(Columnar::Decimal128Array).raw_value(rb)
+          when Columnar::IntervalArray
+            va = ca[ra].not_nil!
+            vb = cb.as(Columnar::IntervalArray)[rb].not_nil!
+            va <=> vb
+          when Columnar::DictionaryArray
+            compare_cells(ca.values, ca.key_at(ra), cb.as(Columnar::DictionaryArray).values, cb.as(Columnar::DictionaryArray).key_at(rb))
+          when Columnar::NullColumnArray
+            0
           else
             raise UnsupportedError.new("ExternalSortExec cannot compare #{ca.class}")
           end

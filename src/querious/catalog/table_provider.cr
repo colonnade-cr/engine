@@ -78,5 +78,37 @@ module Querious
       filters : Array(LogicalExpr),
       fetch : Int64?,
     ) : ExecutionPlan
+
+    # Optional DML write hook (`INSERT INTO ...`). Returns number of inserted rows.
+    def insert_batches(
+      batches : Array(Columnar::RecordBatch),
+      pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+    ) : Int64
+      raise UnsupportedError.new("#{self.class} does not support INSERT")
+    end
+  end
+
+  # User-Defined Table Function (UDTF) contract (`SELECT * FROM my_udtf(arg1, arg2)`).
+  module TableFunction
+    abstract def name : String
+    abstract def call(args : Array(ScalarValue), pool : Columnar::MemoryPool) : TableProvider
+  end
+
+  class BlockTableFunction
+    include TableFunction
+
+    getter name : String
+    @fn : Proc(Array(ScalarValue), Columnar::MemoryPool, TableProvider)
+
+    def initialize(
+      @name : String,
+      &block : Array(ScalarValue), Columnar::MemoryPool -> TableProvider
+    )
+      @fn = block
+    end
+
+    def call(args : Array(ScalarValue), pool : Columnar::MemoryPool) : TableProvider
+      @fn.call(args, pool)
+    end
   end
 end

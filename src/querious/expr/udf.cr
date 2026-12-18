@@ -8,8 +8,18 @@ module Querious
     abstract def name : String
     abstract def return_type(arg_types : Array(Columnar::DataType)) : Columnar::DataType
 
+    # Optional hook for UDFs whose output DataType depends on literal argument
+    # values (e.g. `struct_extract(s, 'field')`, `named_struct('k', v, ...)`).
+    def return_type_for_args(args : Array(LogicalExpr), schema : Columnar::Schema) : Columnar::DataType
+      return_type(args.map(&.data_type(schema)))
+    end
+
     def nullable?(arg_nullables : Array(Bool)) : Bool
       true
+    end
+
+    def volatile? : Bool
+      false
     end
 
     abstract def invoke(
@@ -26,12 +36,14 @@ module Querious
 
     @return_type : Columnar::DataType
     @nullable : Bool
+    @volatile : Bool
     @fn : Proc(Array(Columnar::ColumnArray), Columnar::MemoryPool, Columnar::ColumnArray)
 
     def initialize(
       @name : String,
       @return_type : Columnar::DataType,
       @nullable : Bool = true,
+      @volatile : Bool = false,
       &block : Array(Columnar::ColumnArray), Columnar::MemoryPool -> Columnar::ColumnArray
     )
       @fn = block
@@ -43,6 +55,10 @@ module Querious
 
     def nullable?(arg_nullables : Array(Bool)) : Bool
       @nullable
+    end
+
+    def volatile? : Bool
+      @volatile
     end
 
     def invoke(
@@ -70,7 +86,7 @@ module Querious
     end
 
     def data_type(schema : Columnar::Schema) : Columnar::DataType
-      @udf.return_type(@args.map(&.data_type(schema)))
+      @udf.return_type_for_args(@args, schema)
     end
 
     def nullable?(schema : Columnar::Schema) : Bool

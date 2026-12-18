@@ -4,7 +4,7 @@ module Querious
   module OptimizerRules
     protected def self.rewrite_children(node : LogicalPlan, &) : LogicalPlan
       case node
-      when Plan::TableScan, Plan::EmptyRelation
+      when Plan::TableScan, Plan::EmptyRelation, Plan::Values
         node
       when Plan::Projection
         c = (yield node.input).as(LogicalPlan)
@@ -68,7 +68,7 @@ module Querious
         elsif l.schema.same?(node.left.schema) && r.schema.same?(node.right.schema)
           node.with_inputs_preserving_schema(l, r)
         else
-          Plan::Join.new(l, r, node.on, node.join_type, node.interval, node.right_suffix)
+          Plan::Join.new(l, r, node.on, node.join_type, node.interval, node.right_suffix, node.filter)
         end
       when Plan::CrossJoin
         l = (yield node.left).as(LogicalPlan)
@@ -919,6 +919,18 @@ module Querious
             left_needed << iv.left_time_col
             right_needed << iv.right_time_col
           end
+          if jf = node.filter
+            jf.each_referenced_column do |c|
+              left_needed << c unless left_sch.index_of?(c).nil?
+              unless node.join_type.left_semi? || node.join_type.left_anti?
+                if r_idx = node.right_output_names.index(c)
+                  right_needed << right_sch.fields[r_idx].name
+                elsif !right_sch.index_of?(c).nil?
+                  right_needed << c
+                end
+              end
+            end
+          end
 
           left_sch.fields.each do |f|
             left_needed << f.name if required.includes?(f.name)
@@ -947,7 +959,8 @@ module Querious
               node.on,
               node.join_type,
               node.interval,
-              node.right_suffix
+              node.right_suffix,
+              node.filter,
             )
           end
         when Plan::CrossJoin
@@ -1112,6 +1125,722 @@ module Querious
           end
         else
           orig_limit || Plan::Limit.new(input, skip, fetch)
+        end
+      end
+    end
+
+    # 5. Expression simplification: CASE folding, InList simplification, boolean
+    #    identities, comparison negation pushdown, and numeric range canonicalization.
+    struct SimplifyExpressions
+      include OptimizerRule
+
+      def name : String
+        "simplify_expressions"
+      end
+
+      def rewrite(plan : LogicalPlan) : LogicalPlan
+        rewrite_node(plan)
+      end
+
+      private def rewrite_node(node : LogicalPlan) : LogicalPlan
+        case node
+        when Plan::Filter
+          new_input = rewrite_node(node.input)
+          simp = simplify_predicate(node.predicate)
+          if new_input.same?(node.input) && simp.same?(node.predicate)
+            node
+          else
+            Plan::Filter.new(new_input, simp)
+          end
+        when Plan::Projection
+          new_input = rewrite_node(node.input)
+          changed = !new_input.same?(node.input)
+          new_exprs = node.exprs.map do |e|
+            se = simplify_expr(e)
+            changed = true unless se.same?(e)
+            se
+          end
+          changed ? Plan::Projection.new(new_input, new_exprs) : node
+        else
+          OptimizerRules.rewrite_children(node) { |c| rewrite_node(c) }
+        end
+      end
+
+      private def simplify_predicate(expr : LogicalExpr) : LogicalExpr
+        simp = simplify_expr(expr)
+        conjuncts = simp.split_conjuncts
+        return simp if conjuncts.size <= 1
+
+        # Deduplicate identical conjuncts and canonicalize numeric bounds per column
+        deduped = [] of LogicalExpr
+        seen = Set(String).new
+        # Track tightest numeric bounds per column: {col_name => {min_val, min_inclusive, max_val, max_inclusive}}
+        lower_bounds = {} of String => {Float64, Bool, LogicalExpr}
+        upper_bounds = {} of String => {Float64, Bool, LogicalExpr}
+        other = [] of LogicalExpr
+
+        conjuncts.each do |c|
+          key = c.to_s
+          next if seen.includes?(key)
+          seen.add(key)
+
+          if bound = extract_numeric_bound(c)
+            col_name, is_lower, inclusive, num_val = bound
+            if is_lower
+              if cur = lower_bounds[col_name]?
+                if num_val > cur[0] || (num_val == cur[0] && !inclusive && cur[1])
+                  lower_bounds[col_name] = {num_val, inclusive, c}
+                end
+              else
+                lower_bounds[col_name] = {num_val, inclusive, c}
+              end
+            else
+              if cur = upper_bounds[col_name]?
+                if num_val < cur[0] || (num_val == cur[0] && !inclusive && cur[1])
+                  upper_bounds[col_name] = {num_val, inclusive, c}
+                end
+              else
+                upper_bounds[col_name] = {num_val, inclusive, c}
+              end
+            end
+          else
+            other << c
+          end
+        end
+
+        # Check for unsatisfiable ranges (e.g. a > 10 AND a < 5 -> false)
+        lower_bounds.each do |col_name, (lo, lo_inc, _)|
+          if hi_entry = upper_bounds[col_name]?
+            hi, hi_inc, _ = hi_entry
+            if lo > hi || (lo == hi && (!lo_inc || !hi_inc))
+              return LiteralExpr.new(ScalarValue.from(false))
+            end
+          end
+        end
+
+        other.each { |c| deduped << c }
+        lower_bounds.each_value { |(_, _, c)| deduped << c }
+        upper_bounds.each_value { |(_, _, c)| deduped << c }
+
+        if deduped.size == conjuncts.size && deduped.each_with_index.all? { |e, i| e.same?(conjuncts[i]) }
+          simp
+        else
+          LogicalExpr.combine_conjuncts(deduped) || LiteralExpr.new(ScalarValue.from(true))
+        end
+      end
+
+      private def extract_numeric_bound(expr : LogicalExpr) : {String, Bool, Bool, Float64}?
+        return nil unless expr.is_a?(BinaryExpr)
+        if expr.left.is_a?(ColumnExpr) && expr.right.is_a?(LiteralExpr)
+          col = expr.left.as(ColumnExpr).name
+          num = literal_to_f64(expr.right.as(LiteralExpr).value)
+          return nil unless num
+          case expr.op
+          when .gt?  then {col, true, false, num}
+          when .gte? then {col, true, true, num}
+          when .lt?  then {col, false, false, num}
+          when .lte? then {col, false, true, num}
+          else            nil
+          end
+        elsif expr.right.is_a?(ColumnExpr) && expr.left.is_a?(LiteralExpr)
+          col = expr.right.as(ColumnExpr).name
+          num = literal_to_f64(expr.left.as(LiteralExpr).value)
+          return nil unless num
+          case expr.op
+          when .lt?  then {col, true, false, num}
+          when .lte? then {col, true, true, num}
+          when .gt?  then {col, false, false, num}
+          when .gte? then {col, false, true, num}
+          else            nil
+          end
+        else
+          nil
+        end
+      end
+
+      private def literal_to_f64(sv : ScalarValue) : Float64?
+        case v = sv.value
+        when Int8    then v.to_f64
+        when Int16   then v.to_f64
+        when Int32   then v.to_f64
+        when Int64   then v.to_f64
+        when UInt8   then v.to_f64
+        when UInt16  then v.to_f64
+        when UInt32  then v.to_f64
+        when UInt64  then v.to_f64
+        when Float32 then v.to_f64
+        when Float64 then v.nan? ? nil : v
+        else              nil
+        end
+      end
+
+      private def simplify_expr(expr : LogicalExpr) : LogicalExpr
+        expr.transform_up do |node|
+          case node
+          when NotExpr
+            inner = node.expr
+            if inner.is_a?(NotExpr)
+              inner.expr
+            elsif inner.is_a?(BinaryExpr)
+              neg_op = case inner.op
+                       when .eq?  then BinaryOp::Neq
+                       when .neq? then BinaryOp::Eq
+                       when .lt?  then BinaryOp::Gte
+                       when .lte? then BinaryOp::Gt
+                       when .gt?  then BinaryOp::Lte
+                       when .gte? then BinaryOp::Lt
+                       else            nil
+                       end
+              neg_op ? BinaryExpr.new(inner.left, neg_op, inner.right) : node
+            elsif inner.is_a?(IsNullExpr)
+              IsNullExpr.new(inner.expr, !inner.negated?)
+            else
+              node
+            end
+          when BinaryExpr
+            if (node.op.and? || node.op.or?) && node.left.to_s == node.right.to_s
+              node.left
+            else
+              node
+            end
+          when InListExpr
+            if node.list.empty?
+              LiteralExpr.new(ScalarValue.from(node.negated?))
+            elsif node.list.size == 1
+              op = node.negated? ? BinaryOp::Neq : BinaryOp::Eq
+              BinaryExpr.new(node.expr, op, node.list[0])
+            else
+              node
+            end
+          when CaseExpr
+            kept = [] of {LogicalExpr, LogicalExpr}
+            short_circuit : LogicalExpr? = nil
+            node.branches.each do |cond, val|
+              if cond.is_a?(LiteralExpr)
+                if cond.value.value == true
+                  if kept.empty?
+                    short_circuit = val
+                  else
+                    # Unreachable branches after an always-true branch become the ELSE
+                    kept_case = CaseExpr.new(kept, val)
+                    short_circuit = kept_case
+                  end
+                  break
+                elsif cond.value.value == false || cond.value.value.nil?
+                  next
+                end
+              end
+              kept << {cond, val}
+            end
+            if sc = short_circuit
+              sc
+            elsif kept.empty?
+              node.else_expr || LiteralExpr.new(ScalarValue.null(Columnar::DataType.null))
+            elsif kept.size == node.branches.size
+              node
+            else
+              CaseExpr.new(kept, node.else_expr)
+            end
+          else
+            node
+          end
+        end
+      end
+    end
+
+    # 6. Common Subexpression Elimination (CSE) within `Projection` nodes.
+    #    Hoists repeated non-trivial subexpressions into an inner `Projection`
+    #    so each subexpression is evaluated once per batch.
+    struct CommonSubexprEliminate
+      include OptimizerRule
+
+      def name : String
+        "common_subexpr_eliminate"
+      end
+
+      def rewrite(plan : LogicalPlan) : LogicalPlan
+        rewrite_node(plan)
+      end
+
+      private def rewrite_node(node : LogicalPlan) : LogicalPlan
+        current = OptimizerRules.rewrite_children(node) { |c| rewrite_node(c) }
+        return current unless current.is_a?(Plan::Projection)
+        eliminate_in_projection(current)
+      end
+
+      private def eliminate_in_projection(proj : Plan::Projection) : LogicalPlan
+        counts = Hash(String, Int32).new(0)
+        expr_by_key = {} of String => LogicalExpr
+
+        proj.exprs.each do |e|
+          unwrapped = e.is_a?(AliasExpr) ? e.expr : e
+          count_subexprs(unwrapped, counts, expr_by_key)
+        end
+
+        # Pick repeated non-trivial candidates (preferring largest / deepest first)
+        repeated = [] of {String, LogicalExpr}
+        counts.each do |k, cnt|
+          if cnt >= 2 && (ex = expr_by_key[k]?)
+            repeated << {k, ex}
+          end
+        end
+        return proj if repeated.empty?
+
+        # Sort by descending expression string length so parent CSEs replace before children
+        repeated.sort_by! { |k, _| -k.size }
+
+        # Keep only maximal repeated subexpressions that still occur >= 2 times after hoisting
+        cse_map = {} of String => String
+        cse_defs = [] of {String, LogicalExpr}
+        working_exprs = proj.exprs.dup
+
+        repeated.each do |key, candidate|
+          # Count current occurrences in working_exprs
+          occ = 0
+          working_exprs.each do |we|
+            occ += count_occurrences(we.is_a?(AliasExpr) ? we.expr : we, key)
+          end
+          next if occ < 2
+          col_name = "__cse_#{cse_defs.size}"
+          cse_map[key] = col_name
+          cse_defs << {col_name, candidate}
+          working_exprs = working_exprs.map do |we|
+            replace_key_preserving_alias(we, key, col_name)
+          end
+        end
+
+        return proj if cse_defs.empty?
+
+        # Build inner projection keeping only input columns still referenced by working_exprs plus CSE columns
+        cse_names = cse_defs.map { |cn, _| cn }.to_set
+        needed_inputs = Set(String).new
+        working_exprs.each do |we|
+          we.each_referenced_column do |col|
+            needed_inputs.add(col) unless cse_names.includes?(col)
+          end
+        end
+        inner_exprs = [] of LogicalExpr
+        proj.input.schema.fields.each do |f|
+          inner_exprs << ColumnExpr.new(f.name) if needed_inputs.includes?(f.name)
+        end
+        cse_defs.each do |col_name, cand|
+          inner_exprs << cand.alias(col_name)
+        end
+
+        inner_proj = Plan::Projection.new(proj.input, inner_exprs)
+        Plan::Projection.new(inner_proj, working_exprs)
+      end
+
+      private def eligible_cse?(expr : LogicalExpr) : Bool
+        case expr
+        when BinaryExpr, ExtendedBinaryExpr, CastExpr, CaseExpr, LikeExpr, InListExpr
+          true
+        when ScalarUdfExpr
+          !expr.udf.volatile? && !expr.args.empty?
+        else
+          false
+        end
+      end
+
+      private def contains_volatile?(expr : LogicalExpr) : Bool
+        found = false
+        expr.transform_up do |n|
+          if n.is_a?(ScalarUdfExpr) && n.udf.volatile?
+            found = true
+          end
+          n
+        end
+        found
+      end
+
+      private def count_subexprs(
+        expr : LogicalExpr,
+        counts : Hash(String, Int32),
+        expr_by_key : Hash(String, LogicalExpr),
+      ) : Nil
+        if eligible_cse?(expr) && !contains_volatile?(expr)
+          k = expr.to_s
+          counts[k] += 1
+          expr_by_key[k] ||= expr
+        end
+        expr.children.each { |c| count_subexprs(c, counts, expr_by_key) }
+      end
+
+      private def count_occurrences(expr : LogicalExpr, key : String) : Int32
+        if expr.to_s == key
+          return 1
+        end
+        total = 0
+        expr.children.each { |c| total += count_occurrences(c, key) }
+        total
+      end
+
+      private def replace_key_preserving_alias(expr : LogicalExpr, key : String, col_name : String) : LogicalExpr
+        if expr.is_a?(AliasExpr)
+          replaced = replace_key(expr.expr, key, col_name)
+          replaced.alias(expr.name)
+        else
+          orig_name = expr.output_name
+          replaced = replace_key(expr, key, col_name)
+          replaced.output_name == orig_name ? replaced : replaced.alias(orig_name)
+        end
+      end
+
+      private def replace_key(expr : LogicalExpr, key : String, col_name : String) : LogicalExpr
+        return ColumnExpr.new(col_name) if expr.to_s == key
+        expr.transform_up do |n|
+          n.to_s == key ? ColumnExpr.new(col_name) : n
+        end
+      end
+    end
+
+    # 7. Converts `Filter(CrossJoin(L, R), pred)` containing equi-join predicates
+    #    between left and right columns into an inner `Plan::Join` (+ optional
+    #    residual `Filter`).
+    struct EliminateCrossJoin
+      include OptimizerRule
+
+      def name : String
+        "eliminate_cross_join"
+      end
+
+      def rewrite(plan : LogicalPlan) : LogicalPlan
+        rewrite_node(plan)
+      end
+
+      private def rewrite_node(node : LogicalPlan) : LogicalPlan
+        current = OptimizerRules.rewrite_children(node) { |c| rewrite_node(c) }
+        return current unless current.is_a?(Plan::Filter) && current.input.is_a?(Plan::CrossJoin)
+
+        cross = current.input.as(Plan::CrossJoin)
+        left_sch = cross.left.schema
+        right_sch = cross.right.schema
+        right_out_names = cross.right_output_names
+
+        equi_keys = [] of {String, String}
+        residual = [] of LogicalExpr
+
+        current.predicate.split_conjuncts.each do |conj|
+          if conj.is_a?(BinaryExpr) && conj.op.eq? &&
+             conj.left.is_a?(ColumnExpr) && conj.right.is_a?(ColumnExpr)
+            l_name = conj.left.as(ColumnExpr).name
+            r_name = conj.right.as(ColumnExpr).name
+
+            if !left_sch.index_of?(l_name).nil? && (r_idx = right_out_names.index(r_name))
+              equi_keys << {l_name, right_sch.fields[r_idx].name}
+            elsif !left_sch.index_of?(r_name).nil? && (r_idx = right_out_names.index(l_name))
+              equi_keys << {r_name, right_sch.fields[r_idx].name}
+            else
+              residual << conj
+            end
+          else
+            residual << conj
+          end
+        end
+
+        return current if equi_keys.empty?
+
+        joined : LogicalPlan = Plan::Join.new(
+          cross.left,
+          cross.right,
+          equi_keys,
+          JoinType::Inner,
+          right_suffix: cross.right_suffix,
+        )
+        if rem = LogicalExpr.combine_conjuncts(residual)
+          Plan::Filter.new(joined, rem)
+        else
+          joined
+        end
+      end
+    end
+
+    # 8. Downgrades `LEFT`/`RIGHT`/`FULL` outer joins to `INNER` (or `LEFT`/`RIGHT`)
+    #    when an enclosing `Filter` rejects NULLs from the nullable side(s).
+    struct EliminateOuterJoin
+      include OptimizerRule
+
+      def name : String
+        "eliminate_outer_join"
+      end
+
+      def rewrite(plan : LogicalPlan) : LogicalPlan
+        rewrite_node(plan)
+      end
+
+      private def rewrite_node(node : LogicalPlan) : LogicalPlan
+        current = OptimizerRules.rewrite_children(node) { |c| rewrite_node(c) }
+        return current unless current.is_a?(Plan::Filter) && current.input.is_a?(Plan::Join)
+
+        join = current.input.as(Plan::Join)
+        jtype = join.join_type
+        return current unless jtype.left? || jtype.right? || jtype.full?
+
+        left_cols = Set(String).new
+        join.left.schema.fields.each { |f| left_cols.add(f.name) }
+        right_cols = Set(String).new
+        join.right_output_names.each { |n| right_cols.add(n) }
+
+        rejects_left = false
+        rejects_right = false
+        current.predicate.split_conjuncts.each do |conj|
+          rejects_left = true if rejects_nulls?(conj, left_cols)
+          rejects_right = true if rejects_nulls?(conj, right_cols)
+        end
+
+        new_type = case jtype
+                   when .left?
+                     rejects_right ? JoinType::Inner : jtype
+                   when .right?
+                     rejects_left ? JoinType::Inner : jtype
+                   when .full?
+                     if rejects_left && rejects_right
+                       JoinType::Inner
+                     elsif rejects_left
+                       JoinType::Left
+                     elsif rejects_right
+                       JoinType::Right
+                     else
+                       jtype
+                     end
+                   else
+                     jtype
+                   end
+
+        return current if new_type == jtype
+
+        new_join = Plan::Join.new(
+          join.left,
+          join.right,
+          join.on,
+          new_type,
+          join.interval,
+          join.right_suffix,
+          join.filter,
+        )
+        Plan::Filter.new(new_join, current.predicate)
+      end
+
+      private def rejects_nulls?(expr : LogicalExpr, side_cols : Set(String)) : Bool
+        case expr
+        when IsNullExpr
+          expr.negated? && expr.expr.is_a?(ColumnExpr) && side_cols.includes?(expr.expr.as(ColumnExpr).name)
+        when BinaryExpr
+          case expr.op
+          when .and?
+            rejects_nulls?(expr.left, side_cols) || rejects_nulls?(expr.right, side_cols)
+          when .or?
+            rejects_nulls?(expr.left, side_cols) && rejects_nulls?(expr.right, side_cols)
+          when .eq?, .neq?, .lt?, .lte?, .gt?, .gte?, .add?, .sub?, .mul?, .div?
+            strictly_propagates_null?(expr.left, side_cols) || strictly_propagates_null?(expr.right, side_cols)
+          else
+            false
+          end
+        when LikeExpr
+          !expr.negated? && strictly_propagates_null?(expr.expr, side_cols)
+        when InListExpr
+          !expr.negated? && strictly_propagates_null?(expr.expr, side_cols)
+        when NotExpr
+          # NOT(NULL) is still NULL (rejected by WHERE), so any strict expression inside NOT rejects NULL
+          strictly_propagates_null?(expr.expr, side_cols)
+        else
+          false
+        end
+      end
+
+      private def strictly_propagates_null?(expr : LogicalExpr, side_cols : Set(String)) : Bool
+        case expr
+        when ColumnExpr
+          side_cols.includes?(expr.name)
+        when CastExpr
+          strictly_propagates_null?(expr.expr, side_cols)
+        when BinaryExpr
+          return false if expr.op.and? || expr.op.or?
+          strictly_propagates_null?(expr.left, side_cols) || strictly_propagates_null?(expr.right, side_cols)
+        else
+          false
+        end
+      end
+    end
+
+    # 9. Deduplicates identical expressions in `Sort#exprs` and `Aggregate#group_exprs`.
+    struct EliminateDuplicatedExpr
+      include OptimizerRule
+
+      def name : String
+        "eliminate_duplicated_expr"
+      end
+
+      def rewrite(plan : LogicalPlan) : LogicalPlan
+        rewrite_node(plan)
+      end
+
+      private def rewrite_node(node : LogicalPlan) : LogicalPlan
+        current = OptimizerRules.rewrite_children(node) { |c| rewrite_node(c) }
+        case current
+        when Plan::Sort
+          seen = Set(String).new
+          deduped = [] of SortExpr
+          current.exprs.each do |se|
+            k = se.expr.to_s
+            next if seen.includes?(k)
+            seen.add(k)
+            deduped << se
+          end
+          deduped.size == current.exprs.size ? current : Plan::Sort.new(current.input, deduped)
+        when Plan::Aggregate
+          return current if current.group_exprs.size <= 1
+          seen = Set(String).new
+          deduped = [] of LogicalExpr
+          current.group_exprs.each do |ge|
+            k = ge.to_s
+            next if seen.includes?(k)
+            seen.add(k)
+            deduped << ge
+          end
+          if deduped.size == current.group_exprs.size
+            current
+          else
+            Plan::Aggregate.new(current.input, deduped, current.aggr_exprs, current.window, current.emit_mode)
+          end
+        else
+          current
+        end
+      end
+    end
+
+    # 10. Unwraps widening `CAST(col AS WideType) op literal` comparisons into
+    #     direct `col op narrowed_literal` comparisons when the literal converts
+    #     losslessly, enabling index/predicate pushdown and avoiding per-row casts.
+    struct UnwrapCastInComparison
+      include OptimizerRule
+
+      def name : String
+        "unwrap_cast_in_comparison"
+      end
+
+      def rewrite(plan : LogicalPlan) : LogicalPlan
+        rewrite_node(plan)
+      end
+
+      private def rewrite_node(node : LogicalPlan) : LogicalPlan
+        current = OptimizerRules.rewrite_children(node) { |c| rewrite_node(c) }
+        return current unless current.is_a?(Plan::Filter)
+
+        schema = current.input.schema
+        rewritten = unwrap_expr(current.predicate, schema)
+        rewritten.same?(current.predicate) ? current : Plan::Filter.new(current.input, rewritten)
+      end
+
+      private def unwrap_expr(expr : LogicalExpr, schema : Columnar::Schema) : LogicalExpr
+        expr.transform_up do |n|
+          if n.is_a?(BinaryExpr) && n.op.comparison?
+            if (cast = n.left.as?(CastExpr)) && (lit = n.right.as?(LiteralExpr))
+              if narrowed = try_narrow(cast, lit, schema)
+                BinaryExpr.new(cast.expr, n.op, narrowed)
+              else
+                n
+              end
+            elsif (lit = n.left.as?(LiteralExpr)) && (cast = n.right.as?(CastExpr))
+              if narrowed = try_narrow(cast, lit, schema)
+                BinaryExpr.new(narrowed, n.op, cast.expr)
+              else
+                n
+              end
+            else
+              n
+            end
+          else
+            n
+          end
+        end
+      end
+
+      private def try_narrow(cast : CastExpr, lit : LiteralExpr, schema : Columnar::Schema) : LiteralExpr?
+        return nil if lit.value.null?
+        src_dt = begin
+          cast.expr.data_type(schema)
+        rescue
+          return nil
+        end
+        wide_dt = cast.target_type
+        return nil unless widening_numeric_cast?(src_dt, wide_dt)
+
+        v = lit.value.value
+        case src_dt.kind
+        when .int8?
+          i = exact_int64?(v) || return nil
+          return nil if i < Int8::MIN || i > Int8::MAX
+          LiteralExpr.new(ScalarValue.from(i.to_i8))
+        when .int16?
+          i = exact_int64?(v) || return nil
+          return nil if i < Int16::MIN || i > Int16::MAX
+          LiteralExpr.new(ScalarValue.from(i.to_i16))
+        when .int32?
+          i = exact_int64?(v) || return nil
+          return nil if i < Int32::MIN || i > Int32::MAX
+          LiteralExpr.new(ScalarValue.from(i.to_i32))
+        when .int64?
+          i = exact_int64?(v) || return nil
+          LiteralExpr.new(ScalarValue.from(i))
+        when .uint8?
+          i = exact_int64?(v) || return nil
+          return nil if i < 0 || i > UInt8::MAX
+          LiteralExpr.new(ScalarValue.from(i.to_u8))
+        when .uint16?
+          i = exact_int64?(v) || return nil
+          return nil if i < 0 || i > UInt16::MAX
+          LiteralExpr.new(ScalarValue.from(i.to_u16))
+        when .uint32?
+          i = exact_int64?(v) || return nil
+          return nil if i < 0 || i > UInt32::MAX
+          LiteralExpr.new(ScalarValue.from(i.to_u32))
+        when .float32?
+          if v.is_a?(Float64) && !v.nan? && v.to_f32.to_f64 == v
+            LiteralExpr.new(ScalarValue.from(v.to_f32))
+          else
+            nil
+          end
+        else
+          nil
+        end
+      end
+
+      private def widening_numeric_cast?(src : Columnar::DataType, dst : Columnar::DataType) : Bool
+        case src.kind
+        when .int8?    then dst.kind.int16? || dst.kind.int32? || dst.kind.int64? || dst.kind.float32? || dst.kind.float64?
+        when .int16?   then dst.kind.int32? || dst.kind.int64? || dst.kind.float32? || dst.kind.float64?
+        when .int32?   then dst.kind.int64? || dst.kind.float64?
+        when .int64?   then dst.kind.float64?
+        when .uint8?   then dst.kind.uint16? || dst.kind.uint32? || dst.kind.uint64? || dst.kind.int16? || dst.kind.int32? || dst.kind.int64? || dst.kind.float32? || dst.kind.float64?
+        when .uint16?  then dst.kind.uint32? || dst.kind.uint64? || dst.kind.int32? || dst.kind.int64? || dst.kind.float32? || dst.kind.float64?
+        when .uint32?  then dst.kind.uint64? || dst.kind.int64? || dst.kind.float64?
+        when .float32? then dst.kind.float64?
+        else                false
+        end
+      end
+
+      private def exact_int64?(v) : Int64?
+        case v
+        when Int8    then v.to_i64
+        when Int16   then v.to_i64
+        when Int32   then v.to_i64
+        when Int64   then v
+        when UInt8   then v.to_i64
+        when UInt16  then v.to_i64
+        when UInt32  then v.to_i64
+        when UInt64  then v <= Int64::MAX.to_u64 ? v.to_i64 : nil
+        when Float64
+          return nil unless v.finite?
+          return nil if v < -9_007_199_254_740_992.0 || v > 9_007_199_254_740_992.0
+          i = v.to_i64
+          i.to_f64 == v ? i : nil
+        when Float32
+          return nil unless v.finite?
+          i = v.to_i64
+          i.to_f32 == v ? i : nil
+        else
+          nil
         end
       end
     end

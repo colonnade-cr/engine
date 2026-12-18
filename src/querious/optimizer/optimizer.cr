@@ -17,7 +17,13 @@ module Querious
     def self.default : LogicalOptimizer
       new([
         OptimizerRules::ConstantFolding.new,
+        OptimizerRules::SimplifyExpressions.new,
+        OptimizerRules::UnwrapCastInComparison.new,
+        OptimizerRules::EliminateDuplicatedExpr.new,
+        OptimizerRules::EliminateOuterJoin.new,
+        OptimizerRules::EliminateCrossJoin.new,
         OptimizerRules::FilterPushdown.new,
+        OptimizerRules::CommonSubexprEliminate.new,
         OptimizerRules::ProjectionPushdown.new,
         OptimizerRules::LimitPushdown.new,
       ] of OptimizerRule)

@@ -6,17 +6,27 @@ module Querious
   class AggregateExpr < LogicalExpr
     getter func : AggregateFunc
     getter expr : LogicalExpr?
+    getter second_expr : LogicalExpr?
     getter quantile : Float64
     getter delimiter : String
+    getter filter : LogicalExpr?
+    getter order_by : Array({LogicalExpr, Bool, Bool}) # {expr, asc, nulls_first}
+    getter udaf : AggregateUDF?
 
     def initialize(
       @func : AggregateFunc,
       @expr : LogicalExpr? = nil,
       @quantile : Float64 = 0.5,
       @delimiter : String = ",",
+      @second_expr : LogicalExpr? = nil,
+      @filter : LogicalExpr? = nil,
+      @order_by : Array({LogicalExpr, Bool, Bool}) = [] of {LogicalExpr, Bool, Bool},
+      @udaf : AggregateUDF? = nil,
     )
       if @func.count_all?
         raise ArgumentError.new("COUNT(*) takes no operand") if @expr
+      elsif @func.udf?
+        raise ArgumentError.new("AggregateFunc::Udf requires an AggregateUDF") unless @udaf
       else
         raise ArgumentError.new("#{@func.sql_name} requires an operand") unless @expr
       end
@@ -26,30 +36,61 @@ module Querious
       if e = @expr
         e.each_referenced_column(&block)
       end
+      if se = @second_expr
+        se.each_referenced_column(&block)
+      end
+      if f = @filter
+        f.each_referenced_column(&block)
+      end
+      @order_by.each { |oe, _, _| oe.each_referenced_column(&block) }
     end
 
     def children : Array(LogicalExpr)
-      if e = @expr
-        [e] of LogicalExpr
-      else
-        [] of LogicalExpr
-      end
+      out = [] of LogicalExpr
+      out << @expr.not_nil! if @expr
+      out << @second_expr.not_nil! if @second_expr
+      out << @filter.not_nil! if @filter
+      @order_by.each { |oe, _, _| out << oe }
+      out
     end
 
     def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
-      if @expr
-        AggregateExpr.new(@func, children[0], @quantile, @delimiter)
-      else
-        self
+      idx = 0
+      new_expr = if @expr
+                   v = children[idx]; idx += 1; v
+                 else
+                   nil
+                 end
+      new_second = if @second_expr
+                     v = children[idx]; idx += 1; v
+                   else
+                     nil
+                   end
+      new_filter = if @filter
+                     v = children[idx]; idx += 1; v
+                   else
+                     nil
+                   end
+      new_order = Array({LogicalExpr, Bool, Bool}).new(@order_by.size) do |i|
+        v = children[idx]; idx += 1
+        {v, @order_by[i][1], @order_by[i][2]}
       end
+      AggregateExpr.new(@func, new_expr, @quantile, @delimiter, new_second, new_filter, new_order, @udaf)
     end
 
     def data_type(schema : Columnar::Schema) : Columnar::DataType
       arg_dt = @expr.try(&.data_type(schema))
-      AccumulatorFactory.output_type(@func, arg_dt)
+      second_dt = @second_expr.try(&.data_type(schema))
+      AccumulatorFactory.output_type(@func, arg_dt, @udaf, second_dt)
     end
 
     def nullable?(schema : Columnar::Schema) : Bool
+      if u = @udaf
+        nulls = [] of Bool
+        nulls << @expr.not_nil!.nullable?(schema) if @expr
+        nulls << @second_expr.not_nil!.nullable?(schema) if @second_expr
+        return u.nullable?(nulls)
+      end
       !(@func.count_all? || @func.count? || @func.count_distinct? || @func.approx_count_distinct?)
     end
 
@@ -59,22 +100,34 @@ module Querious
 
     def ==(other : LogicalExpr) : Bool
       other.is_a?(AggregateExpr) && @func == other.func && @expr == other.expr &&
-        @quantile == other.quantile && @delimiter == other.delimiter
+        @second_expr == other.second_expr && @quantile == other.quantile &&
+        @delimiter == other.delimiter && @filter == other.filter &&
+        @order_by == other.order_by && @udaf.try(&.name) == other.udaf.try(&.name)
     end
 
     def to_s(io : IO) : Nil
-      io << @func.sql_name << '('
-      if @func.count_distinct?
+      io << (@udaf.try(&.name) || @func.sql_name) << '('
+      if @func.count_distinct? || @func.sum_distinct? || @func.avg_distinct?
         io << "DISTINCT "
       end
       if e = @expr
         e.to_s(io)
-        io << ", " << @quantile if @func.percentile? || @func.approx_percentile?
+        if se = @second_expr
+          io << ", "
+          se.to_s(io)
+        end
+        io << ", " << @quantile if @func.percentile? || @func.percentile_disc? || @func.approx_percentile?
         io << ", " << @delimiter.inspect if @func.string_agg?
+        unless @order_by.empty?
+          io << " ORDER BY " << @order_by.map { |oe, asc, _| "#{oe} #{asc ? "ASC" : "DESC"}" }.join(", ")
+        end
       else
         io << '*'
       end
       io << ')'
+      if f = @filter
+        io << " FILTER (WHERE " << f << ')'
+      end
     end
   end
 

@@ -12,7 +12,10 @@ module Querious
     First
     Last
     Percentile
+    PercentileDisc
     CountDistinct
+    SumDistinct
+    AvgDistinct
     ApproxCountDistinct
     ApproxPercentile
     StddevPop
@@ -21,12 +24,24 @@ module Querious
     VarianceSamp
     StringAgg
     ArrayAgg
+    BoolAnd
+    BoolOr
+    BitAnd
+    BitOr
+    BitXor
+    Corr
+    CovarPop
+    CovarSamp
+    AnyValue
+    Udf
 
     def sql_name : String
       case self
       when .count_all?             then "COUNT"
       when .count?                 then "COUNT"
       when .count_distinct?        then "COUNT"
+      when .sum_distinct?          then "SUM"
+      when .avg_distinct?          then "AVG"
       when .approx_count_distinct? then "APPROX_COUNT_DISTINCT"
       when .sum?                   then "SUM"
       when .min?                   then "MIN"
@@ -34,7 +49,9 @@ module Querious
       when .avg?                   then "AVG"
       when .first?                 then "FIRST"
       when .last?                  then "LAST"
+      when .any_value?             then "ANY_VALUE"
       when .percentile?            then "PERCENTILE"
+      when .percentile_disc?       then "PERCENTILE_DISC"
       when .approx_percentile?     then "APPROX_PERCENTILE"
       when .stddev_pop?            then "STDDEV_POP"
       when .stddev_samp?           then "STDDEV_SAMP"
@@ -42,6 +59,15 @@ module Querious
       when .variance_samp?         then "VAR_SAMP"
       when .string_agg?            then "STRING_AGG"
       when .array_agg?             then "ARRAY_AGG"
+      when .bool_and?              then "BOOL_AND"
+      when .bool_or?               then "BOOL_OR"
+      when .bit_and?               then "BIT_AND"
+      when .bit_or?                then "BIT_OR"
+      when .bit_xor?               then "BIT_XOR"
+      when .corr?                  then "CORR"
+      when .covar_pop?             then "COVAR_POP"
+      when .covar_samp?            then "COVAR_SAMP"
+      when .udf?                   then "UDAF"
       else                              to_s.upcase
       end
     end
@@ -90,6 +116,28 @@ module Querious
       total_groups : Int32,
     ) : Nil
       update_batch(states[0], group_ids, row_count, total_groups)
+    end
+
+    # Updates groups for a two-argument aggregate (e.g., `CORR(y, x)`, `COVAR_POP(y, x)`).
+    def update_batch_pair(
+      left : Columnar::ColumnArray,
+      right : Columnar::ColumnArray,
+      group_ids : Pointer(Int32),
+      row_count : Int32,
+      total_groups : Int32,
+    ) : Nil
+      raise UnsupportedError.new("#{self.class} does not support 2-argument pair accumulation")
+    end
+
+    def update_batch_pair_indexed(
+      left : Columnar::ColumnArray,
+      right : Columnar::ColumnArray,
+      row_indices : Pointer(Int32),
+      group_ids : Pointer(Int32),
+      count : Int32,
+      total_groups : Int32,
+    ) : Nil
+      raise UnsupportedError.new("#{self.class} does not support indexed 2-argument pair accumulation")
     end
 
     # Releases all internal off-GC state buffers.
@@ -268,6 +316,12 @@ module Querious
             gid = group_ids[i]
             {% if Acc == Float64 %}
               s_ptr[gid] += v_ptr[i].to_f64
+            {% elsif Acc == UInt64 %}
+              begin
+                s_ptr[gid] = s_ptr[gid] + v_ptr[i].to_u64
+              rescue OverflowError
+                raise ArithmeticError.new("SUM(UInt64) arithmetic overflow")
+              end
             {% else %}
               s_ptr[gid] &+= v_ptr[i].to_i64
             {% end %}
@@ -281,6 +335,12 @@ module Querious
           gid = group_ids[i]
           {% if Acc == Float64 %}
             s_ptr[gid] += v_ptr[i].to_f64
+          {% elsif Acc == UInt64 %}
+            begin
+              s_ptr[gid] = s_ptr[gid] + v_ptr[i].to_u64
+            rescue OverflowError
+              raise ArithmeticError.new("SUM(UInt64) arithmetic overflow")
+            end
           {% else %}
             s_ptr[gid] &+= v_ptr[i].to_i64
           {% end %}
@@ -312,6 +372,12 @@ module Querious
           gid = group_ids[k]
           {% if Acc == Float64 %}
             s_ptr[gid] += v_ptr[row].to_f64
+          {% elsif Acc == UInt64 %}
+            begin
+              s_ptr[gid] = s_ptr[gid] + v_ptr[row].to_u64
+            rescue OverflowError
+              raise ArithmeticError.new("SUM(UInt64) arithmetic overflow")
+            end
           {% else %}
             s_ptr[gid] &+= v_ptr[row].to_i64
           {% end %}
@@ -355,6 +421,12 @@ module Querious
           gid = group_ids[i]
           {% if Acc == Float64 %}
             s_ptr[gid] += v_ptr[i]
+          {% elsif Acc == UInt64 %}
+            begin
+              s_ptr[gid] = s_ptr[gid] + v_ptr[i]
+            rescue OverflowError
+              raise ArithmeticError.new("SUM(UInt64) arithmetic overflow")
+            end
           {% else %}
             s_ptr[gid] &+= v_ptr[i]
           {% end %}
@@ -1371,11 +1443,14 @@ module Querious
     end
   end
 
-  # `STRING_AGG(col, delimiter)` accumulator -> `Utf8ViewArray` (mergeable).
+  # `STRING_AGG(col, delimiter [ORDER BY ...])` accumulator -> `Utf8ViewArray` (mergeable).
   class StringAggGroupsAccumulator < GroupsAccumulator
     @delimiter : String
     @pool : Columnar::MemoryPool
     @parts = [] of Array(String)
+    @ordered_parts = [] of Array({String, Array(ScalarValue)})
+    @order_dirs = [] of {Bool, Bool} # {asc, nulls_first}
+    @has_order = false
 
     def initialize(@delimiter : String = ",", @pool : Columnar::MemoryPool = Columnar::MemoryPool.default)
     end
@@ -1416,15 +1491,46 @@ module Querious
       end
     end
 
+    def update_batch_ordered(
+      values : Columnar::ColumnArray,
+      order_cols : Array(Columnar::ColumnArray),
+      order_dirs : Array({Bool, Bool}),
+      row_indices : Array(Int32)?,
+      group_ids : Pointer(Int32),
+      count : Int32,
+      total_groups : Int32,
+    ) : Nil
+      return if count == 0
+      @has_order = true
+      @order_dirs = order_dirs
+      ensure_ordered_groups(total_groups)
+      count.times do |k|
+        row = row_indices ? row_indices[k] : k
+        next if values.null?(row)
+        keys = order_cols.map { |oc| ArrayAggGroupsAccumulator.read_scalar_nullable(oc, row) }
+        @ordered_parts[group_ids[k]] << {cell_to_string(values, row), keys}
+      end
+    end
+
     def evaluate(total_groups : Int32, pool : Columnar::MemoryPool) : Columnar::ColumnArray
       builder = Columnar::Utf8ViewArrayBuilder.new(total_groups, pool: pool)
       begin
         total_groups.times do |g|
-          list = g < @parts.size ? @parts[g] : nil
-          if list && !list.empty?
-            builder.append(list.join(@delimiter))
+          if @has_order
+            olist = g < @ordered_parts.size ? @ordered_parts[g] : nil
+            if olist && !olist.empty?
+              sorted = olist.sort { |a, b| ArrayAggGroupsAccumulator.compare_key_lists(a[1], b[1], @order_dirs) }
+              builder.append(sorted.map(&.[0]).join(@delimiter))
+            else
+              builder.append_null
+            end
           else
-            builder.append_null
+            list = g < @parts.size ? @parts[g] : nil
+            if list && !list.empty?
+              builder.append(list.join(@delimiter))
+            else
+              builder.append_null
+            end
           end
         end
         builder.finish
@@ -1436,6 +1542,7 @@ module Querious
 
     def release : Nil
       @parts.clear
+      @ordered_parts.clear
     end
 
     private def ensure_groups(needed : Int32) : Nil
@@ -1444,24 +1551,40 @@ module Querious
       end
     end
 
+    private def ensure_ordered_groups(needed : Int32) : Nil
+      while @ordered_parts.size < needed
+        @ordered_parts << [] of {String, Array(ScalarValue)}
+      end
+    end
+
     private def cell_to_string(arr : Columnar::ColumnArray, row : Int32) : String
       case arr
-      when Columnar::Utf8ViewArray then String.new(arr.raw_bytes(row))
-      when Columnar::Int64Array    then arr.raw_value(row).to_s
-      when Columnar::Int32Array    then arr.raw_value(row).to_s
-      when Columnar::Float64Array  then arr.raw_value(row).to_s
-      when Columnar::Float32Array  then arr.raw_value(row).to_s
-      when Columnar::BooleanArray  then arr.raw_value(row).to_s
-      else                              raise UnsupportedError.new("STRING_AGG not supported for #{arr.data_type}")
+      when Columnar::Utf8ViewArray   then String.new(arr.raw_bytes(row))
+      when Columnar::Int64Array      then arr.raw_value(row).to_s
+      when Columnar::Int32Array      then arr.raw_value(row).to_s
+      when Columnar::Int16Array      then arr.raw_value(row).to_s
+      when Columnar::Int8Array       then arr.raw_value(row).to_s
+      when Columnar::UInt64Array     then arr.raw_value(row).to_s
+      when Columnar::UInt32Array     then arr.raw_value(row).to_s
+      when Columnar::UInt16Array     then arr.raw_value(row).to_s
+      when Columnar::UInt8Array      then arr.raw_value(row).to_s
+      when Columnar::Float64Array    then arr.raw_value(row).to_s
+      when Columnar::Float32Array    then arr.raw_value(row).to_s
+      when Columnar::BooleanArray    then arr.raw_value(row).to_s
+      when Columnar::Decimal128Array then arr.format_value(row)
+      else                                raise UnsupportedError.new("STRING_AGG not supported for #{arr.data_type}")
       end
     end
   end
 
-  # `ARRAY_AGG(col)` accumulator -> `ListArray` (mergeable).
+  # `ARRAY_AGG(col [ORDER BY ...])` accumulator -> `ListArray` (preserves NULL elements, mergeable).
   class ArrayAggGroupsAccumulator < GroupsAccumulator
     @elem_type : Columnar::DataType
     @pool : Columnar::MemoryPool
     @groups = [] of Array(ScalarValue)
+    @ordered_groups = [] of Array({ScalarValue, Array(ScalarValue)})
+    @order_dirs = [] of {Bool, Bool}
+    @has_order = false
 
     def initialize(@elem_type : Columnar::DataType, @pool : Columnar::MemoryPool = Columnar::MemoryPool.default)
     end
@@ -1480,8 +1603,7 @@ module Querious
       arr = values.not_nil!
       ensure_groups(total_groups)
       row_count.times do |i|
-        next if arr.null?(i)
-        @groups[group_ids[i]] << read_scalar(arr, i)
+        @groups[group_ids[i]] << ArrayAggGroupsAccumulator.read_scalar_nullable(arr, i)
       end
     end
 
@@ -1497,8 +1619,28 @@ module Querious
       ensure_groups(total_groups)
       count.times do |k|
         row = row_indices[k]
-        next if arr.null?(row)
-        @groups[group_ids[k]] << read_scalar(arr, row)
+        @groups[group_ids[k]] << ArrayAggGroupsAccumulator.read_scalar_nullable(arr, row)
+      end
+    end
+
+    def update_batch_ordered(
+      values : Columnar::ColumnArray,
+      order_cols : Array(Columnar::ColumnArray),
+      order_dirs : Array({Bool, Bool}),
+      row_indices : Array(Int32)?,
+      group_ids : Pointer(Int32),
+      count : Int32,
+      total_groups : Int32,
+    ) : Nil
+      return if count == 0
+      @has_order = true
+      @order_dirs = order_dirs
+      ensure_ordered_groups(total_groups)
+      count.times do |k|
+        row = row_indices ? row_indices[k] : k
+        val = ArrayAggGroupsAccumulator.read_scalar_nullable(values, row)
+        keys = order_cols.map { |oc| ArrayAggGroupsAccumulator.read_scalar_nullable(oc, row) }
+        @ordered_groups[group_ids[k]] << {val, keys}
       end
     end
 
@@ -1507,12 +1649,23 @@ module Querious
       flat_vals = [] of ScalarValue
       begin
         total_groups.times do |g|
-          list = g < @groups.size ? @groups[g] : nil
-          if list && !list.empty?
-            list_builder.append_list(list.size)
-            list.each { |v| flat_vals << v }
+          if @has_order
+            olist = g < @ordered_groups.size ? @ordered_groups[g] : nil
+            if olist && !olist.empty?
+              sorted = olist.sort { |a, b| ArrayAggGroupsAccumulator.compare_key_lists(a[1], b[1], @order_dirs) }
+              list_builder.append_list(sorted.size)
+              sorted.each { |pair| flat_vals << pair[0] }
+            else
+              list_builder.append_null
+            end
           else
-            list_builder.append_null
+            list = g < @groups.size ? @groups[g] : nil
+            if list && !list.empty?
+              list_builder.append_list(list.size)
+              list.each { |v| flat_vals << v }
+            else
+              list_builder.append_null
+            end
           end
         end
         child = build_flat_values(flat_vals, pool)
@@ -1543,9 +1696,7 @@ module Querious
         target = @groups[group_ids[i]]
         k = s
         while k < e
-          unless list_arr.values.null?(k)
-            target << read_scalar(list_arr.values, k)
-          end
+          target << ArrayAggGroupsAccumulator.read_scalar_nullable(list_arr.values, k)
           k += 1
         end
       end
@@ -1553,6 +1704,64 @@ module Querious
 
     def release : Nil
       @groups.clear
+      @ordered_groups.clear
+    end
+
+    def self.read_scalar_nullable(arr : Columnar::ColumnArray, row : Int32) : ScalarValue
+      return ScalarValue.null(arr.data_type) if arr.null?(row)
+      case arr
+      when Columnar::Int8Array       then ScalarValue.from(arr.raw_value(row))
+      when Columnar::Int16Array      then ScalarValue.from(arr.raw_value(row))
+      when Columnar::Int32Array      then ScalarValue.new(arr.data_type, arr.raw_value(row))
+      when Columnar::Int64Array      then ScalarValue.new(arr.data_type, arr.raw_value(row))
+      when Columnar::UInt8Array      then ScalarValue.from(arr.raw_value(row))
+      when Columnar::UInt16Array     then ScalarValue.from(arr.raw_value(row))
+      when Columnar::UInt32Array     then ScalarValue.from(arr.raw_value(row))
+      when Columnar::UInt64Array     then ScalarValue.from(arr.raw_value(row))
+      when Columnar::Float32Array    then ScalarValue.from(arr.raw_value(row))
+      when Columnar::Float64Array    then ScalarValue.from(arr.raw_value(row))
+      when Columnar::BooleanArray    then ScalarValue.from(arr.raw_value(row))
+      when Columnar::Utf8ViewArray   then ScalarValue.from(String.new(arr.raw_bytes(row)))
+      when Columnar::BinaryViewArray then ScalarValue.from(arr.raw_bytes(row).dup)
+      when Columnar::Decimal128Array then ScalarValue.new(arr.data_type, arr.raw_value(row))
+      when Columnar::IntervalArray   then ScalarValue.new(arr.data_type, arr[row])
+      when Columnar::NullColumnArray then ScalarValue.null
+      else                                raise UnsupportedError.new("ARRAY_AGG not supported for #{arr.data_type}")
+      end
+    end
+
+    def self.compare_key_lists(a : Array(ScalarValue), b : Array(ScalarValue), dirs : Array({Bool, Bool})) : Int32
+      dirs.each_with_index do |(asc, nulls_first), i|
+        va = a[i].value
+        vb = b[i].value
+        if va.nil? || vb.nil?
+          next if va.nil? && vb.nil?
+          return va.nil? ? (nulls_first ? -1 : 1) : (nulls_first ? 1 : -1)
+        end
+        cmp = compare_scalar_non_null(va, vb)
+        next if cmp == 0
+        return asc ? cmp : -cmp
+      end
+      0
+    end
+
+    private def self.compare_scalar_non_null(a : ScalarValue::RawValue, b : ScalarValue::RawValue) : Int32
+      case {a, b}
+      when {Int64, Int64}     then a <=> b
+      when {Int32, Int32}     then a <=> b
+      when {Int16, Int16}     then a <=> b
+      when {Int8, Int8}       then a <=> b
+      when {UInt64, UInt64}   then a <=> b
+      when {UInt32, UInt32}   then a <=> b
+      when {UInt16, UInt16}   then a <=> b
+      when {UInt8, UInt8}     then a <=> b
+      when {Int128, Int128}   then a <=> b
+      when {Float64, Float64} then a < b ? -1 : (a > b ? 1 : 0)
+      when {Float32, Float32} then a < b ? -1 : (a > b ? 1 : 0)
+      when {Bool, Bool}       then (a ? 1 : 0) <=> (b ? 1 : 0)
+      when {String, String}   then a <=> b
+      else                         0
+      end
     end
 
     private def ensure_groups(needed : Int32) : Nil
@@ -1561,41 +1770,37 @@ module Querious
       end
     end
 
-    private def read_scalar(arr : Columnar::ColumnArray, row : Int32) : ScalarValue
-      case arr
-      when Columnar::Int8Array     then ScalarValue.from(arr.raw_value(row))
-      when Columnar::Int16Array    then ScalarValue.from(arr.raw_value(row))
-      when Columnar::Int32Array    then ScalarValue.new(arr.data_type, arr.raw_value(row))
-      when Columnar::Int64Array    then ScalarValue.new(arr.data_type, arr.raw_value(row))
-      when Columnar::UInt8Array    then ScalarValue.from(arr.raw_value(row))
-      when Columnar::UInt16Array   then ScalarValue.from(arr.raw_value(row))
-      when Columnar::UInt32Array   then ScalarValue.from(arr.raw_value(row))
-      when Columnar::UInt64Array   then ScalarValue.from(arr.raw_value(row))
-      when Columnar::Float32Array  then ScalarValue.from(arr.raw_value(row))
-      when Columnar::Float64Array  then ScalarValue.from(arr.raw_value(row))
-      when Columnar::BooleanArray  then ScalarValue.from(arr.raw_value(row))
-      when Columnar::Utf8ViewArray then ScalarValue.from(String.new(arr.raw_bytes(row)))
-      else                              raise UnsupportedError.new("ARRAY_AGG not supported for #{arr.data_type}")
+    private def ensure_ordered_groups(needed : Int32) : Nil
+      while @ordered_groups.size < needed
+        @ordered_groups << [] of {ScalarValue, Array(ScalarValue)}
       end
     end
 
     private def build_flat_values(vals : Array(ScalarValue), pool : Columnar::MemoryPool) : Columnar::ColumnArray
       case @elem_type.kind
-      when .int8?   then Columnar::Int8Array.from_values(vals.map(&.value.as(Int8)), pool: pool)
-      when .int16?  then Columnar::Int16Array.from_values(vals.map(&.value.as(Int16)), pool: pool)
+      when .int8?   then Columnar::Int8Array.from_nullable(vals.map(&.value.as?(Int8)), pool: pool)
+      when .int16?  then Columnar::Int16Array.from_nullable(vals.map(&.value.as?(Int16)), pool: pool)
       when .int32?, .date32?
-        Columnar::Int32Array.from_values(vals.map(&.value.as(Int32)), pool: pool, data_type: @elem_type)
+        Columnar::Int32Array.from_nullable(vals.map(&.value.as?(Int32)), pool: pool, data_type: @elem_type)
       when .int64?, .timestamp?, .duration?
-        Columnar::Int64Array.from_values(vals.map(&.value.as(Int64)), pool: pool, data_type: @elem_type)
-      when .uint8?     then Columnar::UInt8Array.from_values(vals.map(&.value.as(UInt8)), pool: pool)
-      when .uint16?    then Columnar::UInt16Array.from_values(vals.map(&.value.as(UInt16)), pool: pool)
-      when .uint32?    then Columnar::UInt32Array.from_values(vals.map(&.value.as(UInt32)), pool: pool)
-      when .uint64?    then Columnar::UInt64Array.from_values(vals.map(&.value.as(UInt64)), pool: pool)
-      when .float32?   then Columnar::Float32Array.from_values(vals.map(&.value.as(Float32)), pool: pool)
-      when .float64?   then Columnar::Float64Array.from_values(vals.map(&.value.as(Float64)), pool: pool)
-      when .boolean?   then Columnar::BooleanArray.from_values(vals.map(&.value.as(Bool)), pool: pool)
-      when .utf8_view? then Columnar::Utf8ViewArray.from_values(vals.map(&.value.as(String)), pool: pool)
-      else                  raise UnsupportedError.new("ARRAY_AGG not supported for #{@elem_type}")
+        Columnar::Int64Array.from_nullable(vals.map(&.value.as?(Int64)), pool: pool, data_type: @elem_type)
+      when .uint8?       then Columnar::UInt8Array.from_nullable(vals.map(&.value.as?(UInt8)), pool: pool)
+      when .uint16?      then Columnar::UInt16Array.from_nullable(vals.map(&.value.as?(UInt16)), pool: pool)
+      when .uint32?      then Columnar::UInt32Array.from_nullable(vals.map(&.value.as?(UInt32)), pool: pool)
+      when .uint64?      then Columnar::UInt64Array.from_nullable(vals.map(&.value.as?(UInt64)), pool: pool)
+      when .float32?     then Columnar::Float32Array.from_nullable(vals.map(&.value.as?(Float32)), pool: pool)
+      when .float64?     then Columnar::Float64Array.from_nullable(vals.map(&.value.as?(Float64)), pool: pool)
+      when .boolean?     then Columnar::BooleanArray.from_nullable(vals.map(&.value.as?(Bool)), pool: pool)
+      when .utf8_view?   then Columnar::Utf8ViewArray.from_nullable(vals.map(&.value.as?(String)), pool: pool)
+      when .binary_view? then Columnar::BinaryViewArray.from_nullable(vals.map(&.value.as?(Bytes)), pool: pool)
+      when .decimal128?
+        Columnar::Decimal128Array.from_nullable(vals.map(&.value.as?(Int128)), pool: pool, data_type: @elem_type)
+      when .interval?
+        Columnar::IntervalArray.from_month_day_nano(vals.map(&.value.as?(Columnar::IntervalMonthDayNano)), pool: pool)
+      when .null?
+        Columnar::NullColumnArray.new(vals.size)
+      else
+        raise UnsupportedError.new("ARRAY_AGG not supported for #{@elem_type}")
       end
     end
   end
@@ -1691,55 +1896,101 @@ module Querious
   module AccumulatorFactory
     extend self
 
-    def output_type(func : AggregateFunc, arg_type : Columnar::DataType?) : Columnar::DataType
+    def output_type(
+      func : AggregateFunc,
+      arg_type : Columnar::DataType?,
+      udaf : AggregateUDF? = nil,
+      second_arg_type : Columnar::DataType? = nil,
+    ) : Columnar::DataType
       case func
       when .count_all?, .count?, .count_distinct?, .approx_count_distinct?
         Columnar::DataType.int64
-      when .avg?, .percentile?, .approx_percentile?, .stddev_pop?, .stddev_samp?, .variance_pop?, .variance_samp?
+      when .avg?, .avg_distinct?, .percentile?, .percentile_disc?, .approx_percentile?,
+           .stddev_pop?, .stddev_samp?, .variance_pop?, .variance_samp?,
+           .corr?, .covar_pop?, .covar_samp?
         Columnar::DataType.float64
+      when .bool_and?, .bool_or?
+        Columnar::DataType.boolean
+      when .bit_and?, .bit_or?, .bit_xor?
+        dt = arg_type || raise TypeError.new("#{func.sql_name} requires an argument")
+        raise TypeError.new("#{func.sql_name} requires an integer argument, got #{dt}") unless dt.integer?
+        dt
       when .string_agg?
         Columnar::DataType.utf8_view
       when .array_agg?
         dt = arg_type || raise TypeError.new("ARRAY_AGG requires an argument")
         Columnar::DataType.list(dt)
-      when .sum?
+      when .sum?, .sum_distinct?
         dt = arg_type || raise TypeError.new("SUM requires an argument")
         case dt.kind
-        when .int8?, .int16?, .int32?, .int64?, .uint8?, .uint16?, .uint32?, .uint64? then Columnar::DataType.int64
-        when .float32?, .float64?                                                     then Columnar::DataType.float64
+        when .int8?, .int16?, .int32?, .int64?, .uint8?, .uint16?, .uint32? then Columnar::DataType.int64
+        when .uint64?                                                        then Columnar::DataType.uint64
+        when .float32?, .float64?                                            then Columnar::DataType.float64
+        when .decimal128?                                                    then Columnar::DataType.decimal128(38, dt.decimal_scale)
         else
           raise TypeError.new("SUM does not support #{dt}")
         end
-      when .min?, .max?, .first?, .last?
+      when .min?, .max?, .first?, .last?, .any_value?
         arg_type || raise TypeError.new("#{func.sql_name} requires an argument")
+      when .udf?
+        u = udaf || raise UnsupportedError.new("AggregateFunc::Udf missing AggregateUDF implementation")
+        args = [] of Columnar::DataType
+        args << arg_type if arg_type
+        args << second_arg_type if second_arg_type
+        u.return_type(args)
       else
         raise UnsupportedError.new("Unknown aggregate function: #{func}")
       end
     end
 
-    def supports_partial_merge?(func : AggregateFunc) : Bool
+    def supports_partial_merge?(func : AggregateFunc, udaf : AggregateUDF? = nil) : Bool
       case func
       when .count_all?, .count?, .count_distinct?, .approx_count_distinct?,
-           .sum?, .min?, .max?, .avg?,
-           .percentile?, .approx_percentile?,
+           .sum?, .sum_distinct?, .min?, .max?, .avg?, .avg_distinct?, .any_value?,
+           .bool_and?, .bool_or?, .bit_and?, .bit_or?, .bit_xor?,
+           .corr?, .covar_pop?, .covar_samp?,
+           .percentile?, .percentile_disc?, .approx_percentile?,
            .stddev_pop?, .stddev_samp?, .variance_pop?, .variance_samp?,
            .string_agg?, .array_agg?
         true
+      when .udf?
+        udaf ? udaf.supports_partial_merge? : false
       else
         false
       end
     end
 
-    def state_types(func : AggregateFunc, arg_type : Columnar::DataType?) : Array(Columnar::DataType)
+    def state_types(
+      func : AggregateFunc,
+      arg_type : Columnar::DataType?,
+      udaf : AggregateUDF? = nil,
+      second_arg_type : Columnar::DataType? = nil,
+    ) : Array(Columnar::DataType)
       case func
       when .avg?
         [Columnar::DataType.float64, Columnar::DataType.int64]
       when .stddev_pop?, .stddev_samp?, .variance_pop?, .variance_samp?
         [Columnar::DataType.int64, Columnar::DataType.float64, Columnar::DataType.float64]
-      when .approx_count_distinct?, .count_distinct?, .approx_percentile?, .percentile?
+      when .corr?, .covar_pop?, .covar_samp?
+        [
+          Columnar::DataType.int64,
+          Columnar::DataType.float64,
+          Columnar::DataType.float64,
+          Columnar::DataType.float64,
+          Columnar::DataType.float64,
+          Columnar::DataType.float64,
+        ]
+      when .approx_count_distinct?, .count_distinct?, .sum_distinct?, .avg_distinct?,
+           .approx_percentile?, .percentile?, .percentile_disc?
         [Columnar::DataType.utf8_view]
+      when .udf?
+        u = udaf || raise UnsupportedError.new("AggregateFunc::Udf missing AggregateUDF implementation")
+        args = [] of Columnar::DataType
+        args << arg_type if arg_type
+        args << second_arg_type if second_arg_type
+        u.state_types(args)
       else
-        [output_type(func, arg_type)]
+        [output_type(func, arg_type, udaf, second_arg_type)]
       end
     end
 
@@ -1749,6 +2000,8 @@ module Querious
       pool : Columnar::MemoryPool,
       quantile : Float64 = 0.5,
       delimiter : String = ",",
+      udaf : AggregateUDF? = nil,
+      second_arg_type : Columnar::DataType? = nil,
     ) : GroupsAccumulator
       case func
       when .count_all?
@@ -1757,8 +2010,41 @@ module Querious
         CountGroupsAccumulator.new(false, pool)
       when .count_distinct?
         CountDistinctGroupsAccumulator.new(pool)
+      when .sum_distinct?
+        out_dt = output_type(func, arg_type)
+        DistinctNumericGroupsAccumulator.new(false, out_dt, pool)
+      when .avg_distinct?
+        DistinctNumericGroupsAccumulator.new(true, Columnar::DataType.float64, pool)
       when .approx_count_distinct?
         ApproxCountDistinctGroupsAccumulator.new(pool)
+      when .bool_and?
+        BoolLogicalGroupsAccumulator.new(true, pool)
+      when .bool_or?
+        BoolLogicalGroupsAccumulator.new(false, pool)
+      when .bit_and?, .bit_or?, .bit_xor?
+        dt = arg_type || raise TypeError.new("#{func.sql_name} requires an argument")
+        bmode = case func
+                when .bit_and? then BitwiseGroupsAccumulator::Mode::And
+                when .bit_or?  then BitwiseGroupsAccumulator::Mode::Or
+                else                BitwiseGroupsAccumulator::Mode::Xor
+                end
+        case dt.kind
+        when .int8?   then BitwiseGroupsAccumulator(Int8).new(bmode, dt, pool)
+        when .int16?  then BitwiseGroupsAccumulator(Int16).new(bmode, dt, pool)
+        when .int32?  then BitwiseGroupsAccumulator(Int32).new(bmode, dt, pool)
+        when .int64?  then BitwiseGroupsAccumulator(Int64).new(bmode, dt, pool)
+        when .uint8?  then BitwiseGroupsAccumulator(UInt8).new(bmode, dt, pool)
+        when .uint16? then BitwiseGroupsAccumulator(UInt16).new(bmode, dt, pool)
+        when .uint32? then BitwiseGroupsAccumulator(UInt32).new(bmode, dt, pool)
+        when .uint64? then BitwiseGroupsAccumulator(UInt64).new(bmode, dt, pool)
+        else               raise UnsupportedError.new("#{func.sql_name} not implemented for #{dt}")
+        end
+      when .corr?
+        CovarCorrGroupsAccumulator.new(CovarCorrGroupsAccumulator::Mode::Corr, pool)
+      when .covar_pop?
+        CovarCorrGroupsAccumulator.new(CovarCorrGroupsAccumulator::Mode::CovarPop, pool)
+      when .covar_samp?
+        CovarCorrGroupsAccumulator.new(CovarCorrGroupsAccumulator::Mode::CovarSamp, pool)
       when .string_agg?
         StringAggGroupsAccumulator.new(delimiter, pool)
       when .array_agg?
@@ -1767,17 +2053,18 @@ module Querious
       when .sum?
         dt = arg_type || raise TypeError.new("SUM requires an argument")
         case dt.kind
-        when .int8?    then SumGroupsAccumulator(Int8, Int64).new(pool)
-        when .int16?   then SumGroupsAccumulator(Int16, Int64).new(pool)
-        when .int32?   then SumGroupsAccumulator(Int32, Int64).new(pool)
-        when .int64?   then SumGroupsAccumulator(Int64, Int64).new(pool)
-        when .uint8?   then SumGroupsAccumulator(UInt8, Int64).new(pool)
-        when .uint16?  then SumGroupsAccumulator(UInt16, Int64).new(pool)
-        when .uint32?  then SumGroupsAccumulator(UInt32, Int64).new(pool)
-        when .uint64?  then SumGroupsAccumulator(UInt64, Int64).new(pool)
-        when .float32? then SumGroupsAccumulator(Float32, Float64).new(pool)
-        when .float64? then SumGroupsAccumulator(Float64, Float64).new(pool)
-        else                raise UnsupportedError.new("SUM not implemented for #{dt}")
+        when .int8?       then SumGroupsAccumulator(Int8, Int64).new(pool)
+        when .int16?      then SumGroupsAccumulator(Int16, Int64).new(pool)
+        when .int32?      then SumGroupsAccumulator(Int32, Int64).new(pool)
+        when .int64?      then SumGroupsAccumulator(Int64, Int64).new(pool)
+        when .uint8?      then SumGroupsAccumulator(UInt8, Int64).new(pool)
+        when .uint16?     then SumGroupsAccumulator(UInt16, Int64).new(pool)
+        when .uint32?     then SumGroupsAccumulator(UInt32, Int64).new(pool)
+        when .uint64?     then SumGroupsAccumulator(UInt64, UInt64).new(pool)
+        when .float32?    then SumGroupsAccumulator(Float32, Float64).new(pool)
+        when .float64?    then SumGroupsAccumulator(Float64, Float64).new(pool)
+        when .decimal128? then Decimal128SumGroupsAccumulator.new(dt, pool)
+        else                   raise UnsupportedError.new("SUM not implemented for #{dt}")
         end
       when .avg?
         dt = arg_type || raise TypeError.new("AVG requires an argument")
@@ -1808,6 +2095,21 @@ module Querious
         when .float32? then PercentileGroupsAccumulator(Float32).new(quantile, pool)
         when .float64? then PercentileGroupsAccumulator(Float64).new(quantile, pool)
         else                raise UnsupportedError.new("PERCENTILE not implemented for #{dt}")
+        end
+      when .percentile_disc?
+        dt = arg_type || raise TypeError.new("PERCENTILE_DISC requires an argument")
+        case dt.kind
+        when .int8?    then PercentileDiscGroupsAccumulator(Int8).new(quantile, pool)
+        when .int16?   then PercentileDiscGroupsAccumulator(Int16).new(quantile, pool)
+        when .int32?   then PercentileDiscGroupsAccumulator(Int32).new(quantile, pool)
+        when .int64?   then PercentileDiscGroupsAccumulator(Int64).new(quantile, pool)
+        when .uint8?   then PercentileDiscGroupsAccumulator(UInt8).new(quantile, pool)
+        when .uint16?  then PercentileDiscGroupsAccumulator(UInt16).new(quantile, pool)
+        when .uint32?  then PercentileDiscGroupsAccumulator(UInt32).new(quantile, pool)
+        when .uint64?  then PercentileDiscGroupsAccumulator(UInt64).new(quantile, pool)
+        when .float32? then PercentileDiscGroupsAccumulator(Float32).new(quantile, pool)
+        when .float64? then PercentileDiscGroupsAccumulator(Float64).new(quantile, pool)
+        else                raise UnsupportedError.new("PERCENTILE_DISC not implemented for #{dt}")
         end
       when .approx_percentile?
         dt = arg_type || raise TypeError.new("APPROX_PERCENTILE requires an argument")
@@ -1845,32 +2147,44 @@ module Querious
         when .float64? then VarianceGroupsAccumulator(Float64).new(vmode, pool)
         else                raise UnsupportedError.new("#{func.sql_name} not implemented for #{dt}")
         end
-      when .min?, .max?, .first?, .last?
+      when .min?, .max?, .first?, .last?, .any_value?
         dt = arg_type || raise TypeError.new("#{func.sql_name} requires an argument")
         mode = case func
-               when .min?   then ExtremumGroupsAccumulator::Mode::Min
-               when .max?   then ExtremumGroupsAccumulator::Mode::Max
-               when .first? then ExtremumGroupsAccumulator::Mode::First
-               else              ExtremumGroupsAccumulator::Mode::Last
+               when .min?                then ExtremumGroupsAccumulator::Mode::Min
+               when .max?                then ExtremumGroupsAccumulator::Mode::Max
+               when .first?, .any_value? then ExtremumGroupsAccumulator::Mode::First
+               else                           ExtremumGroupsAccumulator::Mode::Last
                end
         case dt.kind
         when .int8?  then ExtremumGroupsAccumulator(Int8).new(mode, dt, pool)
         when .int16? then ExtremumGroupsAccumulator(Int16).new(mode, dt, pool)
-        when .int32? then ExtremumGroupsAccumulator(Int32).new(mode, dt, pool)
+        when .int32?, .date32?
+          ExtremumGroupsAccumulator(Int32).new(mode, dt, pool)
         when .int64?, .timestamp?, .duration?
           ExtremumGroupsAccumulator(Int64).new(mode, dt, pool)
-        when .uint8?     then ExtremumGroupsAccumulator(UInt8).new(mode, dt, pool)
-        when .uint16?    then ExtremumGroupsAccumulator(UInt16).new(mode, dt, pool)
-        when .uint32?    then ExtremumGroupsAccumulator(UInt32).new(mode, dt, pool)
-        when .uint64?    then ExtremumGroupsAccumulator(UInt64).new(mode, dt, pool)
-        when .float32?   then ExtremumGroupsAccumulator(Float32).new(mode, dt, pool)
-        when .float64?   then ExtremumGroupsAccumulator(Float64).new(mode, dt, pool)
-        when .utf8_view? then Utf8ExtremumGroupsAccumulator.new(mode, pool)
-        else                  raise UnsupportedError.new("#{func.sql_name} not implemented for #{dt}")
+        when .uint8?       then ExtremumGroupsAccumulator(UInt8).new(mode, dt, pool)
+        when .uint16?      then ExtremumGroupsAccumulator(UInt16).new(mode, dt, pool)
+        when .uint32?      then ExtremumGroupsAccumulator(UInt32).new(mode, dt, pool)
+        when .uint64?      then ExtremumGroupsAccumulator(UInt64).new(mode, dt, pool)
+        when .float32?     then ExtremumGroupsAccumulator(Float32).new(mode, dt, pool)
+        when .float64?     then ExtremumGroupsAccumulator(Float64).new(mode, dt, pool)
+        when .boolean?     then BoolExtremumGroupsAccumulator.new(mode, pool)
+        when .utf8_view?   then Utf8ExtremumGroupsAccumulator.new(mode, pool)
+        when .binary_view? then BinaryExtremumGroupsAccumulator.new(mode, pool)
+        when .decimal128?  then Decimal128ExtremumGroupsAccumulator.new(mode, dt, pool)
+        else                    raise UnsupportedError.new("#{func.sql_name} not implemented for #{dt}")
         end
+      when .udf?
+        u = udaf || raise UnsupportedError.new("AggregateFunc::Udf missing AggregateUDF implementation")
+        args = [] of Columnar::DataType
+        args << arg_type if arg_type
+        args << second_arg_type if second_arg_type
+        u.create_accumulator(args, pool)
       else
         raise UnsupportedError.new("Unsupported aggregate function #{func}")
       end
     end
   end
 end
+
+require "./extended_accumulators"

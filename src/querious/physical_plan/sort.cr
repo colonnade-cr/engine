@@ -545,6 +545,23 @@ module Querious
               return c if c != 0
             end
             ba.size <=> bb.size
+          when Columnar::BinaryViewArray
+            ba = col.raw_bytes(a)
+            bb = col.raw_bytes(b)
+            min_len = Math.min(ba.size, bb.size)
+            if min_len > 0
+              c = Columnar::AlignedLibC.memcmp(ba.to_unsafe.as(Void*), bb.to_unsafe.as(Void*), min_len.to_u64)
+              return c if c != 0
+            end
+            ba.size <=> bb.size
+          when Columnar::Decimal128Array
+            col.raw_value(a) <=> col.raw_value(b)
+          when Columnar::IntervalArray
+            col[a].not_nil! <=> col[b].not_nil!
+          when Columnar::DictionaryArray
+            compare_non_null(col.values, col.key_at(a), col.key_at(b))
+          when Columnar::NullColumnArray
+            0
           else
             raise UnsupportedError.new("SortExec cannot compare #{col.class}")
           end

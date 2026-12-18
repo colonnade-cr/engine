@@ -17,12 +17,17 @@ module Querious
     struct PhysicalAggregateSpec
       getter func : AggregateFunc
       getter arg_expr : PhysicalExpr?
+      getter second_arg_expr : PhysicalExpr?
       getter arg_type : Columnar::DataType?
+      getter second_arg_type : Columnar::DataType?
       getter output_name : String
       getter output_type : Columnar::DataType
       getter state_indices : Array(Int32)
       getter quantile : Float64
       getter delimiter : String
+      getter filter_expr : PhysicalExpr?
+      getter order_by : Array({PhysicalExpr, Bool, Bool})
+      getter udaf : AggregateUDF?
 
       def initialize(
         @func : AggregateFunc,
@@ -32,21 +37,28 @@ module Querious
         @state_indices : Array(Int32) = [] of Int32,
         @quantile : Float64 = 0.5,
         @delimiter : String = ",",
+        @second_arg_expr : PhysicalExpr? = nil,
+        @second_arg_type : Columnar::DataType? = nil,
+        @filter_expr : PhysicalExpr? = nil,
+        @order_by : Array({PhysicalExpr, Bool, Bool}) = [] of {PhysicalExpr, Bool, Bool},
+        @udaf : AggregateUDF? = nil,
       )
         @arg_type ||= @arg_expr.try(&.data_type)
-        @output_type = AccumulatorFactory.output_type(@func, @arg_type)
+        @second_arg_type ||= @second_arg_expr.try(&.data_type)
+        @output_type = AccumulatorFactory.output_type(@func, @arg_type, @udaf, @second_arg_type)
       end
 
       def state_types : Array(Columnar::DataType)
-        AccumulatorFactory.state_types(@func, @arg_type)
+        AccumulatorFactory.state_types(@func, @arg_type, @udaf, @second_arg_type)
       end
 
       def supports_partial_merge? : Bool
-        AccumulatorFactory.supports_partial_merge?(@func)
+        return false unless @order_by.empty?
+        AccumulatorFactory.supports_partial_merge?(@func, @udaf)
       end
 
       def create_accumulator(pool : Columnar::MemoryPool) : GroupsAccumulator
-        AccumulatorFactory.create(@func, @arg_type, pool, @quantile, @delimiter)
+        AccumulatorFactory.create(@func, @arg_type, pool, @quantile, @delimiter, @udaf, @second_arg_type)
       end
     end
 
@@ -70,6 +82,7 @@ module Querious
       getter mode : AggregateMode
       getter emit_mode : EmitMode
       getter time_col_index : Int32?
+      getter operator_id : String
 
       def initialize(
         @input : ExecutionPlan,
@@ -79,6 +92,7 @@ module Querious
         @window : WindowSpec? = nil,
         @mode : AggregateMode = AggregateMode::Single,
         @emit_mode : EmitMode = @window ? EmitMode::OnWatermark : EmitMode::Final,
+        @operator_id : String = "hash_agg",
       )
         @time_col_index = if w = @window
                             @input.schema.index_of(w.time_column)
@@ -111,7 +125,7 @@ module Querious
       end
 
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
-        HashAggregateExec.new(children[0], @group_exprs, @aggr_specs, @schema, @window, @mode, @emit_mode)
+        HashAggregateExec.new(children[0], @group_exprs, @aggr_specs, @schema, @window, @mode, @emit_mode, @operator_id)
       end
 
       def children : Array(ExecutionPlan)
@@ -141,7 +155,11 @@ module Querious
               @time_col_index.not_nil!,
               context.memory_pool,
               context.cancellation,
-              context.max_groups
+              context.max_groups,
+              context.state_store,
+              @operator_id,
+              partition,
+              context.restore_epoch,
             )
           else
             BoundedHashAggStream.new(
@@ -154,7 +172,11 @@ module Querious
               context.cancellation,
               context.max_groups,
               context.disk_manager,
-              context.spill_memory_budget
+              context.spill_memory_budget,
+              context.state_store,
+              @operator_id,
+              partition,
+              context.restore_epoch,
             )
           end
         rescue ex
@@ -199,6 +221,10 @@ module Querious
         @max_groups : Int64?
         @disk : DiskManager?
         @spill_budget : Int64?
+        @state_store : StateStore?
+        @operator_id : String
+        @partition : Int32
+        @restore_epoch : UInt64?
         @table : Columnar::FlatGroupTable?
         @accumulators : Array(GroupsAccumulator)
         @group_types : Array(Columnar::DataType)
@@ -225,6 +251,10 @@ module Querious
           @max_groups = nil,
           @disk = nil,
           @spill_budget = nil,
+          @state_store = nil,
+          @operator_id = "hash_agg",
+          @partition = 0,
+          @restore_epoch = nil,
         )
           @group_types = @group_exprs.map(&.data_type)
           tbl : Columnar::FlatGroupTable? = nil
@@ -239,6 +269,7 @@ module Querious
           end
           @table = tbl
           @accumulators = accs
+          restore_checkpoint_state! if @state_store && @restore_epoch
         end
 
         def next_message : StreamMessage
@@ -298,9 +329,74 @@ module Querious
               ensure
                 msg.release
               end
+            when CheckpointBarrier
+              snapshot_checkpoint_state!(msg.epoch)
+              @ready << msg
+              return
             else
               # Bounded aggregate ignores intermediate watermarks; emits Watermark::MAX at end.
             end
+          end
+        end
+
+        private def snapshot_checkpoint_state!(epoch : UInt64) : Nil
+          store = @state_store
+          return unless store
+          return unless @aggr_specs.all?(&.supports_partial_merge?)
+
+          total_groups = if tbl = @table
+                           tbl.group_count
+                         else
+                           1
+                         end
+          s_schema = ensure_spill_schema
+          io = IO::Memory.new
+          if total_groups > 0
+            cols = [] of Columnar::ColumnArray
+            begin
+              if tbl = @table
+                cols.concat(tbl.decode_keys(@group_types, @pool))
+              end
+              @accumulators.each { |acc| cols.concat(acc.state(total_groups, @pool)) }
+              batch = Columnar::RecordBatch.new(s_schema, cols, total_groups, nil)
+            rescue ex
+              cols.each(&.release)
+              raise ex
+            end
+            begin
+              ColumnarSpillCodec.write_batch(io, batch, @pool)
+            ensure
+              batch.release
+            end
+          end
+          store.put(epoch, @operator_id, @partition, io.to_slice)
+        end
+
+        private def restore_checkpoint_state! : Nil
+          store = @state_store
+          ep = @restore_epoch
+          return unless store && ep
+          payload = store.get(ep, @operator_id, @partition)
+          return unless payload && !payload.empty?
+
+          s_schema = ensure_spill_schema
+          io = IO::Memory.new(payload, writable: false)
+          batch = ColumnarSpillCodec.read_batch(io, s_schema, @pool)
+          return unless batch
+          begin
+            return if batch.empty?
+            if tbl = @table
+              merge_partial_spill_batch(batch, tbl, @accumulators)
+            else
+              gids = Array(Int32).new(batch.row_count, 0)
+              @aggr_specs.each_with_index do |_, idx|
+                start_col, cnt = @spill_state_ranges[idx]
+                state_cols = Array(Columnar::ColumnArray).new(cnt) { |k| batch[start_col + k] }
+                @accumulators[idx].merge_batch(state_cols, gids.to_unsafe, batch.row_count, 1)
+              end
+            end
+          ensure
+            batch.release
           end
         end
 
@@ -621,20 +717,110 @@ module Querious
                 ensure
                   state_cols.each(&.release)
                 end
-              elsif arg_expr = spec.arg_expr
-                raw_arg = arg_expr.evaluate(batch, @pool)
-                begin
-                  arg_arr = Querious.materialize_if_constant(raw_arg, @pool)
-                  begin
-                    acc.update_batch(arg_arr, gids_ptr, row_count, total_groups)
-                  ensure
-                    arg_arr.release unless arg_arr.same?(raw_arg)
-                  end
-                ensure
-                  raw_arg.release
-                end
               else
-                acc.update_batch(nil, gids_ptr, row_count, total_groups)
+                # Optional aggregate FILTER (WHERE pred)
+                filtered_rows : Array(Int32)? = nil
+                filtered_gids : Array(Int32)? = nil
+                if fexpr = spec.filter_expr
+                  f_raw = fexpr.evaluate(batch, @pool)
+                  begin
+                    f_dense = Querious.materialize_if_constant(f_raw, @pool)
+                    begin
+                      f_bool = f_dense.as(Columnar::BooleanArray)
+                      rows_kept = [] of Int32
+                      gids_kept = [] of Int32
+                      row_count.times do |r|
+                        if f_bool.valid?(r) && f_bool.raw_value(r)
+                          rows_kept << r
+                          gids_kept << gids_ptr[r]
+                        end
+                      end
+                      filtered_rows = rows_kept
+                      filtered_gids = gids_kept
+                    ensure
+                      f_dense.release unless f_dense.same?(f_raw)
+                    end
+                  ensure
+                    f_raw.release
+                  end
+                  next if filtered_rows.not_nil!.empty?
+                end
+
+                if !spec.order_by.empty? && (arg_expr = spec.arg_expr)
+                  raw_arg = arg_expr.evaluate(batch, @pool)
+                  arg_arr = Querious.materialize_if_constant(raw_arg, @pool)
+                  raw_arg.release unless arg_arr.same?(raw_arg)
+                  order_cols = Array(Columnar::ColumnArray).new(spec.order_by.size)
+                  order_dirs = Array({Bool, Bool}).new(spec.order_by.size)
+                  begin
+                    spec.order_by.each do |oe, asc, nf|
+                      oraw = oe.evaluate(batch, @pool)
+                      odense = Querious.materialize_if_constant(oraw, @pool)
+                      oraw.release unless odense.same?(oraw)
+                      order_cols << odense
+                      order_dirs << {asc, nf}
+                    end
+                    eff_gids = filtered_gids ? filtered_gids.not_nil!.to_unsafe : gids_ptr
+                    eff_cnt = filtered_rows ? filtered_rows.not_nil!.size : row_count
+                    case acc
+                    when StringAggGroupsAccumulator
+                      acc.update_batch_ordered(arg_arr, order_cols, order_dirs, filtered_rows, eff_gids, eff_cnt, total_groups)
+                    when ArrayAggGroupsAccumulator
+                      acc.update_batch_ordered(arg_arr, order_cols, order_dirs, filtered_rows, eff_gids, eff_cnt, total_groups)
+                    else
+                      if fr = filtered_rows
+                        acc.update_batch_indexed(arg_arr, fr.to_unsafe, filtered_gids.not_nil!.to_unsafe, fr.size, total_groups)
+                      else
+                        acc.update_batch(arg_arr, gids_ptr, row_count, total_groups)
+                      end
+                    end
+                  ensure
+                    order_cols.each(&.release)
+                    arg_arr.release
+                  end
+                elsif (arg_expr = spec.arg_expr) && (sec_expr = spec.second_arg_expr)
+                  raw_a = arg_expr.evaluate(batch, @pool)
+                  arr_a = Querious.materialize_if_constant(raw_a, @pool)
+                  raw_a.release unless arr_a.same?(raw_a)
+                  begin
+                    raw_b = sec_expr.evaluate(batch, @pool)
+                    arr_b = Querious.materialize_if_constant(raw_b, @pool)
+                    raw_b.release unless arr_b.same?(raw_b)
+                    begin
+                      if fr = filtered_rows
+                        acc.update_batch_pair_indexed(arr_a, arr_b, fr.to_unsafe, filtered_gids.not_nil!.to_unsafe, fr.size, total_groups)
+                      else
+                        acc.update_batch_pair(arr_a, arr_b, gids_ptr, row_count, total_groups)
+                      end
+                    ensure
+                      arr_b.release
+                    end
+                  ensure
+                    arr_a.release
+                  end
+                elsif arg_expr = spec.arg_expr
+                  raw_arg = arg_expr.evaluate(batch, @pool)
+                  begin
+                    arg_arr = Querious.materialize_if_constant(raw_arg, @pool)
+                    begin
+                      if fr = filtered_rows
+                        acc.update_batch_indexed(arg_arr, fr.to_unsafe, filtered_gids.not_nil!.to_unsafe, fr.size, total_groups)
+                      else
+                        acc.update_batch(arg_arr, gids_ptr, row_count, total_groups)
+                      end
+                    ensure
+                      arg_arr.release unless arg_arr.same?(raw_arg)
+                    end
+                  ensure
+                    raw_arg.release
+                  end
+                else
+                  if fr = filtered_rows
+                    acc.update_batch_indexed(nil, fr.to_unsafe, filtered_gids.not_nil!.to_unsafe, fr.size, total_groups)
+                  else
+                    acc.update_batch(nil, gids_ptr, row_count, total_groups)
+                  end
+                end
               end
             end
           ensure
@@ -864,6 +1050,10 @@ module Querious
         @pool : Columnar::MemoryPool
         @cancellation : CancellationToken
         @max_groups : Int64?
+        @state_store : StateStore?
+        @operator_id : String
+        @partition : Int32
+        @restore_epoch : UInt64?
         @group_types : Array(Columnar::DataType)
         @windows = {} of Int64 => WindowState # keyed by window_end
         @current_watermark : Int64 = Int64::MIN
@@ -880,9 +1070,14 @@ module Querious
           @pool,
           @cancellation = CancellationToken.new,
           @max_groups = nil,
+          @state_store = nil,
+          @operator_id = "hash_agg",
+          @partition = 0,
+          @restore_epoch = nil,
         )
           @group_types = @group_exprs.map(&.data_type)
           @ts_data_type = @schema[0].data_type
+          restore_windowed_checkpoint! if @state_store && @restore_epoch
         end
 
         def next_message : StreamMessage
@@ -903,6 +1098,7 @@ module Querious
               handle_watermark(msg)
               return @ready.shift unless @ready.empty?
             when CheckpointBarrier
+              snapshot_windowed_checkpoint!(msg.epoch)
               return msg
             when EndOfStream
               # Flush any remaining open windows on clean EOS
@@ -911,6 +1107,112 @@ module Querious
               return @ready.shift
             else
               return msg
+            end
+          end
+        end
+
+        private def build_window_state_schema : {Columnar::Schema, Array({Int32, Int32})}
+          fields = [] of Columnar::Field
+          @group_exprs.each_with_index do |_, idx|
+            # In windowed schema, cols 0 and 1 are window_start & window_end
+            fields << @schema[idx + 2]
+          end
+          ranges = [] of {Int32, Int32}
+          @aggr_specs.each_with_index do |spec, a_idx|
+            start_idx = fields.size
+            spec.state_types.each_with_index do |st_dt, s_idx|
+              fields << Columnar::Field.new("__chk_#{a_idx}_#{s_idx}", st_dt, nullable: true)
+            end
+            ranges << {start_idx, fields.size - start_idx}
+          end
+          {Columnar::Schema.new(fields), ranges}
+        end
+
+        private def snapshot_windowed_checkpoint!(epoch : UInt64) : Nil
+          store = @state_store
+          return unless store
+          return unless @aggr_specs.all?(&.supports_partial_merge?)
+
+          st_schema, _ = build_window_state_schema
+          io = IO::Memory.new
+          io.write_bytes(@current_watermark, IO::ByteFormat::LittleEndian)
+          io.write_bytes(@windows.size.to_i32, IO::ByteFormat::LittleEndian)
+          @windows.each do |w_end, state|
+            io.write_bytes(state.window_start, IO::ByteFormat::LittleEndian)
+            io.write_bytes(w_end, IO::ByteFormat::LittleEndian)
+            groups = state.group_count
+            io.write_bytes(groups, IO::ByteFormat::LittleEndian)
+            next if groups == 0
+
+            cols = [] of Columnar::ColumnArray
+            begin
+              if tbl = state.table
+                cols.concat(tbl.decode_keys(@group_types, @pool))
+              end
+              state.accumulators.each { |acc| cols.concat(acc.state(groups, @pool)) }
+              batch = Columnar::RecordBatch.new(st_schema, cols, groups, nil)
+            rescue ex
+              cols.each(&.release)
+              raise ex
+            end
+            begin
+              ColumnarSpillCodec.write_batch(io, batch, @pool)
+            ensure
+              batch.release
+            end
+          end
+          store.put(epoch, @operator_id, @partition, io.to_slice)
+        end
+
+        private def restore_windowed_checkpoint! : Nil
+          store = @state_store
+          ep = @restore_epoch
+          return unless store && ep
+          payload = store.get(ep, @operator_id, @partition)
+          return unless payload && !payload.empty?
+
+          st_schema, ranges = build_window_state_schema
+          io = IO::Memory.new(payload, writable: false)
+          @current_watermark = io.read_bytes(Int64, IO::ByteFormat::LittleEndian)
+          win_count = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
+          win_count.times do
+            w_start = io.read_bytes(Int64, IO::ByteFormat::LittleEndian)
+            w_end = io.read_bytes(Int64, IO::ByteFormat::LittleEndian)
+            groups = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
+            next if groups == 0
+
+            batch = ColumnarSpillCodec.read_batch(io, st_schema, @pool)
+            next unless batch
+            begin
+              state = @windows[w_end] ||= WindowState.new(
+                w_start, w_end, !@group_exprs.empty?, @aggr_specs, @pool, @max_groups
+              )
+              state.has_rows = true
+              rc = batch.row_count
+              gids = Array(Int32).new(rc, 0)
+              if tbl = state.table
+                group_cols = Array(Columnar::ColumnArray).new(@group_exprs.size) { |i| batch[i] }
+                encoded = Columnar::RowEncoder.encode(group_cols, rc, @pool)
+                begin
+                  rc.times do |r|
+                    ptr = encoded.row_ptr(r)
+                    len = encoded.row_len(r)
+                    h = Columnar::RowEncoder.hash_bytes(ptr, len)
+                    gid, _ = tbl.find_or_insert(ptr, len, h)
+                    gids[r] = gid
+                  end
+                ensure
+                  encoded.release
+                end
+              end
+              total_g = state.group_count
+              @aggr_specs.each_with_index do |_, idx|
+                start_col, cnt = ranges[idx]
+                state_cols = Array(Columnar::ColumnArray).new(cnt) { |k| batch[start_col + k] }
+                state.accumulators[idx].merge_batch(state_cols, gids.to_unsafe, rc, total_g)
+              end
+            ensure
+              batch.release
             end
           end
         end

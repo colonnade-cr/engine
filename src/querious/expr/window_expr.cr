@@ -3,10 +3,67 @@ require "./logical_plan"
 require "../physical_plan/sort"
 
 module Querious
+  # User-Defined Window Function (UDWF) contract.
+  module WindowUDF
+    abstract def name : String
+    abstract def return_type(arg_types : Array(Columnar::DataType)) : Columnar::DataType
+
+    def nullable?(arg_nullables : Array(Bool)) : Bool
+      true
+    end
+
+    # Evaluates the window function over one ordered partition.
+    # `args` are the dense argument columns for the full batch; `partition_rows`
+    # lists the row indices belonging to this partition in sorted order.
+    # Must return a `ColumnArray` of length `partition_rows.size`.
+    abstract def evaluate_partition(
+      args : Array(Columnar::ColumnArray),
+      partition_rows : Array(Int32),
+      pool : Columnar::MemoryPool,
+    ) : Columnar::ColumnArray
+  end
+
+  class BlockWindowUDF
+    include WindowUDF
+
+    getter name : String
+    @return_type : Columnar::DataType
+    @nullable : Bool
+    @fn : Proc(Array(Columnar::ColumnArray), Array(Int32), Columnar::MemoryPool, Columnar::ColumnArray)
+
+    def initialize(
+      @name : String,
+      @return_type : Columnar::DataType,
+      @nullable : Bool = true,
+      &block : Array(Columnar::ColumnArray), Array(Int32), Columnar::MemoryPool -> Columnar::ColumnArray
+    )
+      @fn = block
+    end
+
+    def return_type(arg_types : Array(Columnar::DataType)) : Columnar::DataType
+      @return_type
+    end
+
+    def nullable?(arg_nullables : Array(Bool)) : Bool
+      @nullable
+    end
+
+    def evaluate_partition(
+      args : Array(Columnar::ColumnArray),
+      partition_rows : Array(Int32),
+      pool : Columnar::MemoryPool,
+    ) : Columnar::ColumnArray
+      @fn.call(args, partition_rows, pool)
+    end
+  end
+
   enum WindowFunc : UInt8
     RowNumber
     Rank
     DenseRank
+    Ntile
+    PercentRank
+    CumeDist
     Lag
     Lead
     Sum
@@ -17,23 +74,30 @@ module Querious
     Max
     FirstValue
     LastValue
+    NthValue
+    Udf
 
     def sql_name : String
       case self
-      when .row_number?  then "ROW_NUMBER"
-      when .rank?        then "RANK"
-      when .dense_rank?  then "DENSE_RANK"
-      when .lag?         then "LAG"
-      when .lead?        then "LEAD"
-      when .sum?         then "SUM"
-      when .avg?         then "AVG"
-      when .count?       then "COUNT"
-      when .count_all?   then "COUNT"
-      when .min?         then "MIN"
-      when .max?         then "MAX"
-      when .first_value? then "FIRST_VALUE"
-      when .last_value?  then "LAST_VALUE"
-      else                    to_s.upcase
+      when .row_number?   then "ROW_NUMBER"
+      when .rank?         then "RANK"
+      when .dense_rank?   then "DENSE_RANK"
+      when .ntile?        then "NTILE"
+      when .percent_rank? then "PERCENT_RANK"
+      when .cume_dist?    then "CUME_DIST"
+      when .lag?          then "LAG"
+      when .lead?         then "LEAD"
+      when .sum?          then "SUM"
+      when .avg?          then "AVG"
+      when .count?        then "COUNT"
+      when .count_all?    then "COUNT"
+      when .min?          then "MIN"
+      when .max?          then "MAX"
+      when .first_value?  then "FIRST_VALUE"
+      when .last_value?   then "LAST_VALUE"
+      when .nth_value?    then "NTH_VALUE"
+      when .udf?          then "UDWF"
+      else                     to_s.upcase
       end
     end
   end
@@ -45,6 +109,7 @@ module Querious
     getter partition_by : Array(LogicalExpr)
     getter order_by : Array(SortExpr)
     getter frame : SQL::SqlWindowFrame?
+    getter udwf : WindowUDF?
 
     def initialize(
       @func : WindowFunc,
@@ -52,6 +117,7 @@ module Querious
       @partition_by : Array(LogicalExpr) = [] of LogicalExpr,
       @order_by : Array(SortExpr) = [] of SortExpr,
       @frame : SQL::SqlWindowFrame? = nil,
+      @udwf : WindowUDF? = nil,
     )
     end
 
@@ -78,20 +144,23 @@ module Querious
         idx += 1
         SortExpr.new(v, asc: @order_by[i].asc?, nulls_first: @order_by[i].nulls_first?)
       end
-      WindowExpr.new(@func, new_args, new_parts, new_orders, @frame)
+      WindowExpr.new(@func, new_args, new_parts, new_orders, @frame, @udwf)
     end
 
     def data_type(schema : Columnar::Schema) : Columnar::DataType
       case @func
-      when .row_number?, .rank?, .dense_rank?, .count?, .count_all?
+      when .row_number?, .rank?, .dense_rank?, .ntile?, .count?, .count_all?
         Columnar::DataType.int64
-      when .avg?
+      when .avg?, .percent_rank?, .cume_dist?
         Columnar::DataType.float64
       when .sum?
         dt = @args[0].data_type(schema)
         dt.float? ? Columnar::DataType.float64 : Columnar::DataType.int64
-      when .lag?, .lead?, .min?, .max?, .first_value?, .last_value?
+      when .lag?, .lead?, .min?, .max?, .first_value?, .last_value?, .nth_value?
         @args[0].data_type(schema)
+      when .udf?
+        u = @udwf || raise UnsupportedError.new("WindowFunc::Udf missing WindowUDF implementation")
+        u.return_type(@args.map(&.data_type(schema)))
       else
         raise UnsupportedError.new("Unknown WindowFunc #{@func}")
       end
@@ -99,8 +168,11 @@ module Querious
 
     def nullable?(schema : Columnar::Schema) : Bool
       case @func
-      when .row_number?, .rank?, .dense_rank?, .count?, .count_all?
+      when .row_number?, .rank?, .dense_rank?, .ntile?, .percent_rank?, .cume_dist?, .count?, .count_all?
         false
+      when .udf?
+        u = @udwf
+        u ? u.nullable?(@args.map(&.nullable?(schema))) : true
       else
         true
       end
@@ -112,11 +184,12 @@ module Querious
 
     def ==(other : LogicalExpr) : Bool
       other.is_a?(WindowExpr) && @func == other.func && @args == other.args &&
-        @partition_by == other.partition_by && @order_by == other.order_by && @frame == other.frame
+        @partition_by == other.partition_by && @order_by == other.order_by &&
+        @frame == other.frame && @udwf.try(&.name) == other.udwf.try(&.name)
     end
 
     def to_s(io : IO) : Nil
-      io << @func.sql_name << '('
+      io << (@udwf.try(&.name) || @func.sql_name) << '('
       if @func.count_all?
         io << '*'
       else

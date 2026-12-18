@@ -54,7 +54,7 @@ module Querious
 
     def evaluate(batch : Columnar::RecordBatch, pool : Columnar::MemoryPool) : Columnar::ColumnArray
       if @value.data_type.kind.null?
-        return SchemaEvolution::NullColumnArray.new(batch.row_count)
+        return Columnar::NullColumnArray.new(batch.row_count)
       end
       @value.to_constant_array(batch.row_count, pool)
     end
@@ -81,6 +81,9 @@ module Querious
     def evaluate(batch : Columnar::RecordBatch, pool : Columnar::MemoryPool) : Columnar::ColumnArray
       val = @expr.evaluate(batch, pool)
       begin
+        if val.is_a?(Columnar::NullColumnArray)
+          return ScalarValue.null(Columnar::DataType.boolean).to_array(val.length, pool)
+        end
         dense = materialize_if_constant(val, pool)
         begin
           Columnar::Kernels.not_bool(dense.as(Columnar::BooleanArray), pool)
@@ -137,6 +140,8 @@ module Querious
       strict : Bool,
     ) : Columnar::ColumnArray
       case arr
+      when Columnar::NullColumnArray
+        ScalarValue.null(target).to_array(arr.length, pool)
       when Columnar::Int32Array
         cast_from_primitive(arr, target, pool, strict)
       when Columnar::Int64Array
@@ -159,10 +164,210 @@ module Querious
         cast_from_primitive(arr, target, pool, strict)
       when Columnar::Utf8ViewArray
         cast_from_utf8(arr, target, pool, strict)
+      when Columnar::BinaryViewArray
+        cast_from_binary(arr, target, pool, strict)
       when Columnar::BooleanArray
         cast_from_boolean(arr, target, pool, strict)
+      when Columnar::Decimal128Array
+        cast_from_decimal128(arr, target, pool, strict)
+      when Columnar::IntervalArray
+        cast_from_interval(arr, target, pool, strict)
+      when Columnar::DictionaryArray
+        if target.kind.utf8_view? && arr.data_type.dict_value_type.kind.utf8_view?
+          arr.decode_utf8(pool)
+        else
+          raise UnsupportedError.new("PhysicalCast from #{arr.data_type} to #{target} not supported yet")
+        end
       else
         raise UnsupportedError.new("PhysicalCast from #{arr.data_type} to #{target} not supported yet")
+      end
+    end
+
+    private def cast_from_binary(
+      arr : Columnar::BinaryViewArray,
+      target : Columnar::DataType,
+      pool : Columnar::MemoryPool,
+      strict : Bool,
+    ) : Columnar::ColumnArray
+      case target.kind
+      when .utf8_view?
+        len = arr.length
+        builder = Columnar::Utf8ViewArrayBuilder.new(len, pool: pool)
+        begin
+          len.times do |i|
+            if arr.null?(i)
+              builder.append_null
+            else
+              builder.append_bytes(arr.raw_bytes(i))
+            end
+          end
+          builder.finish
+        rescue ex
+          builder.release
+          raise ex
+        end
+      else
+        raise UnsupportedError.new("PhysicalCast from BinaryView to #{target} not supported yet")
+      end
+    end
+
+    private def cast_from_interval(
+      arr : Columnar::IntervalArray,
+      target : Columnar::DataType,
+      pool : Columnar::MemoryPool,
+      strict : Bool,
+    ) : Columnar::ColumnArray
+      case target.kind
+      when .utf8_view?
+        len = arr.length
+        builder = Columnar::Utf8ViewArrayBuilder.new(len, pool: pool)
+        begin
+          len.times do |i|
+            if v = arr[i]
+              builder.append(v.to_s)
+            else
+              builder.append_null
+            end
+          end
+          builder.finish
+        rescue ex
+          builder.release
+          raise ex
+        end
+      else
+        raise UnsupportedError.new("PhysicalCast from #{arr.data_type} to #{target} not supported yet")
+      end
+    end
+
+    private def cast_from_decimal128(
+      arr : Columnar::Decimal128Array,
+      target : Columnar::DataType,
+      pool : Columnar::MemoryPool,
+      strict : Bool,
+    ) : Columnar::ColumnArray
+      len = arr.length
+      src_scale = arr.scale.to_i32
+      ptr = arr.values_ptr
+      valid = arr.validity
+
+      case target.kind
+      when .decimal128?
+        dst_p = target.decimal_precision.to_i32
+        dst_s = target.decimal_scale.to_i32
+        max_mag = Columnar::Decimal128Array::POW10_U128[dst_p]
+        builder = Columnar::Decimal128ArrayBuilder.new(target, len, pool: pool)
+        begin
+          len.times do |i|
+            if valid && valid.null?(i)
+              builder.append_null
+            else
+              rescaled = PhysicalCast.rescale_decimal128(ptr[i], src_scale, dst_s, max_mag)
+              if rescaled
+                builder.append(rescaled)
+              elsif !strict
+                builder.append_null
+              else
+                raise CastError.new("Decimal128 overflow casting row #{i} from #{arr.data_type} to #{target}")
+              end
+            end
+          end
+          builder.finish
+        rescue ex
+          builder.release
+          raise ex
+        end
+      when .float64?
+        divisor = 10.0 ** src_scale
+        builder = Columnar::PrimitiveArrayBuilder(Float64).new(len, pool: pool)
+        begin
+          len.times do |i|
+            if valid && valid.null?(i)
+              builder.append_null
+            else
+              builder.append(ptr[i].to_f64 / divisor)
+            end
+          end
+          builder.finish
+        rescue ex
+          builder.release
+          raise ex
+        end
+      when .float32?
+        divisor = 10.0 ** src_scale
+        builder = Columnar::PrimitiveArrayBuilder(Float32).new(len, pool: pool)
+        begin
+          len.times do |i|
+            if valid && valid.null?(i)
+              builder.append_null
+            else
+              builder.append((ptr[i].to_f64 / divisor).to_f32)
+            end
+          end
+          builder.finish
+        rescue ex
+          builder.release
+          raise ex
+        end
+      when .int64?
+        cast_decimal128_to_int(arr, Int64, target, pool, strict)
+      when .int32?
+        cast_decimal128_to_int(arr, Int32, target, pool, strict)
+      when .int16?
+        cast_decimal128_to_int(arr, Int16, target, pool, strict)
+      when .int8?
+        cast_decimal128_to_int(arr, Int8, target, pool, strict)
+      when .utf8_view?
+        builder = Columnar::Utf8ViewArrayBuilder.new(len, pool: pool)
+        begin
+          len.times do |i|
+            if valid && valid.null?(i)
+              builder.append_null
+            else
+              builder.append(Columnar::Decimal128Array.format_i128(ptr[i], src_scale))
+            end
+          end
+          builder.finish
+        rescue ex
+          builder.release
+          raise ex
+        end
+      else
+        raise UnsupportedError.new("PhysicalCast from #{arr.data_type} to #{target} not supported yet")
+      end
+    end
+
+    private def cast_decimal128_to_int(
+      arr : Columnar::Decimal128Array,
+      type : T.class,
+      target : Columnar::DataType,
+      pool : Columnar::MemoryPool,
+      strict : Bool,
+    ) : Columnar::PrimitiveArray(T) forall T
+      len = arr.length
+      sc = arr.scale.to_i32
+      ptr = arr.values_ptr
+      valid = arr.validity
+      builder = Columnar::PrimitiveArrayBuilder(T).new(len, pool: pool, data_type: target)
+      begin
+        len.times do |i|
+          if valid && valid.null?(i)
+            builder.append_null
+          else
+            raw = ptr[i]
+            scaled = sc > 0 ? raw.tdiv(Columnar::Decimal128Array::POW10_U128[sc].to_i128!) : (sc < 0 ? raw * Columnar::Decimal128Array::POW10_U128[-sc].to_i128! : raw)
+            if scaled >= T::MIN && scaled <= T::MAX
+              builder.append(T.new(scaled))
+            elsif !strict
+              builder.append_null
+            else
+              raise CastError.new("Decimal128 value #{raw} overflows #{target}")
+            end
+          end
+        end
+        builder.finish
+      rescue ex
+        builder.release
+        raise ex
       end
     end
 
@@ -272,9 +477,72 @@ module Querious
           vb.release
           raise ex
         end
+      when .date32?
+        parse_utf8_int(arr, Int32, target, pool, strict) { |s| PhysicalCast.parse_date32_str(s) }
       when .timestamp?
         unit = target.time_unit || Columnar::TimeUnit::Nanosecond
         parse_utf8_int(arr, Int64, target, pool, strict) { |s| PhysicalCast.parse_timestamp_str(s, unit) }
+      when .decimal128?
+        dst_p = target.decimal_precision.to_i32
+        dst_s = target.decimal_scale.to_i32
+        builder = Columnar::Decimal128ArrayBuilder.new(target, len, pool: pool)
+        begin
+          len.times do |i|
+            if arr.null?(i)
+              builder.append_null
+            else
+              s = String.new(arr.raw_bytes(i)).strip
+              begin
+                builder.append(Columnar::Decimal128Array.parse(s, dst_p, dst_s))
+              rescue ex : CastError | ArgumentError
+                raise CastError.new("Cannot cast #{s.inspect} to #{target}: #{ex.message}") if strict
+                builder.append_null
+              end
+            end
+          end
+          builder.finish
+        rescue ex
+          builder.release
+          raise ex
+        end
+      when .binary_view?
+        builder = Columnar::BinaryViewArrayBuilder.new(len, pool: pool)
+        begin
+          len.times do |i|
+            if arr.null?(i)
+              builder.append_null
+            else
+              builder.append(arr.raw_bytes(i))
+            end
+          end
+          builder.finish
+        rescue ex
+          builder.release
+          raise ex
+        end
+      when .interval?
+        unit = target.interval_unit || Columnar::IntervalUnit::MonthDayNano
+        builder = Columnar::IntervalArrayBuilder.new(unit, len, pool: pool)
+        begin
+          len.times do |i|
+            if arr.null?(i)
+              builder.append_null
+            else
+              s = String.new(arr.raw_bytes(i)).strip
+              if iv = PhysicalCast.parse_interval_str(s)
+                builder.append(iv)
+              elsif strict
+                raise CastError.new("Cannot cast #{s.inspect} to #{target}")
+              else
+                builder.append_null
+              end
+            end
+          end
+          builder.finish
+        rescue ex
+          builder.release
+          raise ex
+        end
       else
         raise UnsupportedError.new("PhysicalCast from Utf8View to #{target} not supported yet")
       end
@@ -350,6 +618,108 @@ module Querious
       end
     end
 
+    def self.parse_date32_str(s : String) : Int32?
+      if days = s.to_i32?
+        return days
+      end
+      t : Time? = nil
+      ["%Y-%m-%d", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"].each do |fmt|
+        begin
+          t = Time.parse_utc(s, fmt)
+          break
+        rescue Time::Format::Error
+        end
+      end
+      unless t
+        begin
+          t = Time.parse_rfc3339(s)
+        rescue Time::Format::Error
+          begin
+            t = Time.parse_iso8601(s)
+          rescue Time::Format::Error
+          end
+        end
+      end
+      return nil unless t
+      (t.to_unix // 86_400_i64).to_i32
+    end
+
+    def self.format_date32(days : Int32) : String
+      Time.unix(days.to_i64 * 86_400_i64).to_s("%Y-%m-%d")
+    end
+
+    def self.parse_interval_str(s : String) : Columnar::IntervalMonthDayNano?
+      parts = s.strip.split(/\s+/)
+      return nil if parts.empty? || parts.size.odd?
+      months = 0_i32
+      days = 0_i32
+      nanos = 0_i64
+      i = 0
+      while i < parts.size
+        amount = parts[i].to_i64?
+        return nil unless amount
+        case parts[i + 1].upcase
+        when "Y", "YR", "YRS", "YEAR", "YEARS"        then months += (amount * 12_i64).to_i32
+        when "MON", "MONS", "MONTH", "MONTHS"         then months += amount.to_i32
+        when "W", "WK", "WKS", "WEEK", "WEEKS"        then days += (amount * 7_i64).to_i32
+        when "D", "DAY", "DAYS"                       then days += amount.to_i32
+        when "H", "HR", "HRS", "HOUR", "HOURS"        then nanos += amount * 3_600_000_000_000_i64
+        when "M", "MIN", "MINS", "MINUTE", "MINUTES"  then nanos += amount * 60_000_000_000_i64
+        when "S", "SEC", "SECS", "SECOND", "SECONDS"  then nanos += amount * 1_000_000_000_i64
+        when "MS", "MSEC", "MILLISECOND", "MILLISECONDS"
+          nanos += amount * 1_000_000_i64
+        when "US", "USEC", "MICROSECOND", "MICROSECONDS"
+          nanos += amount * 1_000_i64
+        when "NS", "NSEC", "NANOSECOND", "NANOSECONDS"
+          nanos += amount
+        else
+          return nil
+        end
+        i += 2
+      end
+      Columnar::IntervalMonthDayNano.new(months, days, nanos)
+    end
+
+    def self.time_unit_tps(unit : Columnar::TimeUnit) : Int64
+      case unit
+      when .second?      then 1_i64
+      when .millisecond? then 1_000_i64
+      when .microsecond? then 1_000_000_i64
+      else                    1_000_000_000_i64
+      end
+    end
+
+    def self.rescale_time_unit(val : Int64, src_unit : Columnar::TimeUnit, dst_unit : Columnar::TimeUnit) : Int64?
+      return val if src_unit == dst_unit
+      src_tps = time_unit_tps(src_unit)
+      dst_tps = time_unit_tps(dst_unit)
+      if dst_tps > src_tps
+        factor = dst_tps.tdiv(src_tps)
+        return nil if val > Int64::MAX.tdiv(factor) || val < Int64::MIN.tdiv(factor)
+        val * factor
+      else
+        factor = src_tps.tdiv(dst_tps)
+        val.tdiv(factor)
+      end
+    end
+
+    def self.rescale_decimal128(val : Int128, src_scale : Int32, dst_scale : Int32, max_mag : UInt128) : Int128?
+      neg = val < 0
+      mag = neg ? (0_u128 &- val.to_u128!) : val.to_u128!
+      diff = dst_scale - src_scale
+      if diff > 0
+        return nil if diff > 38
+        factor = Columnar::Decimal128Array::POW10_U128[diff]
+        return nil if mag > (max_mag - 1_u128) // factor
+        mag = mag * factor
+      elsif diff < 0
+        shift = -diff
+        mag = shift > 38 ? 0_u128 : (mag // Columnar::Decimal128Array::POW10_U128[shift])
+      end
+      return nil if mag >= max_mag
+      neg ? (0_u128 &- mag).to_i128! : mag.to_i128!
+    end
+
     def self.cast_utf8_scalar(sv : ScalarValue, target : Columnar::DataType, strict : Bool) : ScalarValue
       return ScalarValue.null(target) if sv.null?
       s = sv.value.as(String).strip
@@ -365,10 +735,26 @@ module Querious
       when .float32? then wrap_parsed(s.to_f32?, s, target, strict)
       when .float64? then wrap_parsed(s.to_f64?, s, target, strict)
       when .boolean? then wrap_parsed(parse_bool_str(s.downcase), s, target, strict)
+      when .date32?
+        if v = parse_date32_str(s)
+          ScalarValue.date32(v)
+        elsif !strict
+          ScalarValue.null(target)
+        else
+          raise CastError.new("Cannot cast #{s.inspect} to #{target}")
+        end
       when .timestamp?
         unit = target.time_unit || Columnar::TimeUnit::Nanosecond
         if v = parse_timestamp_str(s, unit)
           ScalarValue.new(target, v)
+        elsif !strict
+          ScalarValue.null(target)
+        else
+          raise CastError.new("Cannot cast #{s.inspect} to #{target}")
+        end
+      when .interval?
+        if iv = parse_interval_str(s)
+          ScalarValue.interval(iv, target.interval_unit || Columnar::IntervalUnit::MonthDayNano)
         elsif !strict
           ScalarValue.null(target)
         else
@@ -395,10 +781,105 @@ module Querious
       pool : Columnar::MemoryPool,
       strict : Bool,
     ) : Columnar::ColumnArray forall S
+      src_dt = arr.data_type
+      len = arr.length
+      ptr = arr.values_ptr
+      valid = arr.validity
+
+      # Timestamp(src_u) -> Timestamp(dst_u) or Duration(src_u) -> Duration(dst_u) rescaling
+      {% if S == Int64 %}
+        if (src_dt.kind.timestamp? && target.kind.timestamp?) || (src_dt.kind.duration? && target.kind.duration?)
+          src_u = src_dt.time_unit || Columnar::TimeUnit::Nanosecond
+          dst_u = target.time_unit || Columnar::TimeUnit::Nanosecond
+          builder = Columnar::PrimitiveArrayBuilder(Int64).new(len, pool: pool, data_type: target)
+          begin
+            len.times do |i|
+              if valid && valid.null?(i)
+                builder.append_null
+              else
+                rescaled = PhysicalCast.rescale_time_unit(ptr[i], src_u, dst_u)
+                if rescaled
+                  builder.append(rescaled)
+                elsif !strict
+                  builder.append_null
+                else
+                  raise CastError.new("Timestamp/Duration overflow casting #{ptr[i]} from #{src_dt} to #{target}")
+                end
+              end
+            end
+            return builder.finish
+          rescue ex
+            builder.release
+            raise ex
+          end
+        end
+
+        # Timestamp(src_u) -> Date32 (floor division by ticks per day)
+        if src_dt.kind.timestamp? && target.kind.date32?
+          src_u = src_dt.time_unit || Columnar::TimeUnit::Nanosecond
+          ticks_per_day = 86_400_i64 * PhysicalCast.time_unit_tps(src_u)
+          builder = Columnar::PrimitiveArrayBuilder(Int32).new(len, pool: pool, data_type: target)
+          begin
+            len.times do |i|
+              if valid && valid.null?(i)
+                builder.append_null
+              else
+                days = ptr[i] // ticks_per_day
+                if days >= Int32::MIN && days <= Int32::MAX
+                  builder.append(days.to_i32)
+                elsif !strict
+                  builder.append_null
+                else
+                  raise CastError.new("Timestamp #{ptr[i]} out of Date32 range")
+                end
+              end
+            end
+            return builder.finish
+          rescue ex
+            builder.release
+            raise ex
+          end
+        end
+      {% end %}
+
+      # Date32 -> Timestamp(dst_u)
+      {% if S == Int32 %}
+        if src_dt.kind.date32? && target.kind.timestamp?
+          dst_u = target.time_unit || Columnar::TimeUnit::Nanosecond
+          mult = 86_400_i64 * PhysicalCast.time_unit_tps(dst_u)
+          builder = Columnar::PrimitiveArrayBuilder(Int64).new(len, pool: pool, data_type: target)
+          begin
+            len.times do |i|
+              if valid && valid.null?(i)
+                builder.append_null
+              else
+                days = ptr[i].to_i64
+                if days > Int64::MAX.tdiv(mult) || days < Int64::MIN.tdiv(mult)
+                  if strict
+                    raise CastError.new("Date32 overflow casting #{days} to #{target}")
+                  else
+                    builder.append_null
+                  end
+                else
+                  builder.append(days * mult)
+                end
+              end
+            end
+            return builder.finish
+          rescue ex
+            builder.release
+            raise ex
+          end
+        end
+      {% end %}
+
       case target.kind
       when .int8?    then Columnar::Kernels.cast_numeric(arr, Int8, pool, strict)
       when .int16?   then Columnar::Kernels.cast_numeric(arr, Int16, pool, strict)
       when .int32?   then Columnar::Kernels.cast_numeric(arr, Int32, pool, strict)
+      when .date32?
+        casted = Columnar::Kernels.cast_numeric(arr, Int32, pool, strict)
+        Columnar::Int32Array.new(casted.values, casted.length, casted.validity, target)
       when .int64?   then Columnar::Kernels.cast_numeric(arr, Int64, pool, strict)
       when .uint8?   then Columnar::Kernels.cast_numeric(arr, UInt8, pool, strict)
       when .uint16?  then Columnar::Kernels.cast_numeric(arr, UInt16, pool, strict)
@@ -409,17 +890,84 @@ module Querious
       when .timestamp?, .duration?
         casted = Columnar::Kernels.cast_numeric(arr, Int64, pool, strict)
         Columnar::Int64Array.new(casted.values, casted.length, casted.validity, target)
+      when .boolean?
+        words = Columnar::ValidityBitmap.words_for_bits(len)
+        val_buf = Columnar::AlignedBuffer.allocate(words.to_i64 * 8, pool: pool, zero: true)
+        val_ptr = val_buf.data_ptr
+        len.times do |i|
+          next if valid && valid.null?(i)
+          val_ptr[i >> 3] |= (1_u8 << (i & 7)) if ptr[i] != S.zero
+        end
+        Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, len), valid.try(&.retain), len)
+      when .decimal128?
+        dst_p = target.decimal_precision.to_i32
+        dst_s = target.decimal_scale.to_i32
+        max_mag = Columnar::Decimal128Array::POW10_U128[dst_p]
+        builder = Columnar::Decimal128ArrayBuilder.new(target, len, pool: pool)
+        begin
+          len.times do |i|
+            if valid && valid.null?(i)
+              builder.append_null
+            else
+              {% if S == Float32 || S == Float64 %}
+                v = ptr[i].to_f64
+                if v.nan? || v.infinite?
+                  if strict
+                    raise CastError.new("Cannot cast #{v} to #{target}")
+                  else
+                    builder.append_null
+                  end
+                else
+                  scaled = (v * (10.0 ** dst_s)).round
+                  if scaled.abs >= max_mag.to_f64
+                    if strict
+                      raise CastError.new("Float #{v} overflows #{target}")
+                    else
+                      builder.append_null
+                    end
+                  else
+                    builder.append(scaled.to_i128)
+                  end
+                end
+              {% else %}
+                rescaled = PhysicalCast.rescale_decimal128(ptr[i].to_i128, 0, dst_s, max_mag)
+                if rescaled
+                  builder.append(rescaled)
+                elsif !strict
+                  builder.append_null
+                else
+                  raise CastError.new("Integer #{ptr[i]} overflows #{target}")
+                end
+              {% end %}
+            end
+          end
+          builder.finish
+        rescue ex
+          builder.release
+          raise ex
+        end
       when .utf8_view?
-        len = arr.length
-        ptr = arr.values_ptr
-        valid = arr.validity
         builder = Columnar::Utf8ViewArrayBuilder.new(len, pool: pool)
         begin
           len.times do |i|
             if valid && valid.null?(i)
               builder.append_null
             else
-              builder.append(ptr[i].to_s)
+              {% if S == Int32 %}
+                if src_dt.kind.date32?
+                  builder.append(PhysicalCast.format_date32(ptr[i]))
+                else
+                  builder.append(ptr[i].to_s)
+                end
+              {% elsif S == Int64 %}
+                if src_dt.kind.timestamp?
+                  builder.append(PhysicalCast.format_timestamp(ptr[i], src_dt.time_unit || Columnar::TimeUnit::Nanosecond))
+                else
+                  builder.append(ptr[i].to_s)
+                end
+              {% else %}
+                builder.append(ptr[i].to_s)
+              {% end %}
             end
           end
           builder.finish
@@ -429,6 +977,28 @@ module Querious
         end
       else
         raise UnsupportedError.new("PhysicalCast from #{arr.data_type} to #{target} not supported yet")
+      end
+    end
+
+    def self.format_timestamp(raw : Int64, unit : Columnar::TimeUnit) : String
+      tps = time_unit_tps(unit)
+      secs = raw // tps
+      sub = raw - secs * tps
+      if sub < 0
+        secs -= 1
+        sub += tps
+      end
+      nanos = case unit
+              when .second?      then 0
+              when .millisecond? then (sub * 1_000_000_i64).to_i32
+              when .microsecond? then (sub * 1_000_i64).to_i32
+              else                    sub.to_i32
+              end
+      t = Time.unix(secs) + Time::Span.new(nanoseconds: nanos)
+      if nanos == 0
+        t.to_s("%Y-%m-%d %H:%M:%S")
+      else
+        t.to_s("%Y-%m-%d %H:%M:%S.%9N").rstrip('0').rstrip('.')
       end
     end
   end
@@ -562,11 +1132,18 @@ module Querious
           sv = scalar.value.as?(String)
           return nil unless sv && op.comparison?
           Columnar::Kernels.compare_utf8_scalar(arr, sv, to_cmp_op(op), pool)
+        when Columnar::BinaryViewArray
+          sv = scalar.value.as?(Bytes)
+          return nil unless sv && op.comparison?
+          Columnar::Kernels.compare_binary_scalar(arr, sv, to_cmp_op(op), pool)
         when Columnar::BooleanArray
           sv = scalar.value.as?(Bool)
-          return nil unless !sv.nil? && (op.eq? || op.neq?)
-          keep_same = (op.eq? && sv) || (op.neq? && !sv)
-          keep_same ? arr.retain : Columnar::Kernels.not_bool(arr, pool)
+          return nil unless !sv.nil? && op.comparison?
+          Columnar::Kernels.compare_scalar(arr, sv, to_cmp_op(op), pool)
+        when Columnar::Decimal128Array
+          sv = scalar.value.as?(Int128)
+          return nil unless sv && op.comparison? && scalar.data_type.decimal128? && scalar.data_type.decimal_scale == arr.scale
+          Columnar::Kernels.compare_scalar(arr, sv, to_cmp_op(op), pool)
         else
           nil
         end
@@ -599,9 +1176,51 @@ module Querious
       pool : Columnar::MemoryPool,
     ) : Columnar::ColumnArray
       if op.logical?
-        lb = l.as(Columnar::BooleanArray)
-        rb = r.as(Columnar::BooleanArray)
-        return op.and? ? Columnar::Kernels.and_kleene(lb, rb, pool) : Columnar::Kernels.or_kleene(lb, rb, pool)
+        lb_owned = false
+        rb_owned = false
+        lb = if l.is_a?(Columnar::NullColumnArray)
+               lb_owned = true
+               ScalarValue.null(Columnar::DataType.boolean).to_array(l.length, pool).as(Columnar::BooleanArray)
+             else
+               l.as(Columnar::BooleanArray)
+             end
+        begin
+          rb = if r.is_a?(Columnar::NullColumnArray)
+                 rb_owned = true
+                 ScalarValue.null(Columnar::DataType.boolean).to_array(r.length, pool).as(Columnar::BooleanArray)
+               else
+                 r.as(Columnar::BooleanArray)
+               end
+          begin
+            return op.and? ? Columnar::Kernels.and_kleene(lb, rb, pool) : Columnar::Kernels.or_kleene(lb, rb, pool)
+          ensure
+            rb.release if rb_owned
+          end
+        ensure
+          lb.release if lb_owned
+        end
+      end
+
+      # SQL NULL propagation when either operand is a NullColumnArray (`col = NULL`, `col + NULL`)
+      if l.is_a?(Columnar::NullColumnArray) || r.is_a?(Columnar::NullColumnArray)
+        return ScalarValue.null(@data_type).to_array(l.length, pool)
+      end
+
+      # Temporal +/- Interval arithmetic
+      if (op.add? || op.sub?) && r.is_a?(Columnar::IntervalArray)
+        if l.data_type.kind.timestamp? && l.is_a?(Columnar::Int64Array)
+          return eval_timestamp_interval(l, r, op.sub?, pool)
+        elsif l.data_type.kind.date32? && l.is_a?(Columnar::Int32Array)
+          return eval_date32_interval(l, r, op.sub?, pool)
+        elsif l.is_a?(Columnar::IntervalArray)
+          return eval_interval_interval(l, r, op, pool)
+        end
+      elsif op.add? && l.is_a?(Columnar::IntervalArray)
+        if r.data_type.kind.timestamp? && r.is_a?(Columnar::Int64Array)
+          return eval_timestamp_interval(r, l, false, pool)
+        elsif r.data_type.kind.date32? && r.is_a?(Columnar::Int32Array)
+          return eval_date32_interval(r, l, false, pool)
+        end
       end
 
       case l
@@ -625,46 +1244,191 @@ module Querious
         eval_prim_pair(l, r.as(Columnar::Float64Array), op, pool)
       when Columnar::Float32Array
         eval_prim_pair(l, r.as(Columnar::Float32Array), op, pool)
+      when Columnar::BooleanArray
+        raise UnsupportedError.new("Binary op #{op} not supported for Boolean") unless op.comparison?
+        Columnar::Kernels.compare(l, r.as(Columnar::BooleanArray), to_cmp_op(op), pool)
       when Columnar::Utf8ViewArray
-        eval_utf8_pair(l, r.as(Columnar::Utf8ViewArray), op, pool)
+        raise UnsupportedError.new("Binary op #{op} not supported for Utf8View") unless op.comparison?
+        Columnar::Kernels.compare(l, r.as(Columnar::Utf8ViewArray), to_cmp_op(op), pool)
+      when Columnar::BinaryViewArray
+        raise UnsupportedError.new("Binary op #{op} not supported for BinaryView") unless op.comparison?
+        Columnar::Kernels.compare(l, r.as(Columnar::BinaryViewArray), to_cmp_op(op), pool)
+      when Columnar::Decimal128Array
+        eval_decimal128_pair(l, r.as(Columnar::Decimal128Array), op, pool)
+      when Columnar::IntervalArray
+        eval_interval_interval(l, r.as(Columnar::IntervalArray), op, pool)
       else
         raise UnsupportedError.new("Binary op #{op} not supported for #{l.data_type} and #{r.data_type}")
       end
     end
 
-    private def eval_utf8_pair(
-      l : Columnar::Utf8ViewArray,
-      r : Columnar::Utf8ViewArray,
+    private def eval_decimal128_pair(
+      l : Columnar::Decimal128Array,
+      r : Columnar::Decimal128Array,
       op : BinaryOp,
       pool : Columnar::MemoryPool,
     ) : Columnar::ColumnArray
-      raise UnsupportedError.new("Binary op #{op} not supported for Utf8View") unless op.comparison?
-      len = l.length
-      words = Columnar::ValidityBitmap.words_for_bits(len)
-      val_buf = Columnar::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
-      val_ptr = val_buf.data_ptr
-      out_valid = Columnar::ValidityBitmap.combine(l.validity, r.validity, pool)
+      case op
+      when .add? then Columnar::Kernels.add(l, r, pool)
+      when .sub? then Columnar::Kernels.sub(l, r, pool)
+      when .mul? then Columnar::Kernels.mul(l, r, pool)
+      when .div? then Columnar::Kernels.div(l, r, pool)
+      when .eq?, .neq?, .lt?, .lte?, .gt?, .gte?
+        Columnar::Kernels.compare(l, r, to_cmp_op(op), pool)
+      else
+        raise UnsupportedError.new("Unsupported Decimal128 binary op #{op}")
+      end
+    end
+
+    private def eval_timestamp_interval(
+      ts_arr : Columnar::Int64Array,
+      iv_arr : Columnar::IntervalArray,
+      subtract : Bool,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::Int64Array
+      len = ts_arr.length
+      dt = ts_arr.data_type
+      unit = dt.time_unit || Columnar::TimeUnit::Nanosecond
+      out_valid = Columnar::ValidityBitmap.combine(ts_arr.validity, iv_arr.validity, pool)
+      out_buf = begin
+        Columnar::AlignedBuffer.allocate(len.to_i64 * sizeof(Int64), pool: pool, zero: true)
+      rescue ex
+        out_valid.try(&.release)
+        raise ex
+      end
+      out_ptr = out_buf.as_ptr(Int64)
+      ts_ptr = ts_arr.values_ptr
       len.times do |i|
         next if out_valid && out_valid.null?(i)
-        a = l.raw_bytes(i)
-        b = r.raw_bytes(i)
-        matched = case op
-                  when .eq?  then a == b
-                  when .neq? then a != b
-                  else
-                    min_len = Math.min(a.size, b.size)
-                    cmp = min_len > 0 ? Columnar::AlignedLibC.memcmp(a.to_unsafe.as(Void*), b.to_unsafe.as(Void*), min_len.to_u64) : 0
-                    cmp = a.size <=> b.size if cmp == 0
-                    case op
+        if iv = iv_arr[i]
+          out_ptr[i] = PhysicalBinary.shift_timestamp(ts_ptr[i], unit, iv, subtract)
+        end
+      end
+      Columnar::Int64Array.new(out_buf, len, out_valid, dt)
+    end
+
+    private def eval_date32_interval(
+      d_arr : Columnar::Int32Array,
+      iv_arr : Columnar::IntervalArray,
+      subtract : Bool,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::Int32Array
+      len = d_arr.length
+      dt = d_arr.data_type
+      out_valid = Columnar::ValidityBitmap.combine(d_arr.validity, iv_arr.validity, pool)
+      out_buf = begin
+        Columnar::AlignedBuffer.allocate(len.to_i64 * sizeof(Int32), pool: pool, zero: true)
+      rescue ex
+        out_valid.try(&.release)
+        raise ex
+      end
+      out_ptr = out_buf.as_ptr(Int32)
+      d_ptr = d_arr.values_ptr
+      len.times do |i|
+        next if out_valid && out_valid.null?(i)
+        if iv = iv_arr[i]
+          out_ptr[i] = PhysicalBinary.shift_date32(d_ptr[i], iv, subtract)
+        end
+      end
+      Columnar::Int32Array.new(out_buf, len, out_valid, dt)
+    end
+
+    private def eval_interval_interval(
+      l : Columnar::IntervalArray,
+      r : Columnar::IntervalArray,
+      op : BinaryOp,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::ColumnArray
+      len = l.length
+      if op.add? || op.sub?
+        builder = Columnar::IntervalArrayBuilder.new(Columnar::IntervalUnit::MonthDayNano, len, pool: pool)
+        begin
+          len.times do |i|
+            lv = l[i]
+            rv = r[i]
+            if lv.nil? || rv.nil?
+              builder.append_null
+            else
+              builder.append(op.add? ? (lv + rv) : (lv - rv))
+            end
+          end
+          builder.finish
+        rescue ex
+          builder.release
+          raise ex
+        end
+      elsif op.comparison?
+        words = Columnar::ValidityBitmap.words_for_bits(len)
+        val_buf = Columnar::AlignedBuffer.allocate(words.to_i64 * 8, pool: pool, zero: true)
+        val_ptr = val_buf.data_ptr
+        out_valid = Columnar::ValidityBitmap.combine(l.validity, r.validity, pool)
+        len.times do |i|
+          next if out_valid && out_valid.null?(i)
+          lv = l[i].not_nil!
+          rv = r[i].not_nil!
+          cmp = lv <=> rv
+          matched = case op
+                    when .eq?  then cmp == 0
+                    when .neq? then cmp != 0
                     when .lt?  then cmp < 0
                     when .lte? then cmp <= 0
                     when .gt?  then cmp > 0
                     else            cmp >= 0
                     end
-                  end
-        val_ptr[i >> 3] |= (1_u8 << (i & 7)) if matched
+          val_ptr[i >> 3] |= (1_u8 << (i & 7)) if matched
+        end
+        Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, len), out_valid, len)
+      else
+        raise UnsupportedError.new("Binary op #{op} not supported for Interval")
       end
-      Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, len), out_valid, len)
+    end
+
+    def self.shift_calendar_months(year : Int32, month : Int32, day : Int32, delta_months : Int32) : {Int32, Int32, Int32}
+      total = (year - 1) * 12 + (month - 1) + delta_months
+      new_year = total // 12 + 1
+      new_month = total % 12 + 1
+      max_day = Time.days_in_month(new_year, new_month)
+      {new_year, new_month, Math.min(day, max_day)}
+    end
+
+    def self.shift_date32(days : Int32, iv : Columnar::IntervalMonthDayNano, subtract : Bool) : Int32
+      months = subtract ? -iv.months : iv.months
+      extra_days = (subtract ? -iv.days : iv.days).to_i64 +
+                   (subtract ? -iv.nanoseconds : iv.nanoseconds).tdiv(86_400_000_000_000_i64)
+      if months == 0
+        return (days.to_i64 + extra_days).to_i32
+      end
+      t = Time.unix(days.to_i64 * 86_400_i64)
+      ny, nm, nd = shift_calendar_months(t.year, t.month, t.day, months)
+      shifted = Time.utc(ny, nm, nd)
+      ((shifted.to_unix // 86_400_i64) + extra_days).to_i32
+    end
+
+    def self.shift_timestamp(ts : Int64, unit : Columnar::TimeUnit, iv : Columnar::IntervalMonthDayNano, subtract : Bool) : Int64
+      months = subtract ? -iv.months : iv.months
+      days = (subtract ? -iv.days : iv.days).to_i64
+      nanos = subtract ? -iv.nanoseconds : iv.nanoseconds
+      tps = PhysicalCast.time_unit_tps(unit)
+
+      base_ts = ts
+      if months != 0
+        # Split ts into whole seconds + subsecond remainder (floor-normalized)
+        secs = base_ts // tps
+        rem = base_ts - secs * tps
+        t = Time.unix(secs)
+        ny, nm, nd = shift_calendar_months(t.year, t.month, t.day, months)
+        shifted = Time.utc(ny, nm, nd, t.hour, t.minute, t.second)
+        base_ts = shifted.to_unix * tps + rem
+      end
+
+      day_ticks = days * 86_400_i64 * tps
+      nano_ticks = case unit
+                   when .second?      then nanos.tdiv(1_000_000_000_i64)
+                   when .millisecond? then nanos.tdiv(1_000_000_i64)
+                   when .microsecond? then nanos.tdiv(1_000_i64)
+                   else                    nanos
+                   end
+      base_ts &+ day_ticks &+ nano_ticks
     end
 
     private def eval_prim_pair(
@@ -735,6 +1499,54 @@ module Querious
     end
 
     def evaluate(batch : Columnar::RecordBatch, pool : Columnar::MemoryPool) : Columnar::ColumnArray
+      if @args.empty?
+        rc = batch.row_count
+        if @udf.volatile?
+          if rc == 0
+            res = @udf.invoke([] of Columnar::ColumnArray, pool)
+            begin
+              return res.slice(0, 0)
+            ensure
+              res.release
+            end
+          elsif rc == 1
+            return @udf.invoke([] of Columnar::ColumnArray, pool)
+          else
+            parts = Array(Columnar::ColumnArray).new(rc)
+            begin
+              rc.times do
+                r = @udf.invoke([] of Columnar::ColumnArray, pool)
+                if r.length == 1
+                  parts << r
+                else
+                  begin
+                    parts << r.slice(0, 1)
+                  ensure
+                    r.release
+                  end
+                end
+              end
+              return Columnar::Kernels.concat_arrays(parts, pool)
+            ensure
+              parts.each(&.release)
+            end
+          end
+        else
+          res = @udf.invoke([] of Columnar::ColumnArray, pool)
+          if res.length == 1 && rc != 1
+            if rc == 0
+              begin
+                return res.slice(0, 0)
+              ensure
+                res.release
+              end
+            end
+            return Columnar::ConstantArray.new(res, rc)
+          end
+          return res
+        end
+      end
+
       evaluated = Array(Columnar::ColumnArray).new(@args.size)
       begin
         @args.each do |arg|
@@ -886,10 +1698,131 @@ module Querious
         select_boolean(conds, vals, else_arr, len, pool)
       when .utf8_view?
         select_utf8(conds, vals, else_arr, len, pool)
+      when .binary_view?
+        select_binary(conds, vals, else_arr, len, pool)
+      when .decimal128?
+        select_decimal128(conds, vals, else_arr, len, pool)
+      when .interval?
+        select_interval(conds, vals, else_arr, len, pool)
       when .null?
-        SchemaEvolution::NullColumnArray.new(len)
+        Columnar::NullColumnArray.new(len)
       else
         raise UnsupportedError.new("CASE not implemented for #{@data_type}")
+      end
+    end
+
+    private def select_binary(
+      conds : Array(Columnar::BooleanArray),
+      vals : Array(Columnar::ColumnArray),
+      else_arr : Columnar::ColumnArray?,
+      len : Int32,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::BinaryViewArray
+      builder = Columnar::BinaryViewArrayBuilder.new(len, pool: pool)
+      begin
+        len.times do |r|
+          matched = false
+          conds.each_with_index do |c, b|
+            if c.valid?(r) && c.raw_value(r)
+              src = vals[b]
+              if src.is_a?(Columnar::BinaryViewArray) && src.valid?(r)
+                builder.append(src.raw_bytes(r))
+              else
+                builder.append_null
+              end
+              matched = true
+              break
+            end
+          end
+          unless matched
+            if (te = else_arr) && te.is_a?(Columnar::BinaryViewArray) && te.valid?(r)
+              builder.append(te.raw_bytes(r))
+            else
+              builder.append_null
+            end
+          end
+        end
+        builder.finish
+      rescue ex
+        builder.release
+        raise ex
+      end
+    end
+
+    private def select_decimal128(
+      conds : Array(Columnar::BooleanArray),
+      vals : Array(Columnar::ColumnArray),
+      else_arr : Columnar::ColumnArray?,
+      len : Int32,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::Decimal128Array
+      builder = Columnar::Decimal128ArrayBuilder.new(@data_type, len, pool: pool)
+      begin
+        len.times do |r|
+          matched = false
+          conds.each_with_index do |c, b|
+            if c.valid?(r) && c.raw_value(r)
+              src = vals[b]
+              if src.is_a?(Columnar::Decimal128Array) && src.valid?(r)
+                builder.append(src.raw_value(r))
+              else
+                builder.append_null
+              end
+              matched = true
+              break
+            end
+          end
+          unless matched
+            if (te = else_arr) && te.is_a?(Columnar::Decimal128Array) && te.valid?(r)
+              builder.append(te.raw_value(r))
+            else
+              builder.append_null
+            end
+          end
+        end
+        builder.finish
+      rescue ex
+        builder.release
+        raise ex
+      end
+    end
+
+    private def select_interval(
+      conds : Array(Columnar::BooleanArray),
+      vals : Array(Columnar::ColumnArray),
+      else_arr : Columnar::ColumnArray?,
+      len : Int32,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::IntervalArray
+      unit = @data_type.interval_unit || Columnar::IntervalUnit::MonthDayNano
+      builder = Columnar::IntervalArrayBuilder.new(unit, len, pool: pool)
+      begin
+        len.times do |r|
+          matched = false
+          conds.each_with_index do |c, b|
+            if c.valid?(r) && c.raw_value(r)
+              src = vals[b]
+              if src.is_a?(Columnar::IntervalArray) && (v = src[r])
+                builder.append(v)
+              else
+                builder.append_null
+              end
+              matched = true
+              break
+            end
+          end
+          unless matched
+            if (te = else_arr) && te.is_a?(Columnar::IntervalArray) && (v = te[r])
+              builder.append(v)
+            else
+              builder.append_null
+            end
+          end
+        end
+        builder.finish
+      rescue ex
+        builder.release
+        raise ex
       end
     end
 
@@ -1433,6 +2366,491 @@ module Querious
     end
   end
 
+  # Physical extended binary expression (`%`, `||`, `&`, `|`, `^`, `<<`, `>>`,
+  # `IS DISTINCT FROM`, `IS NOT DISTINCT FROM`).
+  class PhysicalExtendedBinary < PhysicalExpr
+    getter left : PhysicalExpr
+    getter op : ExtendedBinaryOp
+    getter right : PhysicalExpr
+    getter data_type : Columnar::DataType
+    getter? nullable : Bool
+
+    def initialize(
+      @left : PhysicalExpr,
+      @op : ExtendedBinaryOp,
+      @right : PhysicalExpr,
+      @data_type : Columnar::DataType,
+      @nullable : Bool,
+    )
+    end
+
+    def evaluate(batch : Columnar::RecordBatch, pool : Columnar::MemoryPool) : Columnar::ColumnArray
+      l_raw = @left.evaluate(batch, pool)
+      begin
+        r_raw = @right.evaluate(batch, pool)
+        begin
+          if @op.is_distinct_from?
+            return Columnar::Kernels.is_distinct_from(l_raw, r_raw, pool)
+          elsif @op.is_not_distinct_from?
+            return Columnar::Kernels.is_not_distinct_from(l_raw, r_raw, pool)
+          end
+
+          l = Querious.materialize_if_constant(l_raw, pool)
+          begin
+            r = Querious.materialize_if_constant(r_raw, pool)
+            begin
+              eval_op(l, r, pool)
+            ensure
+              r.release unless r.same?(r_raw)
+            end
+          ensure
+            l.release unless l.same?(l_raw)
+          end
+        ensure
+          r_raw.release
+        end
+      ensure
+        l_raw.release
+      end
+    end
+
+    def to_s(io : IO) : Nil
+      io << '(' << @left << ' ' << @op.symbol << ' ' << @right << ')'
+    end
+
+    private def eval_op(l : Columnar::ColumnArray, r : Columnar::ColumnArray, pool : Columnar::MemoryPool) : Columnar::ColumnArray
+      if l.is_a?(Columnar::NullColumnArray) || r.is_a?(Columnar::NullColumnArray)
+        return ScalarValue.null(@data_type).to_array(l.length, pool)
+      end
+
+      case @op
+      when .concat?
+        if l.is_a?(Columnar::ListArray) && r.is_a?(Columnar::ListArray)
+          return eval_list_concat(l, r, pool)
+        end
+        eval_string_concat(l, r, pool)
+      when .mod?
+        eval_mod(l, r, pool)
+      when .bit_and?, .bit_or?, .bit_xor?, .shift_left?, .shift_right?
+        eval_bitwise(l, r, pool)
+      else
+        raise UnsupportedError.new("Unsupported extended binary op #{@op}")
+      end
+    end
+
+    private def eval_string_concat(l : Columnar::ColumnArray, r : Columnar::ColumnArray, pool : Columnar::MemoryPool) : Columnar::Utf8ViewArray
+      len = l.length
+      la = l.as(Columnar::Utf8ViewArray)
+      ra = r.as(Columnar::Utf8ViewArray)
+      builder = Columnar::Utf8ViewArrayBuilder.new(len, pool: pool)
+      begin
+        len.times do |i|
+          if la.null?(i) || ra.null?(i)
+            builder.append_null
+          else
+            lb = la.raw_bytes(i)
+            rb = ra.raw_bytes(i)
+            combined = Bytes.new(lb.size + rb.size)
+            lb.copy_to(combined.to_unsafe, lb.size) if lb.size > 0
+            rb.copy_to(combined.to_unsafe + lb.size, rb.size) if rb.size > 0
+            builder.append_bytes(combined)
+          end
+        end
+        builder.finish
+      rescue ex
+        builder.release
+        raise ex
+      end
+    end
+
+    private def eval_list_concat(l : Columnar::ListArray, r : Columnar::ListArray, pool : Columnar::MemoryPool) : Columnar::ListArray
+      len = l.length
+      list_builder = Columnar::ListArrayBuilder.new(len, pool: pool)
+      parts = [] of Columnar::ColumnArray
+      begin
+        len.times do |i|
+          if l.null?(i) || r.null?(i)
+            list_builder.append_null
+          else
+            ls, le = l.value_range(i)
+            rs, re = r.value_range(i)
+            parts << l.values.slice(ls, le - ls) if le > ls
+            parts << r.values.slice(rs, re - rs) if re > rs
+            list_builder.append_list((le - ls) + (re - rs))
+          end
+        end
+        child = if parts.empty?
+                  ScalarValue.null(@data_type.list_element_type).to_array(0, pool)
+                else
+                  Columnar::Kernels.concat_arrays(parts, pool)
+                end
+        begin
+          list_builder.finish(child, @data_type)
+        rescue ex
+          child.release
+          raise ex
+        end
+      rescue ex
+        list_builder.release
+        raise ex
+      ensure
+        parts.each(&.release)
+      end
+    end
+
+    private def eval_mod(l : Columnar::ColumnArray, r : Columnar::ColumnArray, pool : Columnar::MemoryPool) : Columnar::ColumnArray
+      case l
+      when Columnar::Int8Array    then Columnar::Kernels.rem(l, r.as(Columnar::Int8Array), pool)
+      when Columnar::Int16Array   then Columnar::Kernels.rem(l, r.as(Columnar::Int16Array), pool)
+      when Columnar::Int32Array   then Columnar::Kernels.rem(l, r.as(Columnar::Int32Array), pool)
+      when Columnar::Int64Array   then Columnar::Kernels.rem(l, r.as(Columnar::Int64Array), pool)
+      when Columnar::UInt8Array   then Columnar::Kernels.rem(l, r.as(Columnar::UInt8Array), pool)
+      when Columnar::UInt16Array  then Columnar::Kernels.rem(l, r.as(Columnar::UInt16Array), pool)
+      when Columnar::UInt32Array  then Columnar::Kernels.rem(l, r.as(Columnar::UInt32Array), pool)
+      when Columnar::UInt64Array  then Columnar::Kernels.rem(l, r.as(Columnar::UInt64Array), pool)
+      when Columnar::Float32Array then Columnar::Kernels.rem(l, r.as(Columnar::Float32Array), pool)
+      when Columnar::Float64Array then Columnar::Kernels.rem(l, r.as(Columnar::Float64Array), pool)
+      else
+        raise UnsupportedError.new("Modulo % not supported for #{l.data_type}")
+      end
+    end
+
+    private def eval_bitwise(l : Columnar::ColumnArray, r : Columnar::ColumnArray, pool : Columnar::MemoryPool) : Columnar::ColumnArray
+      case l
+      when Columnar::Int8Array   then dispatch_bitwise(l, r.as(Columnar::Int8Array), pool)
+      when Columnar::Int16Array  then dispatch_bitwise(l, r.as(Columnar::Int16Array), pool)
+      when Columnar::Int32Array  then dispatch_bitwise(l, r.as(Columnar::Int32Array), pool)
+      when Columnar::Int64Array  then dispatch_bitwise(l, r.as(Columnar::Int64Array), pool)
+      when Columnar::UInt8Array  then dispatch_bitwise(l, r.as(Columnar::UInt8Array), pool)
+      when Columnar::UInt16Array then dispatch_bitwise(l, r.as(Columnar::UInt16Array), pool)
+      when Columnar::UInt32Array then dispatch_bitwise(l, r.as(Columnar::UInt32Array), pool)
+      when Columnar::UInt64Array then dispatch_bitwise(l, r.as(Columnar::UInt64Array), pool)
+      else
+        raise UnsupportedError.new("Bitwise op #{@op.symbol} not supported for #{l.data_type}")
+      end
+    end
+
+    private def dispatch_bitwise(
+      l : Columnar::PrimitiveArray(T),
+      r : Columnar::PrimitiveArray(T),
+      pool : Columnar::MemoryPool,
+    ) : Columnar::PrimitiveArray(T) forall T
+      case @op
+      when .bit_and?     then Columnar::Kernels.bit_and(l, r, pool)
+      when .bit_or?      then Columnar::Kernels.bit_or(l, r, pool)
+      when .bit_xor?     then Columnar::Kernels.bit_xor(l, r, pool)
+      when .shift_left?  then Columnar::Kernels.shl(l, r, pool)
+      when .shift_right? then Columnar::Kernels.shr(l, r, pool)
+      else                    raise UnsupportedError.new("Not a bitwise op: #{@op}")
+      end
+    end
+  end
+
+  # Physical `IS [NOT] TRUE` / `IS [NOT] FALSE` (never returns NULL).
+  class PhysicalIsBool < PhysicalExpr
+    getter expr : PhysicalExpr
+    getter? expected : Bool
+    getter? negated : Bool
+
+    def initialize(@expr : PhysicalExpr, @expected : Bool, @negated : Bool = false)
+    end
+
+    def data_type : Columnar::DataType
+      Columnar::DataType.boolean
+    end
+
+    def nullable? : Bool
+      false
+    end
+
+    def evaluate(batch : Columnar::RecordBatch, pool : Columnar::MemoryPool) : Columnar::ColumnArray
+      raw = @expr.evaluate(batch, pool)
+      begin
+        len = raw.length
+        if raw.is_a?(Columnar::NullColumnArray)
+          # NULL IS TRUE => false; NULL IS NOT TRUE => true
+          bm = Columnar::ValidityBitmap.new_filled(len, @negated, pool: pool)
+          return Columnar::BooleanArray.new(bm, nil, len)
+        end
+        dense = Querious.materialize_if_constant(raw, pool)
+        begin
+          barr = dense.as(Columnar::BooleanArray)
+          words = Columnar::ValidityBitmap.words_for_bits(len)
+          val_buf = Columnar::AlignedBuffer.allocate(words.to_i64 * 8, pool: pool, zero: true)
+          val_ptr = val_buf.data_ptr
+          len.times do |i|
+            matched = if barr.null?(i)
+                        false
+                      else
+                        barr.raw_value(i) == @expected
+                      end
+            res = @negated ? !matched : matched
+            val_ptr[i >> 3] |= (1_u8 << (i & 7)) if res
+          end
+          Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, len), nil, len)
+        ensure
+          dense.release unless dense.same?(raw)
+        end
+      ensure
+        raw.release
+      end
+    end
+
+    def to_s(io : IO) : Nil
+      io << '(' << @expr << (@negated ? " IS NOT " : " IS ") << (@expected ? "TRUE" : "FALSE") << ')'
+    end
+  end
+
+  # Physical `ARRAY[e1, e2, ...]` constructor building a `ListArray`.
+  class PhysicalArrayLiteral < PhysicalExpr
+    getter elements : Array(PhysicalExpr)
+    getter data_type : Columnar::DataType
+
+    def initialize(@elements : Array(PhysicalExpr), @data_type : Columnar::DataType)
+    end
+
+    def nullable? : Bool
+      false
+    end
+
+    def evaluate(batch : Columnar::RecordBatch, pool : Columnar::MemoryPool) : Columnar::ColumnArray
+      row_count = batch.row_count
+      elem_type = @data_type.list_element_type
+      k = @elements.size
+      if k == 0
+        list_builder = Columnar::ListArrayBuilder.new(row_count, pool: pool)
+        begin
+          row_count.times { list_builder.append_list(0) }
+          child = ScalarValue.null(elem_type).to_array(0, pool)
+          begin
+            return list_builder.finish(child, @data_type)
+          rescue ex
+            child.release
+            raise ex
+          end
+        rescue ex
+          list_builder.release
+          raise ex
+        end
+      end
+
+      eval_cols = Array(Columnar::ColumnArray).new(k)
+      begin
+        @elements.each do |e|
+          raw = e.evaluate(batch, pool)
+          dense = Querious.materialize_if_constant(raw, pool)
+          raw.release unless dense.same?(raw)
+          eval_cols << dense
+        end
+
+        # Interleave row-by-row: for each row r, append element columns 0...k at row r
+        # Using concat_arrays of per-element columns + single SelectionVector gather!
+        total = row_count * k
+        concat_all = Columnar::Kernels.concat_arrays(eval_cols, pool)
+        begin
+          indices = Array(UInt32).new(total)
+          row_count.times do |r|
+            k.times do |c|
+              indices << (c * row_count + r).to_u32
+            end
+          end
+          sel = Columnar::SelectionVector.from_indices(indices, pool: pool)
+          begin
+            flat_values = Columnar::Kernels.take(concat_all, sel, pool)
+            list_builder = Columnar::ListArrayBuilder.new(row_count, pool: pool)
+            begin
+              row_count.times { list_builder.append_list(k) }
+              list_builder.finish(flat_values, @data_type)
+            rescue ex
+              list_builder.release
+              flat_values.release
+              raise ex
+            end
+          ensure
+            sel.release
+          end
+        ensure
+          concat_all.release
+        end
+      ensure
+        eval_cols.each(&.release)
+      end
+    end
+
+    def to_s(io : IO) : Nil
+      io << "ARRAY[" << @elements.map(&.to_s).join(", ") << ']'
+    end
+  end
+
+  # Physical 1-based subscript `expr[index]` on `ListArray` or `MapArray`.
+  class PhysicalSubscript < PhysicalExpr
+    getter expr : PhysicalExpr
+    getter index : PhysicalExpr
+    getter data_type : Columnar::DataType
+
+    def initialize(@expr : PhysicalExpr, @index : PhysicalExpr, @data_type : Columnar::DataType)
+    end
+
+    def nullable? : Bool
+      true
+    end
+
+    def evaluate(batch : Columnar::RecordBatch, pool : Columnar::MemoryPool) : Columnar::ColumnArray
+      row_count = batch.row_count
+      src_raw = @expr.evaluate(batch, pool)
+      begin
+        idx_raw = @index.evaluate(batch, pool)
+        begin
+          src = Querious.materialize_if_constant(src_raw, pool)
+          begin
+            idx = Querious.materialize_if_constant(idx_raw, pool)
+            begin
+              case src
+              when Columnar::ListArray
+                eval_list_subscript(src, idx, row_count, pool)
+              when Columnar::MapArray
+                eval_map_subscript(src, idx, row_count, pool)
+              else
+                raise UnsupportedError.new("Subscript [] not supported for #{src.data_type}")
+              end
+            ensure
+              idx.release unless idx.same?(idx_raw)
+            end
+          ensure
+            src.release unless src.same?(src_raw)
+          end
+        ensure
+          idx_raw.release
+        end
+      ensure
+        src_raw.release
+      end
+    end
+
+    def to_s(io : IO) : Nil
+      io << @expr << '[' << @index << ']'
+    end
+
+    private def eval_list_subscript(
+      list_arr : Columnar::ListArray,
+      idx_arr : Columnar::ColumnArray,
+      row_count : Int32,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::ColumnArray
+      gather = Array(Int32).new(row_count, -1)
+      row_count.times do |r|
+        next if list_arr.null?(r) || idx_arr.null?(r)
+        one_based = read_idx_i64(idx_arr, r)
+        next if one_based < 1_i64
+        s, e = list_arr.value_range(r)
+        pos = s.to_i64 + (one_based - 1_i64)
+        gather[r] = pos.to_i32 if pos < e.to_i64
+      end
+      Columnar::Kernels.take_nullable(list_arr.values, gather, pool)
+    end
+
+    private def eval_map_subscript(
+      map_arr : Columnar::MapArray,
+      key_arr : Columnar::ColumnArray,
+      row_count : Int32,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::ColumnArray
+      keys_col = map_arr.keys
+      vals_col = map_arr.values
+      gather = Array(Int32).new(row_count, -1)
+      row_count.times do |r|
+        next if map_arr.null?(r) || key_arr.null?(r)
+        s, e = map_arr.entry_range(r)
+        k = s
+        while k < e
+          if !keys_col.null?(k) && key_equals?(keys_col, k, key_arr, r)
+            gather[r] = k
+            break
+          end
+          k += 1
+        end
+      end
+      Columnar::Kernels.take_nullable(vals_col, gather, pool)
+    end
+
+    private def key_equals?(a : Columnar::ColumnArray, ai : Int32, b : Columnar::ColumnArray, bi : Int32) : Bool
+      case {a, b}
+      when {Columnar::Utf8ViewArray, Columnar::Utf8ViewArray}
+        a.raw_bytes(ai) == b.raw_bytes(bi)
+      when {Columnar::Int64Array, Columnar::Int64Array}
+        a.raw_value(ai) == b.raw_value(bi)
+      when {Columnar::Int32Array, Columnar::Int32Array}
+        a.raw_value(ai) == b.raw_value(bi)
+      when {Columnar::Int32Array, Columnar::Int64Array}
+        a.raw_value(ai).to_i64 == b.raw_value(bi)
+      when {Columnar::Int64Array, Columnar::Int32Array}
+        a.raw_value(ai) == b.raw_value(bi).to_i64
+      else
+        false
+      end
+    end
+
+    private def read_idx_i64(col : Columnar::ColumnArray, row : Int32) : Int64
+      case col
+      when Columnar::Int64Array  then col.raw_value(row)
+      when Columnar::Int32Array  then col.raw_value(row).to_i64
+      when Columnar::Int16Array  then col.raw_value(row).to_i64
+      when Columnar::Int8Array   then col.raw_value(row).to_i64
+      when Columnar::UInt64Array then col.raw_value(row).to_i64!
+      when Columnar::UInt32Array then col.raw_value(row).to_i64
+      when Columnar::UInt16Array then col.raw_value(row).to_i64
+      when Columnar::UInt8Array  then col.raw_value(row).to_i64
+      else                            raise TypeError.new("Array subscript index must be integer, got #{col.data_type}")
+      end
+    end
+  end
+
+  # Physical struct field extraction `s.field` on a `StructArray`.
+  class PhysicalGetField < PhysicalExpr
+    getter expr : PhysicalExpr
+    getter field_name : String
+    getter field_index : Int32
+    getter data_type : Columnar::DataType
+
+    def initialize(
+      @expr : PhysicalExpr,
+      @field_name : String,
+      @field_index : Int32,
+      @data_type : Columnar::DataType,
+    )
+    end
+
+    def nullable? : Bool
+      true
+    end
+
+    def evaluate(batch : Columnar::RecordBatch, pool : Columnar::MemoryPool) : Columnar::ColumnArray
+      raw = @expr.evaluate(batch, pool)
+      begin
+        dense = Querious.materialize_if_constant(raw, pool)
+        begin
+          st = dense.as(Columnar::StructArray)
+          child = st.child(@field_index)
+          if sv = st.validity
+            # Propagate struct-level nulls onto the extracted field via take_nullable
+            gather = Array(Int32).new(st.length) { |i| sv.valid?(i) ? i : -1 }
+            Columnar::Kernels.take_nullable(child, gather, pool)
+          else
+            child.retain
+          end
+        ensure
+          dense.release unless dense.same?(raw)
+        end
+      ensure
+        raw.release
+      end
+    end
+
+    def to_s(io : IO) : Nil
+      io << @expr << '.' << @field_name
+    end
+  end
+
   # Compiles a `LogicalExpr` into an index-bound `PhysicalExpr` against `schema`,
   # inserting automatic numeric coercions and folding literal casts at compile time.
   module PhysicalExprCompiler
@@ -1472,7 +2890,7 @@ module Querious
         PhysicalInList.new(compiled_val, compiled_list, expr.negated?, expr.nullable?(schema))
       when ScalarUdfExpr
         compiled_args = expr.args.map { |a| compile(a, schema) }
-        dt = expr.udf.return_type(compiled_args.map(&.data_type))
+        dt = expr.udf.return_type_for_args(expr.args, schema)
         nullable = expr.udf.nullable?(compiled_args.map(&.nullable?))
         PhysicalScalarUdf.new(expr.udf, compiled_args, dt, nullable)
       when CaseExpr
@@ -1496,12 +2914,64 @@ module Querious
         else
           PhysicalCast.new(compiled, expr.target_type, expr.strict?)
         end
+      when IsBoolExpr
+        PhysicalIsBool.new(compile(expr.expr, schema), expr.expected?, expr.negated?)
+      when ArrayLiteralExpr
+        out_dt = expr.data_type(schema)
+        elem_dt = out_dt.list_element_type
+        compiled_elems = expr.elements.map { |e| coerce_operand(compile(e, schema), elem_dt) }
+        PhysicalArrayLiteral.new(compiled_elems, out_dt)
+      when SubscriptExpr
+        compiled_src = compile(expr.expr, schema)
+        compiled_idx = compile(expr.index, schema)
+        PhysicalSubscript.new(compiled_src, compiled_idx, expr.data_type(schema))
+      when GetFieldExpr
+        compiled_src = compile(expr.expr, schema)
+        fields = compiled_src.data_type.struct_fields
+        f_idx = fields.index { |name, _| name == expr.field_name } ||
+                raise SchemaError.new("Struct field #{expr.field_name.inspect} not found in #{compiled_src.data_type}")
+        PhysicalGetField.new(compiled_src, expr.field_name, f_idx, fields[f_idx][1])
+      when ExtendedBinaryExpr
+        left = compile(expr.left, schema)
+        right = compile(expr.right, schema)
+        case expr.op
+        when .is_distinct_from?, .is_not_distinct_from?
+          if left.data_type != right.data_type && !left.data_type.kind.null? && !right.data_type.kind.null?
+            target = TypeCoercion.common_type(left.data_type, right.data_type)
+            left = coerce_operand(left, target)
+            right = coerce_operand(right, target)
+          end
+          PhysicalExtendedBinary.new(left, expr.op, right, Columnar::DataType.boolean, false)
+        when .concat?
+          if left.data_type.list? && right.data_type.list?
+            out_dt = expr.data_type(schema)
+            PhysicalExtendedBinary.new(left, expr.op, right, out_dt, left.nullable? || right.nullable?)
+          else
+            left = coerce_operand(left, Columnar::DataType.utf8_view) unless left.data_type.string? || left.data_type.kind.null?
+            right = coerce_operand(right, Columnar::DataType.utf8_view) unless right.data_type.string? || right.data_type.kind.null?
+            PhysicalExtendedBinary.new(left, expr.op, right, Columnar::DataType.utf8_view, left.nullable? || right.nullable?)
+          end
+        else
+          if left.data_type != right.data_type && !left.data_type.kind.null? && !right.data_type.kind.null?
+            target = TypeCoercion.common_type(left.data_type, right.data_type)
+            left = coerce_operand(left, target)
+            right = coerce_operand(right, target)
+          end
+          out_dt = expr.data_type(schema)
+          PhysicalExtendedBinary.new(left, expr.op, right, out_dt, left.nullable? || right.nullable?)
+        end
       when BinaryExpr
         left = compile(expr.left, schema)
         right = compile(expr.right, schema)
 
-        unless expr.op.logical?
-          if expr.op.comparison? && left.data_type != right.data_type
+        is_temporal_interval = (expr.op.add? || expr.op.sub?) &&
+                               (((left.data_type.kind.timestamp? || left.data_type.kind.date32?) && right.data_type.kind.interval?) ||
+                                (expr.op.add? && left.data_type.kind.interval? && (right.data_type.kind.timestamp? || right.data_type.kind.date32?)))
+
+        if !expr.op.logical? && !is_temporal_interval
+          if left.data_type.kind.null? || right.data_type.kind.null?
+            # Leave NullColumnArray operand uncast; PhysicalBinary propagates SQL NULL cleanly
+          elsif expr.op.comparison? && left.data_type != right.data_type
             # Avoid widening a narrow integer column (e.g. UInt32/UInt8/Int32) with a per-row CAST
             # when comparing against an integer literal that fits losslessly in the column's type.
             if right.is_a?(PhysicalLiteral) && (narrow = try_narrow_int_literal(right.value, left.data_type))
@@ -1513,7 +2983,7 @@ module Querious
               left = coerce_operand(left, target)
               right = coerce_operand(right, target)
             end
-          else
+          elsif left.data_type != right.data_type
             target = TypeCoercion.common_type(left.data_type, right.data_type)
             left = coerce_operand(left, target)
             right = coerce_operand(right, target)
@@ -1523,7 +2993,7 @@ module Querious
         out_type = if expr.op.logical? || expr.op.comparison?
                      Columnar::DataType.boolean
                    else
-                     left.data_type
+                     expr.data_type(schema)
                    end
         PhysicalBinary.new(left, expr.op, right, out_type, left.nullable? || right.nullable?)
       else

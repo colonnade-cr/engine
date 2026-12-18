@@ -13,12 +13,20 @@ module Querious
       return a if b.kind.null?
 
       if a.numeric? && b.numeric?
-        # Float wins over integer; Float64 wins over Float32
+        # Float wins over integer and decimal; Float64 wins over Float32
         return Columnar::DataType.float64 if a.kind.float64? || b.kind.float64?
         if a.kind.float32? || b.kind.float32?
-          # Int64/UInt64 + Float32 widens to Float64 to avoid precision loss
-          return Columnar::DataType.float64 if a.kind.int64? || b.kind.int64? || a.kind.uint64? || b.kind.uint64?
+          # Int64/UInt64/Decimal + Float32 widens to Float64 to avoid precision loss
+          return Columnar::DataType.float64 if a.kind.int64? || b.kind.int64? || a.kind.uint64? || b.kind.uint64? || a.decimal128? || b.decimal128?
           return Columnar::DataType.float32
+        end
+        if a.decimal128? || b.decimal128?
+          p1, s1 = a.decimal128? ? {a.decimal_precision.to_i32, a.decimal_scale.to_i32} : {20, 0}
+          p2, s2 = b.decimal128? ? {b.decimal_precision.to_i32, b.decimal_scale.to_i32} : {20, 0}
+          scale = Math.max(s1, s2)
+          int_digits = Math.max(p1 - s1, p2 - s2)
+          prec = Math.min(38, Math.max(1, int_digits + scale))
+          return Columnar::DataType.decimal128(prec, scale)
         end
         # Both integers: widen to Int64 (or UInt64 if both unsigned)
         if a.unsigned_int? && b.unsigned_int?
@@ -28,6 +36,15 @@ module Querious
         return Columnar::DataType.int64
       end
 
+      if a.kind.timestamp? && b.kind.timestamp?
+        u = finer_time_unit(a.time_unit || Columnar::TimeUnit::Nanosecond, b.time_unit || Columnar::TimeUnit::Nanosecond)
+        return Columnar::DataType.timestamp(u, a.timezone || b.timezone)
+      elsif (a.kind.date32? && b.kind.timestamp?) || (b.kind.date32? && a.kind.timestamp?)
+        return a.kind.timestamp? ? a : b
+      elsif a.kind.interval? && b.kind.interval?
+        return Columnar::DataType.interval(Columnar::IntervalUnit::MonthDayNano)
+      end
+
       if a.kind.timestamp? && b.kind.int64?
         return a
       elsif b.kind.timestamp? && a.kind.int64?
@@ -35,6 +52,18 @@ module Querious
       end
 
       raise TypeError.new("Cannot coerce incompatible types #{a} and #{b}")
+    end
+
+    private def finer_time_unit(a : Columnar::TimeUnit, b : Columnar::TimeUnit) : Columnar::TimeUnit
+      rank = ->(u : Columnar::TimeUnit) do
+        case u
+        when .second?      then 0
+        when .millisecond? then 1
+        when .microsecond? then 2
+        else                    3
+        end
+      end
+      rank.call(a) >= rank.call(b) ? a : b
     end
   end
 
@@ -285,9 +314,30 @@ module Querious
         TypeCoercion.common_type(lt, rt)
         Columnar::DataType.boolean
       else
+        if @op.add? || @op.sub?
+          if (lt.kind.timestamp? || lt.kind.date32?) && rt.kind.interval?
+            return lt
+          elsif @op.add? && lt.kind.interval? && (rt.kind.timestamp? || rt.kind.date32?)
+            return rt
+          elsif lt.kind.interval? && rt.kind.interval?
+            return Columnar::DataType.interval(Columnar::IntervalUnit::MonthDayNano)
+          end
+        end
         common = TypeCoercion.common_type(lt, rt)
-        unless common.numeric?
+        if common.kind.null?
+          return Columnar::DataType.null
+        end
+        unless common.numeric? || common.kind.timestamp?
           raise TypeError.new("Arithmetic operator #{@op.symbol} requires numeric operands, got #{lt} and #{rt}")
+        end
+        if common.decimal128? && @op.mul?
+          p1 = lt.decimal128? ? lt.decimal_precision.to_i32 : common.decimal_precision.to_i32
+          s1 = lt.decimal128? ? lt.decimal_scale.to_i32 : common.decimal_scale.to_i32
+          p2 = rt.decimal128? ? rt.decimal_precision.to_i32 : common.decimal_precision.to_i32
+          s2 = rt.decimal128? ? rt.decimal_scale.to_i32 : common.decimal_scale.to_i32
+          out_scale = s1 + s2
+          out_prec = Math.min(38, Math.max(p1 + p2, Math.max(1, out_scale)))
+          return Columnar::DataType.decimal128(out_prec, out_scale)
         end
         common
       end
@@ -419,6 +469,278 @@ module Querious
 
     def to_s(io : IO) : Nil
       io << @expr << " AS " << @name
+    end
+  end
+
+  enum ExtendedBinaryOp : UInt8
+    Mod
+    Concat
+    BitAnd
+    BitOr
+    BitXor
+    ShiftLeft
+    ShiftRight
+    IsDistinctFrom
+    IsNotDistinctFrom
+
+    def symbol : String
+      case self
+      when .mod?                  then "%"
+      when .concat?               then "||"
+      when .bit_and?              then "&"
+      when .bit_or?               then "|"
+      when .bit_xor?              then "^"
+      when .shift_left?           then "<<"
+      when .shift_right?          then ">>"
+      when .is_distinct_from?     then "IS DISTINCT FROM"
+      when .is_not_distinct_from? then "IS NOT DISTINCT FROM"
+      else                             to_s
+      end
+    end
+
+    def bitwise? : Bool
+      bit_and? || bit_or? || bit_xor? || shift_left? || shift_right?
+    end
+
+    def distinct? : Bool
+      is_distinct_from? || is_not_distinct_from?
+    end
+  end
+
+  class ExtendedBinaryExpr < LogicalExpr
+    getter left : LogicalExpr
+    getter op : ExtendedBinaryOp
+    getter right : LogicalExpr
+
+    def initialize(@left : LogicalExpr, @op : ExtendedBinaryOp, @right : LogicalExpr)
+    end
+
+    def children : Array(LogicalExpr)
+      [@left, @right] of LogicalExpr
+    end
+
+    def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
+      ExtendedBinaryExpr.new(children[0], @op, children[1])
+    end
+
+    def data_type(schema : Columnar::Schema) : Columnar::DataType
+      lt = @left.data_type(schema)
+      rt = @right.data_type(schema)
+      case @op
+      when .is_distinct_from?, .is_not_distinct_from?
+        TypeCoercion.common_type(lt, rt) unless lt.kind.null? || rt.kind.null?
+        Columnar::DataType.boolean
+      when .concat?
+        if lt.list? && rt.list?
+          elem = TypeCoercion.common_type(lt.list_element_type, rt.list_element_type)
+          Columnar::DataType.list(elem)
+        else
+          Columnar::DataType.utf8_view
+        end
+      when .mod?
+        common = TypeCoercion.common_type(lt, rt)
+        return Columnar::DataType.null if common.kind.null?
+        unless common.numeric?
+          raise TypeError.new("Modulo operator % requires numeric operands, got #{lt} and #{rt}")
+        end
+        common
+      else
+        # Bitwise operators require integer operands
+        common = TypeCoercion.common_type(lt, rt)
+        return Columnar::DataType.null if common.kind.null?
+        unless common.integer?
+          raise TypeError.new("Bitwise operator #{@op.symbol} requires integer operands, got #{lt} and #{rt}")
+        end
+        common
+      end
+    end
+
+    def nullable?(schema : Columnar::Schema) : Bool
+      return false if @op.distinct?
+      @left.nullable?(schema) || @right.nullable?(schema)
+    end
+
+    def output_name : String
+      to_s
+    end
+
+    def ==(other : LogicalExpr) : Bool
+      other.is_a?(ExtendedBinaryExpr) && @op == other.op && @left == other.left && @right == other.right
+    end
+
+    def to_s(io : IO) : Nil
+      io << '(' << @left << ' ' << @op.symbol << ' ' << @right << ')'
+    end
+  end
+
+  # Logical `IS [NOT] TRUE` / `IS [NOT] FALSE` predicate (always non-null boolean).
+  class IsBoolExpr < LogicalExpr
+    getter expr : LogicalExpr
+    getter? expected : Bool
+    getter? negated : Bool
+
+    def initialize(@expr : LogicalExpr, @expected : Bool, @negated : Bool = false)
+    end
+
+    def children : Array(LogicalExpr)
+      [@expr] of LogicalExpr
+    end
+
+    def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
+      IsBoolExpr.new(children[0], @expected, @negated)
+    end
+
+    def data_type(schema : Columnar::Schema) : Columnar::DataType
+      dt = @expr.data_type(schema)
+      unless dt.boolean? || dt.kind.null?
+        raise TypeError.new("IS #{@expected ? "TRUE" : "FALSE"} requires a boolean operand, got #{dt}")
+      end
+      Columnar::DataType.boolean
+    end
+
+    def nullable?(schema : Columnar::Schema) : Bool
+      false
+    end
+
+    def output_name : String
+      to_s
+    end
+
+    def ==(other : LogicalExpr) : Bool
+      other.is_a?(IsBoolExpr) && @expr == other.expr && @expected == other.expected? && @negated == other.negated?
+    end
+
+    def to_s(io : IO) : Nil
+      io << '(' << @expr << (@negated ? " IS NOT " : " IS ") << (@expected ? "TRUE" : "FALSE") << ')'
+    end
+  end
+
+  # Logical `ARRAY[e1, e2, ...]` constructor producing a `List<T>` column.
+  class ArrayLiteralExpr < LogicalExpr
+    getter elements : Array(LogicalExpr)
+
+    def initialize(@elements : Array(LogicalExpr))
+    end
+
+    def children : Array(LogicalExpr)
+      @elements
+    end
+
+    def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
+      ArrayLiteralExpr.new(children)
+    end
+
+    def data_type(schema : Columnar::Schema) : Columnar::DataType
+      return Columnar::DataType.list(Columnar::DataType.null) if @elements.empty?
+      dt = Columnar::DataType.null
+      @elements.each do |e|
+        dt = TypeCoercion.common_type(dt, e.data_type(schema))
+      end
+      Columnar::DataType.list(dt)
+    end
+
+    def nullable?(schema : Columnar::Schema) : Bool
+      false
+    end
+
+    def output_name : String
+      to_s
+    end
+
+    def ==(other : LogicalExpr) : Bool
+      other.is_a?(ArrayLiteralExpr) && @elements == other.elements
+    end
+
+    def to_s(io : IO) : Nil
+      io << "ARRAY[" << @elements.map(&.to_s).join(", ") << ']'
+    end
+  end
+
+  # Logical 1-based subscript `expr[index]` on `List` or `Map` columns.
+  class SubscriptExpr < LogicalExpr
+    getter expr : LogicalExpr
+    getter index : LogicalExpr
+
+    def initialize(@expr : LogicalExpr, @index : LogicalExpr)
+    end
+
+    def children : Array(LogicalExpr)
+      [@expr, @index] of LogicalExpr
+    end
+
+    def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
+      SubscriptExpr.new(children[0], children[1])
+    end
+
+    def data_type(schema : Columnar::Schema) : Columnar::DataType
+      dt = @expr.data_type(schema)
+      if dt.list?
+        dt.list_element_type
+      elsif dt.map?
+        dt.map_value_type
+      else
+        raise TypeError.new("Subscript [] requires List or Map operand, got #{dt}")
+      end
+    end
+
+    def nullable?(schema : Columnar::Schema) : Bool
+      true
+    end
+
+    def output_name : String
+      to_s
+    end
+
+    def ==(other : LogicalExpr) : Bool
+      other.is_a?(SubscriptExpr) && @expr == other.expr && @index == other.index
+    end
+
+    def to_s(io : IO) : Nil
+      io << @expr << '[' << @index << ']'
+    end
+  end
+
+  # Logical struct field extraction `s.field` on `Struct` columns.
+  class GetFieldExpr < LogicalExpr
+    getter expr : LogicalExpr
+    getter field_name : String
+
+    def initialize(@expr : LogicalExpr, @field_name : String)
+    end
+
+    def children : Array(LogicalExpr)
+      [@expr] of LogicalExpr
+    end
+
+    def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
+      GetFieldExpr.new(children[0], @field_name)
+    end
+
+    def data_type(schema : Columnar::Schema) : Columnar::DataType
+      dt = @expr.data_type(schema)
+      unless dt.struct?
+        raise TypeError.new("Field extraction .#{@field_name} requires Struct operand, got #{dt}")
+      end
+      dt.struct_fields.each do |name, fdt|
+        return fdt if name == @field_name
+      end
+      raise SchemaError.new("Struct field #{@field_name.inspect} not found in #{dt}")
+    end
+
+    def nullable?(schema : Columnar::Schema) : Bool
+      true
+    end
+
+    def output_name : String
+      "#{@expr.output_name}.#{@field_name}"
+    end
+
+    def ==(other : LogicalExpr) : Bool
+      other.is_a?(GetFieldExpr) && @expr == other.expr && @field_name == other.field_name
+    end
+
+    def to_s(io : IO) : Nil
+      io << @expr << '.' << @field_name
     end
   end
 

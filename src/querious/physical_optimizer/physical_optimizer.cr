@@ -4,13 +4,22 @@ require "../physical_plan/hash_aggregate"
 require "../physical_plan/hash_join"
 require "../physical_plan/sort"
 require "../physical_plan/external_sort"
+require "../physical_plan/values"
+require "../physical_plan/advanced_operators"
 
 module Querious
   struct PhysicalOptimizerConfig
     getter target_partitions : Int32
+    getter? coalesce_batches : Bool
+    getter batch_size : Int32
 
-    def initialize(@target_partitions : Int32 = 1)
+    def initialize(
+      @target_partitions : Int32 = 1,
+      @coalesce_batches : Bool = false,
+      @batch_size : Int32 = 8_192,
+    )
       raise ArgumentError.new("target_partitions must be >= 1") if @target_partitions < 1
+      raise ArgumentError.new("batch_size must be >= 1") if @batch_size < 1
     end
   end
 
@@ -27,11 +36,13 @@ module Querious
       new([
         PhysicalOptimizerRules::StreamingPlanValidator.new,
         PhysicalOptimizerRules::EliminateIdentityProjection.new,
+        PhysicalOptimizerRules::AggregateStatistics.new,
         PhysicalOptimizerRules::PushLimitIntoSort.new,
         PhysicalOptimizerRules::OptimizeJoinBuildSide.new,
         PhysicalOptimizerRules::CombinePartialFinalAggregate.new,
         PhysicalOptimizerRules::EnforceDistribution.new,
         PhysicalOptimizerRules::EnforceSorting.new,
+        PhysicalOptimizerRules::CoalesceBatches.new,
       ] of PhysicalOptimizerRule)
     end
 
@@ -331,7 +342,9 @@ module Querious
             arg_type: spec.arg_type,
             state_indices: st_indices,
             quantile: spec.quantile,
-            delimiter: spec.delimiter
+            delimiter: spec.delimiter,
+            second_arg_type: spec.second_arg_type,
+            udaf: spec.udaf,
           )
         end
 
@@ -419,7 +432,9 @@ module Querious
       end
     end
 
-    # 3. Eliminates redundant `SortExec` operators when input ordering already
+    # 3. Enforces operator `required_input_ordering` (inserting `SortExec` where
+    #    needed, e.g. for `SortMergeJoinExec` or `BoundedWindowAggExec`) and
+    #    eliminates redundant `SortExec` operators when input ordering already
     #    satisfies the required sort keys.
     struct EnforceSorting
       include PhysicalOptimizerRule
@@ -437,10 +452,17 @@ module Querious
         current = if kids.empty?
                     node
                   else
+                    reqs = node.required_input_ordering
                     changed = false
                     new_kids = Array(ExecutionPlan).new(kids.size)
-                    kids.each do |c|
+                    kids.each_with_index do |c, idx|
                       opt_c = rewrite(c)
+                      if idx < reqs.size && (req_order = reqs[idx]) && !req_order.empty?
+                        existing = opt_c.output_ordering
+                        unless existing && satisfies?(existing, req_order)
+                          opt_c = Physical::SortExec.new(opt_c, req_order)
+                        end
+                      end
                       changed = true unless opt_c.same?(c)
                       new_kids << opt_c
                     end
@@ -470,6 +492,104 @@ module Querious
                               ex.nulls_first? == req.nulls_first?
         end
         true
+      end
+    end
+
+    # 4. Shortcuts global `COUNT(*)` over a leaf source (or pure projection over
+    #    a leaf source) with exact `TableStatistics#row_count` into a single-row
+    #    `ValuesExec`, avoiding a full table scan.
+    struct AggregateStatistics
+      include PhysicalOptimizerRule
+
+      def name : String
+        "aggregate_statistics"
+      end
+
+      def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
+        rewrite(plan)
+      end
+
+      private def rewrite(node : ExecutionPlan) : ExecutionPlan
+        kids = node.children
+        current = if kids.empty?
+                    node
+                  else
+                    changed = false
+                    new_kids = Array(ExecutionPlan).new(kids.size)
+                    kids.each do |c|
+                      opt_c = rewrite(c)
+                      changed = true unless opt_c.same?(c)
+                      new_kids << opt_c
+                    end
+                    changed ? node.with_new_children(new_kids) : node
+                  end
+
+        if current.is_a?(Physical::HashAggregateExec) &&
+           current.mode.single? &&
+           current.emit_mode.final? &&
+           current.window.nil? &&
+           current.group_exprs.empty? &&
+           current.aggr_specs.size == 1 &&
+           current.aggr_specs[0].func.count_all? &&
+           current.aggr_specs[0].filter_expr.nil?
+          if exact_rows = extract_exact_row_count(current.input)
+            lit = PhysicalLiteral.new(ScalarValue.from(exact_rows)).as(PhysicalExpr)
+            return Physical::ValuesExec.new(current.schema, [[lit]])
+          end
+        end
+
+        current
+      end
+
+      private def extract_exact_row_count(node : ExecutionPlan) : Int64?
+        case node
+        when Physical::ProjectionExec
+          extract_exact_row_count(node.input)
+        else
+          return nil unless node.children.empty? && node.boundedness.bounded?
+          # Ensure no filters were pushed into a scan without updating statistics
+          if node.is_a?(Physical::MemorySourceExec)
+            return node.statistics.try(&.row_count)
+          end
+          node.statistics.try(&.row_count)
+        end
+      end
+    end
+
+    # 5. Inserts `CoalesceBatchesExec` above selective operators (`FilterExec`,
+    #    `HashJoinExec`) when `config.coalesce_batches?` is enabled so downstream
+    #    vectorized operators receive fuller batches.
+    struct CoalesceBatches
+      include PhysicalOptimizerRule
+
+      def name : String
+        "coalesce_batches"
+      end
+
+      def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
+        return plan unless config.coalesce_batches?
+        rewrite(plan, config.batch_size)
+      end
+
+      private def rewrite(node : ExecutionPlan, batch_size : Int32) : ExecutionPlan
+        kids = node.children
+        current = if kids.empty?
+                    node
+                  else
+                    changed = false
+                    new_kids = Array(ExecutionPlan).new(kids.size)
+                    kids.each do |c|
+                      opt_c = rewrite(c, batch_size)
+                      changed = true unless opt_c.same?(c)
+                      new_kids << opt_c
+                    end
+                    changed ? node.with_new_children(new_kids) : node
+                  end
+
+        if current.is_a?(Physical::FilterExec) || current.is_a?(Physical::HashJoinExec)
+          return Physical::CoalesceBatchesExec.new(current, target_batch_size: batch_size)
+        end
+        current
       end
     end
   end

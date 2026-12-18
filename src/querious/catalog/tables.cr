@@ -32,11 +32,31 @@ module Querious
       filters : Array(LogicalExpr),
       fetch : Int64?,
     ) : ExecutionPlan
-      Physical::MemorySourceExec.new(@schema, @batches, projection, fetch, table_statistics: statistics)
+      Physical::MemorySourceExec.new(@schema, @batches.dup, projection, fetch, table_statistics: statistics)
+    end
+
+    def insert_batches(
+      new_batches : Array(Columnar::RecordBatch),
+      pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+    ) : Int64
+      inserted = 0_i64
+      new_batches.each do |b|
+        next if b.empty?
+        aligned = if SchemaEvolution.needs_alignment?(b.schema, @schema)
+                    SchemaEvolution.align_batch(b, @schema, pool)
+                  else
+                    b.retain
+                  end
+        @batches << aligned
+        inserted += aligned.row_count.to_i64
+      end
+      @cached_stats = nil
+      inserted
     end
 
     def release : Nil
       @batches.each(&.release)
+      @batches.clear
     end
 
     private def compute_statistics : TableStatistics

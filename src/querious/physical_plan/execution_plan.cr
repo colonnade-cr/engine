@@ -1,5 +1,6 @@
 require "../common/stream_message"
 require "../execution/disk_manager"
+require "../execution/state_store"
 require "querious-columnar"
 
 module Querious
@@ -79,6 +80,10 @@ module Querious
     getter target_partitions : Int32
     getter scan_bytes_limit : Int64?
     getter memory_limit_bytes : Int64?
+    getter? information_schema : Bool
+    getter? enable_ident_normalization : Bool
+    getter? coalesce_batches : Bool
+    getter max_recursive_cte_iterations : Int32
 
     def initialize(
       @query_timeout : Time::Span? = nil,
@@ -88,6 +93,10 @@ module Querious
       @target_partitions : Int32 = 1,
       @scan_bytes_limit : Int64? = nil,
       @memory_limit_bytes : Int64? = nil,
+      @information_schema : Bool = false,
+      @enable_ident_normalization : Bool = false,
+      @coalesce_batches : Bool = false,
+      @max_recursive_cte_iterations : Int32 = 1_000,
     )
       raise ArgumentError.new("target_partitions must be >= 1") if @target_partitions < 1
       if (sl = @scan_bytes_limit) && sl < 0
@@ -97,11 +106,26 @@ module Querious
         raise ArgumentError.new("memory_limit_bytes cannot be negative: #{ml}")
       end
     end
+
+    def to_settings_hash : Hash(String, String)
+      {
+        "querious.batch_size"                   => @batch_size.to_s,
+        "querious.target_partitions"            => @target_partitions.to_s,
+        "querious.max_groups"                   => (@max_groups ? @max_groups.to_s : ""),
+        "querious.spill_memory_budget"          => (@spill_memory_budget ? @spill_memory_budget.to_s : ""),
+        "querious.scan_bytes_limit"             => (@scan_bytes_limit ? @scan_bytes_limit.to_s : ""),
+        "querious.memory_limit_bytes"           => (@memory_limit_bytes ? @memory_limit_bytes.to_s : ""),
+        "querious.information_schema"           => @information_schema.to_s,
+        "querious.enable_ident_normalization"   => @enable_ident_normalization.to_s,
+        "querious.coalesce_batches"             => @coalesce_batches.to_s,
+        "querious.max_recursive_cte_iterations" => @max_recursive_cte_iterations.to_s,
+      }
+    end
   end
 
   # Runtime environment shared across a `Session` (off-GC memory pool,
   # Crystal `Fiber::ExecutionContext`, default batch & channel sizing,
-  # optional disk spill manager).
+  # optional disk spill manager and checkpoint state store).
   class RuntimeEnv
     getter memory_pool : Columnar::MemoryPool
     getter execution_context : Fiber::ExecutionContext
@@ -110,6 +134,7 @@ module Querious
     getter target_partitions : Int32
     getter disk_manager : DiskManager?
     getter spill_memory_budget : Int64?
+    getter state_store : StateStore?
 
     def initialize(
       @memory_pool : Columnar::MemoryPool = Columnar::MemoryPool.new,
@@ -119,6 +144,7 @@ module Querious
       @target_partitions : Int32 = 1,
       @disk_manager : DiskManager? = nil,
       @spill_memory_budget : Int64? = nil,
+      @state_store : StateStore? = nil,
     )
       raise ArgumentError.new("target_partitions must be >= 1") if @target_partitions < 1
     end
@@ -173,9 +199,11 @@ module Querious
     getter query_timeout : Time::Span?
     getter scan_bytes_limit : Int64?
     getter memory_limit_bytes : Int64?
+    getter restore_epoch : UInt64?
 
     @disk_manager : DiskManager?
     @spill_memory_budget : Int64?
+    @state_store : StateStore?
     @scanned_bytes = Atomic(Int64).new(0_i64)
     @query_memory_pool : Columnar::MemoryPool?
 
@@ -188,6 +216,8 @@ module Querious
       @spill_memory_budget : Int64? = nil,
       @scan_bytes_limit : Int64? = nil,
       @memory_limit_bytes : Int64? = nil,
+      @state_store : StateStore? = nil,
+      @restore_epoch : UInt64? = nil,
     )
       if (sl = @scan_bytes_limit) && sl < 0
         raise ArgumentError.new("scan_bytes_limit cannot be negative: #{sl}")
@@ -233,6 +263,10 @@ module Querious
 
     def spill_memory_budget : Int64?
       @spill_memory_budget || @runtime_env.spill_memory_budget
+    end
+
+    def state_store : StateStore?
+      @state_store || @runtime_env.state_store
     end
 
     def scanned_bytes : Int64
@@ -295,6 +329,10 @@ module Querious
 
     def output_ordering : Array(Physical::PhysicalSortExpr)?
       nil
+    end
+
+    def required_input_ordering : Array(Array(Physical::PhysicalSortExpr)?)
+      Array(Array(Physical::PhysicalSortExpr)?).new(children.size, nil)
     end
 
     @override_statistics : TableStatistics? = nil

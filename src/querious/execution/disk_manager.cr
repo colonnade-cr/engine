@@ -188,6 +188,60 @@ module Querious
             io.write(bytes) if bytes.size > 0
           end
         end
+      when Columnar::BinaryViewArray
+        row_count.times do |i|
+          if col.null?(i)
+            io.write_bytes(0_i32, IO::ByteFormat::LittleEndian)
+          else
+            bytes = col.raw_bytes(i)
+            io.write_bytes(bytes.size.to_i32, IO::ByteFormat::LittleEndian)
+            io.write(bytes) if bytes.size > 0
+          end
+        end
+      when Columnar::Decimal128Array
+        byte_len = row_count.to_i64 * Columnar::Decimal128Array::BYTE_WIDTH
+        io.write(Bytes.new(col.values.data_ptr, byte_len)) if byte_len > 0
+      when Columnar::IntervalArray
+        byte_len = row_count.to_i64 * col.byte_width
+        io.write(Bytes.new(col.values.data_ptr, byte_len)) if byte_len > 0
+      when Columnar::NullColumnArray
+        # No payload bytes needed for NullColumnArray
+      when Columnar::MapArray
+        total_entries = 0_i32
+        row_count.times do |i|
+          if col.null?(i)
+            io.write_bytes(0_i32, IO::ByteFormat::LittleEndian)
+          else
+            s, e = col.entry_range(i)
+            cnt = e - s
+            io.write_bytes(cnt, IO::ByteFormat::LittleEndian)
+            total_entries += cnt
+          end
+        end
+        io.write_bytes(total_entries, IO::ByteFormat::LittleEndian)
+        if total_entries > 0
+          elem_indices = Array(UInt32).new(total_entries)
+          row_count.times do |i|
+            next if col.null?(i)
+            s, e = col.entry_range(i)
+            k = s
+            while k < e
+              elem_indices << k.to_u32
+              k += 1
+            end
+          end
+          sel = Columnar::SelectionVector.from_indices(elem_indices)
+          begin
+            flat_entries = Columnar::Kernels.take(col.entries, sel)
+            begin
+              write_column(io, flat_entries, total_entries)
+            ensure
+              flat_entries.release
+            end
+          ensure
+            sel.release
+          end
+        end
       when Columnar::ListArray
         # Write per-row list lengths, then write flattened child values slice
         total_elems = 0_i32
@@ -296,6 +350,84 @@ module Querious
             builder.finish
           rescue ex
             builder.release
+            raise ex
+          end
+        when .binary_view?
+          builder = Columnar::BinaryViewArrayBuilder.new(row_count, pool: pool)
+          begin
+            row_count.times do |i|
+              str_len = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
+              if validity && validity.null?(i)
+                builder.append_null
+              else
+                if str_len > 0
+                  tmp = Bytes.new(str_len)
+                  io.read_fully(tmp)
+                  builder.append(tmp)
+                else
+                  builder.append(Bytes.empty)
+                end
+              end
+            end
+            validity.try(&.release)
+            builder.finish
+          rescue ex
+            builder.release
+            raise ex
+          end
+        when .decimal128?
+          byte_len = row_count.to_i64 * Columnar::Decimal128Array::BYTE_WIDTH
+          buf = Columnar::AlignedBuffer.allocate(byte_len, pool: pool, zero: false)
+          begin
+            io.read_fully(buf.to_slice) if byte_len > 0
+            Columnar::Decimal128Array.new(buf, row_count, validity, dt)
+          rescue ex
+            buf.release
+            raise ex
+          end
+        when .interval?
+          bw = dt.primitive_byte_width.not_nil!.to_i64
+          byte_len = row_count.to_i64 * bw
+          buf = Columnar::AlignedBuffer.allocate(byte_len, pool: pool, zero: false)
+          begin
+            io.read_fully(buf.to_slice) if byte_len > 0
+            Columnar::IntervalArray.new(buf, row_count, validity, dt)
+          rescue ex
+            buf.release
+            raise ex
+          end
+        when .null?
+          validity.try(&.release)
+          Columnar::NullColumnArray.new(row_count)
+        when .map?
+          offsets_buf = Columnar::AlignedBuffer.allocate((row_count.to_i64 + 1) * sizeof(Int32), pool: pool, zero: false)
+          begin
+            off_ptr = offsets_buf.as_ptr(Int32)
+            cur = 0_i32
+            off_ptr[0] = 0_i32
+            row_count.times do |i|
+              cnt = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
+              cur += cnt
+              off_ptr[i + 1] = cur
+            end
+            total_entries = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
+            entry_dt = Columnar::DataType.struct_type([
+              {dt.map_key_name, dt.map_key_type},
+              {dt.map_value_name, dt.map_value_type},
+            ])
+            entries = if total_entries > 0
+                        read_column(io, entry_dt, total_entries, pool).as(Columnar::StructArray)
+                      else
+                        ScalarValue.null(entry_dt).to_array(0, pool).as(Columnar::StructArray)
+                      end
+            begin
+              Columnar::MapArray.new(offsets_buf, entries, row_count, validity, 0, dt)
+            rescue ex
+              entries.release
+              raise ex
+            end
+          rescue ex
+            offsets_buf.release
             raise ex
           end
         when .list?

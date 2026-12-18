@@ -89,8 +89,111 @@ module Querious
       type : JoinType = JoinType::Inner,
       interval : IntervalBound? = nil,
       right_suffix : String = "_right",
+      filter : LogicalExpr? = nil,
     ) : LogicalPlanBuilder
-      LogicalPlanBuilder.new(Plan::Join.new(@plan, right.plan, on, type, interval, right_suffix))
+      LogicalPlanBuilder.new(Plan::Join.new(@plan, right.plan, on, type, interval, right_suffix, filter))
+    end
+
+    def cross_join(right : LogicalPlanBuilder, right_suffix : String = "_right") : LogicalPlanBuilder
+      LogicalPlanBuilder.new(Plan::CrossJoin.new(@plan, right.plan, right_suffix))
+    end
+
+    def select_columns(*names : String | Symbol) : LogicalPlanBuilder
+      exprs = Array(LogicalExpr).new(names.size)
+      names.each { |n| exprs << ColumnExpr.new(n.to_s) }
+      project(exprs)
+    end
+
+    def select_columns(names : Enumerable(String | Symbol)) : LogicalPlanBuilder
+      exprs = [] of LogicalExpr
+      names.each { |n| exprs << ColumnExpr.new(n.to_s) }
+      project(exprs)
+    end
+
+    def with_column(name : String | Symbol, expr : LogicalExpr) : LogicalPlanBuilder
+      col_name = name.to_s
+      exprs = [] of LogicalExpr
+      replaced = false
+      @plan.schema.fields.each do |f|
+        if f.name == col_name
+          exprs << expr.alias(col_name)
+          replaced = true
+        else
+          exprs << ColumnExpr.new(f.name)
+        end
+      end
+      exprs << expr.alias(col_name) unless replaced
+      project(exprs)
+    end
+
+    def with_column_renamed(old_name : String | Symbol, new_name : String | Symbol) : LogicalPlanBuilder
+      old_s = old_name.to_s
+      new_s = new_name.to_s
+      @plan.schema.index_of(old_s) # validate exists
+      exprs = @plan.schema.fields.map do |f|
+        if f.name == old_s
+          ColumnExpr.new(old_s).alias(new_s).as(LogicalExpr)
+        else
+          ColumnExpr.new(f.name).as(LogicalExpr)
+        end
+      end
+      project(exprs)
+    end
+
+    def drop_columns(*names : String | Symbol) : LogicalPlanBuilder
+      drop_set = Set(String).new
+      names.each { |n| drop_set.add(n.to_s) }
+      exprs = [] of LogicalExpr
+      @plan.schema.fields.each do |f|
+        exprs << ColumnExpr.new(f.name) unless drop_set.includes?(f.name)
+      end
+      project(exprs)
+    end
+
+    def sort(exprs : Array(SortExpr)) : LogicalPlanBuilder
+      LogicalPlanBuilder.new(Plan::Sort.new(@plan, exprs))
+    end
+
+    def sort(*exprs : SortExpr | LogicalExpr | String | Symbol) : LogicalPlanBuilder
+      list = Array(SortExpr).new(exprs.size)
+      exprs.each do |e|
+        case e
+        when SortExpr    then list << e
+        when LogicalExpr then list << SortExpr.new(e)
+        else                  list << SortExpr.new(ColumnExpr.new(e.to_s))
+        end
+      end
+      sort(list)
+    end
+
+    def distinct : LogicalPlanBuilder
+      LogicalPlanBuilder.new(Plan::Distinct.new(@plan))
+    end
+
+    def union(other : LogicalPlanBuilder) : LogicalPlanBuilder
+      LogicalPlanBuilder.new(Plan::SetOp.new(@plan, other.plan, SQL::SetOpKind::Union, all: true))
+    end
+
+    def union_distinct(other : LogicalPlanBuilder) : LogicalPlanBuilder
+      LogicalPlanBuilder.new(Plan::SetOp.new(@plan, other.plan, SQL::SetOpKind::Union, all: false))
+    end
+
+    def intersect(other : LogicalPlanBuilder, all : Bool = false) : LogicalPlanBuilder
+      LogicalPlanBuilder.new(Plan::SetOp.new(@plan, other.plan, SQL::SetOpKind::Intersect, all: all))
+    end
+
+    def except(other : LogicalPlanBuilder, all : Bool = false) : LogicalPlanBuilder
+      LogicalPlanBuilder.new(Plan::SetOp.new(@plan, other.plan, SQL::SetOpKind::Except, all: all))
+    end
+
+    def window(window_exprs : Array(LogicalExpr)) : LogicalPlanBuilder
+      LogicalPlanBuilder.new(Plan::Window.new(@plan, window_exprs))
+    end
+
+    def window(*window_exprs : LogicalExpr) : LogicalPlanBuilder
+      list = Array(LogicalExpr).new(window_exprs.size)
+      window_exprs.each { |w| list << w }
+      window(list)
     end
 
     def limit(fetch : Int64? = nil, skip : Int64 = 0_i64) : LogicalPlanBuilder
