@@ -17,6 +17,8 @@ module Querious
     #   is present, advancing watermarks automatically evict and release expired
     #   batches on both sides, keeping streaming memory bounded!
     class SymmetricHashJoinExec < ExecutionPlan
+      CHECKPOINT_MAGIC = 0x53484A31_u32 # "SHJ1"
+
       getter left : ExecutionPlan
       getter right : ExecutionPlan
       getter left_key_indices : Array(Int32)
@@ -25,6 +27,9 @@ module Querious
       getter left_time_index : Int32?
       getter right_time_index : Int32?
       getter schema : Columnar::Schema
+      getter state_store : StateStore?
+      getter operator_id : String
+      getter restore_epoch : UInt64?
 
       def initialize(
         @left : ExecutionPlan,
@@ -33,6 +38,9 @@ module Querious
         @right_key_indices : Array(Int32),
         @schema : Columnar::Schema,
         @interval : IntervalBound? = nil,
+        @state_store : StateStore? = nil,
+        @operator_id : String = "shj",
+        @restore_epoch : UInt64? = nil,
       )
         if iv = @interval
           @left_time_index = @left.schema.index_of(iv.left_time_col)
@@ -41,6 +49,40 @@ module Querious
           @left_time_index = nil
           @right_time_index = nil
         end
+      end
+
+      def checkpoint_key(epoch : UInt64) : String
+        "#{@operator_id}/checkpoint/#{epoch}"
+      end
+
+      # Validates and schedules checkpoint restoration for `epoch` from `StateStore`.
+      # Returns `true` if a valid checkpoint snapshot was found and verified, `false` otherwise.
+      # When `#execute` runs, the operator automatically loads the restored buffers and
+      # watermarks into its join state with zero `MemoryPool` leaks.
+      def restore_from_checkpoint(
+        epoch : UInt64,
+        pool : Columnar::MemoryPool,
+        partition : Int32 = 0,
+        state_store : StateStore? = nil,
+      ) : Bool
+        store = state_store || @state_store
+        return false unless store
+        payload = store.get(epoch, checkpoint_key(epoch), partition)
+        return false unless payload && !payload.empty?
+
+        # Validate payload integrity via a dry-run decode and immediately release buffers
+        tmp_left = SideState.new(@left_time_index, pool)
+        tmp_right = SideState.new(@right_time_index, pool)
+        begin
+          decode_checkpoint_payload(payload, tmp_left, tmp_right, pool)
+        ensure
+          tmp_left.release
+          tmp_right.release
+        end
+
+        @state_store = store if @state_store.nil?
+        @restore_epoch = epoch
+        true
       end
 
       def boundedness : Boundedness
@@ -61,7 +103,17 @@ module Querious
       end
 
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
-        SymmetricHashJoinExec.new(children[0], children[1], @left_key_indices, @right_key_indices, @schema, @interval)
+        SymmetricHashJoinExec.new(
+          children[0],
+          children[1],
+          @left_key_indices,
+          @right_key_indices,
+          @schema,
+          @interval,
+          @state_store,
+          @operator_id,
+          @restore_epoch,
+        )
       end
 
       def children : Array(ExecutionPlan)
@@ -71,7 +123,7 @@ module Querious
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         left_stream = @left.execute(partition, context)
         right_stream = @right.execute(partition, context)
-        spawn_symmetric_join(left_stream, right_stream, context)
+        spawn_symmetric_join(left_stream, right_stream, partition, context)
       end
 
       def describe(io : IO, indent : Int32 = 0) : Nil
@@ -184,6 +236,7 @@ module Querious
       private def spawn_symmetric_join(
         left_stream : RecordBatchStream,
         right_stream : RecordBatchStream,
+        partition : Int32,
         context : TaskContext,
       ) : RecordBatchStream
         pool = context.memory_pool
@@ -193,6 +246,8 @@ module Querious
         iv = @interval
         l_ti = @left_time_index
         r_ti = @right_time_index
+        store = @state_store || context.state_store
+        restore_ep = @restore_epoch || context.restore_epoch
 
         mux = Channel(SideEvent).new(context.channel_capacity * 2)
 
@@ -233,16 +288,124 @@ module Querious
           right_wm = Int64::MIN
           emitted_wm = Int64::MIN
 
+          # Two-input Chandy-Lamport barrier alignment state
+          active_barrier_epoch : UInt64? = nil
+          left_blocked = false
+          right_blocked = false
+          buffered_events = Deque(SideEvent).new
+          work_queue = Deque(SideEvent).new
+
           begin
+            # Auto-restore checkpointed state if requested
+            if store && restore_ep
+              if payload = store.get(restore_ep, checkpoint_key(restore_ep), partition)
+                unless payload.empty?
+                  left_wm, right_wm, emitted_wm = decode_checkpoint_payload(payload, left_state, right_state, pool)
+                end
+              end
+            end
+
             until left_done && right_done
               break if sender.cancelled?
-              ev = mux.receive?
+              ev = if !work_queue.empty?
+                     work_queue.shift
+                   else
+                     mux.receive?
+                   end
               break if ev.nil?
 
               msg = ev.message
-              case msg
-              when StreamError
+              if msg.is_a?(StreamError)
                 raise msg.exception
+              end
+
+              if msg.is_a?(CheckpointBarrier)
+                if active_ep = active_barrier_epoch
+                  if msg.epoch == active_ep
+                    if ev.is_left
+                      left_blocked = true
+                    else
+                      right_blocked = true
+                    end
+                  elsif msg.epoch > active_ep
+                    # Newer barrier on an already-blocked side: defer for the next epoch
+                    buffered_events << ev
+                    next
+                  else
+                    # Stale barrier
+                    next
+                  end
+                else
+                  active_barrier_epoch = msg.epoch
+                  left_blocked = ev.is_left || left_done
+                  right_blocked = !ev.is_left || right_done
+                end
+
+                if left_blocked && right_blocked
+                  ep = active_barrier_epoch.not_nil!
+                  active_barrier_epoch = nil
+                  left_blocked = false
+                  right_blocked = false
+
+                  if store
+                    payload = encode_checkpoint_payload(left_state, right_state, left_wm, right_wm, emitted_wm, pool)
+                    store.put(ep, checkpoint_key(ep), partition, payload)
+                  end
+                  break unless sender.send(CheckpointBarrier.new(ep))
+
+                  # Replay buffered post-barrier messages in arrival order before reading further from mux
+                  replayed = Deque(SideEvent).new(buffered_events.size + work_queue.size)
+                  until buffered_events.empty?
+                    replayed << buffered_events.shift
+                  end
+                  until work_queue.empty?
+                    replayed << work_queue.shift
+                  end
+                  work_queue = replayed
+                end
+                next
+              end
+
+              # If this side is currently blocked waiting for barrier alignment, buffer its message
+              if ev.is_left ? left_blocked : right_blocked
+                buffered_events << ev
+                next
+              end
+
+              # If a barrier is active on the OTHER side and THIS side ends before delivering it,
+              # unblock alignment first so the barrier completes cleanly before processing EOS.
+              if msg.is_a?(EndOfStream) && active_barrier_epoch
+                buffered_events << ev
+                if ev.is_left
+                  left_blocked = true
+                else
+                  right_blocked = true
+                end
+                if left_blocked && right_blocked
+                  ep = active_barrier_epoch.not_nil!
+                  active_barrier_epoch = nil
+                  left_blocked = false
+                  right_blocked = false
+
+                  if store
+                    payload = encode_checkpoint_payload(left_state, right_state, left_wm, right_wm, emitted_wm, pool)
+                    store.put(ep, checkpoint_key(ep), partition, payload)
+                  end
+                  break unless sender.send(CheckpointBarrier.new(ep))
+
+                  replayed = Deque(SideEvent).new(buffered_events.size + work_queue.size)
+                  until buffered_events.empty?
+                    replayed << buffered_events.shift
+                  end
+                  until work_queue.empty?
+                    replayed << work_queue.shift
+                  end
+                  work_queue = replayed
+                end
+                next
+              end
+
+              case msg
               when EndOfStream
                 if ev.is_left
                   left_done = true
@@ -268,9 +431,6 @@ module Querious
                   emitted_wm = joint
                   break unless sender.send(Watermark.new(joint))
                 end
-              when CheckpointBarrier
-                # Forward barrier downstream
-                break unless sender.send(msg)
               when Columnar::RecordBatch
                 raw_batch = msg
                 begin
@@ -298,6 +458,14 @@ module Querious
               end
             end
           ensure
+            until work_queue.empty?
+              m = work_queue.shift.message
+              m.release if m.is_a?(Columnar::RecordBatch)
+            end
+            until buffered_events.empty?
+              m = buffered_events.shift.message
+              m.release if m.is_a?(Columnar::RecordBatch)
+            end
             left_state.release
             right_state.release
             mux.close
@@ -309,6 +477,90 @@ module Querious
             right_stream.close
           end
         end
+      end
+
+      private def encode_checkpoint_payload(
+        left_state : SideState,
+        right_state : SideState,
+        left_wm : Int64,
+        right_wm : Int64,
+        emitted_wm : Int64,
+        pool : Columnar::MemoryPool,
+      ) : Bytes
+        io = IO::Memory.new
+        io.write_bytes(CHECKPOINT_MAGIC, IO::ByteFormat::LittleEndian)
+        io.write_bytes(left_wm, IO::ByteFormat::LittleEndian)
+        io.write_bytes(right_wm, IO::ByteFormat::LittleEndian)
+        io.write_bytes(emitted_wm, IO::ByteFormat::LittleEndian)
+
+        left_ids = left_state.batches.keys.sort!
+        io.write_bytes(left_ids.size.to_i32, IO::ByteFormat::LittleEndian)
+        left_ids.each do |bid|
+          ColumnarSpillCodec.write_batch(io, left_state.batches[bid].batch, pool)
+        end
+
+        right_ids = right_state.batches.keys.sort!
+        io.write_bytes(right_ids.size.to_i32, IO::ByteFormat::LittleEndian)
+        right_ids.each do |bid|
+          ColumnarSpillCodec.write_batch(io, right_state.batches[bid].batch, pool)
+        end
+
+        io.to_slice
+      end
+
+      private def decode_checkpoint_payload(
+        payload : Bytes,
+        left_state : SideState,
+        right_state : SideState,
+        pool : Columnar::MemoryPool,
+      ) : {Int64, Int64, Int64}
+        io = IO::Memory.new(payload, writable: false)
+        magic = io.read_bytes(UInt32, IO::ByteFormat::LittleEndian)
+        unless magic == CHECKPOINT_MAGIC
+          raise Error.new("Invalid SymmetricHashJoinExec checkpoint magic: 0x#{magic.to_s(16)}")
+        end
+
+        left_wm = io.read_bytes(Int64, IO::ByteFormat::LittleEndian)
+        right_wm = io.read_bytes(Int64, IO::ByteFormat::LittleEndian)
+        emitted_wm = io.read_bytes(Int64, IO::ByteFormat::LittleEndian)
+
+        left_count = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
+        left_count.times do
+          batch = ColumnarSpillCodec.read_batch(io, @left.schema, pool)
+          next unless batch
+          begin
+            next if batch.empty?
+            key_cols = @left_key_indices.map { |idx| batch[idx] }
+            encoded = Columnar::RowEncoder.encode(key_cols, batch.row_count, pool)
+            begin
+              left_state.insert_batch(batch, encoded, key_cols)
+            ensure
+              encoded.release
+            end
+          ensure
+            batch.release
+          end
+        end
+
+        right_count = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
+        right_count.times do
+          batch = ColumnarSpillCodec.read_batch(io, @right.schema, pool)
+          next unless batch
+          begin
+            next if batch.empty?
+            key_cols = @right_key_indices.map { |idx| batch[idx] }
+            encoded = Columnar::RowEncoder.encode(key_cols, batch.row_count, pool)
+            begin
+              right_state.insert_batch(batch, encoded, key_cols)
+            ensure
+              encoded.release
+            end
+          ensure
+            batch.release
+          end
+        end
+
+        {left_wm, right_wm, emitted_wm}
       end
 
       private def evict_expired(

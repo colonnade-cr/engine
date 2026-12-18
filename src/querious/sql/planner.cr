@@ -394,14 +394,15 @@ module Querious
           end
           Plan::Values.new(rows, schema)
         when .setting?
-          key = stmt.setting_name.not_nil!.downcase
+          raw_key = stmt.setting_name.not_nil!.downcase
+          key = raw_key.lchop("querious.")
           entries = config_entries(@session.config)
-          val = entries[key]? || raise SchemaError.new("Unknown configuration setting #{key.inspect}")
+          val = entries[key]? || raise SchemaError.new("Unknown configuration setting #{raw_key.inspect}")
           schema = Columnar::Schema.new([
             Columnar::Field.new("name", Columnar::DataType.utf8_view, nullable: false),
             Columnar::Field.new("value", Columnar::DataType.utf8_view, nullable: false),
           ])
-          Plan::Values.new([[LiteralExpr.new(ScalarValue.from(key)).as(LogicalExpr), LiteralExpr.new(ScalarValue.from(val)).as(LogicalExpr)]], schema)
+          Plan::Values.new([[LiteralExpr.new(ScalarValue.from(raw_key)).as(LogicalExpr), LiteralExpr.new(ScalarValue.from(val)).as(LogicalExpr)]], schema)
         else
           raise UnsupportedError.new("Unsupported SHOW kind #{stmt.kind}")
         end
@@ -452,7 +453,7 @@ module Querious
 
       private def plan_set(stmt : SetStatement) : LogicalPlan
         cfg = @session.config
-        key = stmt.name.downcase
+        key = stmt.name.downcase.lchop("querious.")
         val = stmt.value
         target_partitions = cfg.target_partitions
         batch_size = cfg.batch_size
@@ -1536,11 +1537,12 @@ module Querious
             rc = lookup_schema_column(right.schema, c) || raise SchemaError.new("USING column #{c.inspect} not found in right table")
             {lc, rc}
           end
-          join_plan = Plan::Join.new(left, right, equi, jc.join_type)
+          work_left, work_right, coerced_equi, temp_cols = coerce_join_keys(left, right, equi)
+          join_plan = Plan::Join.new(work_left, work_right, coerced_equi, jc.join_type)
           merged_scope = RelationScope.new
           merged_scope.merge_join(left_scope, right_scope, join_plan)
 
-          # Coalesce USING columns and drop duplicate right-side copies
+          # Coalesce USING columns and drop duplicate right-side copies (and any temporary key cast cols)
           using_set = equi.map { |l, _| l }.to_set
           right_drop = Set(String).new
           right_pair_by_left = {} of String => String
@@ -1553,7 +1555,7 @@ module Querious
 
           proj = [] of LogicalExpr
           join_plan.schema.fields.each do |f|
-            next if right_drop.includes?(f.name)
+            next if right_drop.includes?(f.name) || temp_cols.includes?(f.name)
             if using_set.includes?(f.name) && (jc.join_type.right? || jc.join_type.full?)
               r_out = right_pair_by_left[f.name]
               coalesced = CaseExpr.new(
@@ -1583,12 +1585,13 @@ module Querious
         residual = [] of SqlExpr
         interval : IntervalBound? = nil
 
-        # Track directional time bounds for interval extraction:
+        # Track directional event-time bounds for interval extraction:
         # `left.ts - right.ts >= lower_ns` and `left.ts - right.ts <= upper_ns`
         iv_left_col : String? = nil
         iv_right_col : String? = nil
         iv_lower : Int64? = nil
         iv_upper : Int64? = nil
+        iv_pieces = [] of SqlExpr
 
         conjuncts.each do |c|
           # Expand `a BETWEEN lo AND hi` into `a >= lo` and `a <= hi` for interval detection
@@ -1606,12 +1609,17 @@ module Querious
               equi_keys << pair
             elsif bound_part = try_extract_interval_bound(piece, left.schema, left_scope, right.schema, right_scope)
               lcol, rcol, is_lower, ns = bound_part
-              iv_left_col ||= lcol
-              iv_right_col ||= rcol
-              if is_lower
-                iv_lower = iv_lower ? Math.max(iv_lower.not_nil!, ns) : ns
+              if (iv_left_col.nil? || iv_left_col == lcol) && (iv_right_col.nil? || iv_right_col == rcol)
+                iv_left_col ||= lcol
+                iv_right_col ||= rcol
+                iv_pieces << piece
+                if is_lower
+                  iv_lower = iv_lower ? Math.max(iv_lower.not_nil!, ns) : ns
+                else
+                  iv_upper = iv_upper ? Math.min(iv_upper.not_nil!, ns) : ns
+                end
               else
-                iv_upper = iv_upper ? Math.min(iv_upper.not_nil!, ns) : ns
+                residual << piece
               end
             else
               residual << piece
@@ -1619,34 +1627,103 @@ module Querious
           end
         end
 
-        if iv_left_col && iv_right_col && iv_lower && iv_upper
+        if !equi_keys.empty? && iv_left_col && iv_right_col && iv_lower && iv_upper
           interval = IntervalBound.new(iv_left_col, iv_right_col, iv_lower, iv_upper)
+        else
+          # Never drop non-interval or one-sided timestamp predicates; push them into residual filter
+          residual.concat(iv_pieces)
         end
 
-        if !residual.empty? && (!jc.join_type.inner? || equi_keys.empty?)
+        work_left, work_right, coerced_equi, temp_cols = coerce_join_keys(left, right, equi_keys)
+
+        if !residual.empty? && (!jc.join_type.inner? || coerced_equi.empty?)
           # Non-equi join or outer join with residual ON filter -> Plan::Join(filter: ...) -> NestedLoopJoinExec!
-          temp_join = Plan::Join.new(left, right, equi_keys, jc.join_type, interval, filter: LiteralExpr.new(ScalarValue.from(true)))
+          temp_join = Plan::Join.new(work_left, work_right, coerced_equi, jc.join_type, interval, filter: LiteralExpr.new(ScalarValue.from(true)))
           merged_scope = RelationScope.new
           merged_scope.merge_join(left_scope, right_scope, temp_join)
           res_exprs = residual.map { |r| plan_expr(r, temp_join.schema, merged_scope) }
           combined = LogicalExpr.combine_conjuncts(res_exprs)
-          join_plan = Plan::Join.new(left, right, equi_keys, jc.join_type, interval, filter: combined)
-          return {join_plan, merged_scope}
+          result : LogicalPlan = Plan::Join.new(work_left, work_right, coerced_equi, jc.join_type, interval, filter: combined)
+          result = trim_temp_columns(result, temp_cols) unless temp_cols.empty?
+          return {result, merged_scope}
         end
 
-        join_plan = Plan::Join.new(left, right, equi_keys, jc.join_type, interval)
+        join_plan = Plan::Join.new(work_left, work_right, coerced_equi, jc.join_type, interval)
         merged_scope = RelationScope.new
         merged_scope.merge_join(left_scope, right_scope, join_plan)
 
-        result : LogicalPlan = join_plan
+        result = join_plan.as(LogicalPlan)
         unless residual.empty?
           res_exprs = residual.map { |r| plan_expr(r, result.schema, merged_scope) }
           if combined = LogicalExpr.combine_conjuncts(res_exprs)
             result = Plan::Filter.new(result, combined)
           end
         end
+        result = trim_temp_columns(result, temp_cols) unless temp_cols.empty?
 
         {result, merged_scope}
+      end
+
+      private def coerce_join_keys(
+        left : LogicalPlan,
+        right : LogicalPlan,
+        equi_keys : Array({String, String}),
+      ) : {LogicalPlan, LogicalPlan, Array({String, String}), Set(String)}
+        temp_cols = Set(String).new
+        return {left, right, equi_keys, temp_cols} if equi_keys.empty?
+
+        left_extras = [] of LogicalExpr
+        right_extras = [] of LogicalExpr
+        new_keys = Array({String, String}).new(equi_keys.size)
+
+        equi_keys.each do |lc, rc|
+          ldt = left.schema.field(lc).data_type
+          rdt = right.schema.field(rc).data_type
+          if ldt == rdt
+            new_keys << {lc, rc}
+          else
+            common = TypeCoercion.common_type(ldt, rdt)
+            new_lc = lc
+            new_rc = rc
+            if ldt != common
+              new_lc = "__jk_l_#{@subq_counter += 1}"
+              left_extras << CastExpr.new(ColumnExpr.new(lc), common).alias(new_lc)
+              temp_cols.add(new_lc)
+            end
+            if rdt != common
+              new_rc = "__jk_r_#{@subq_counter += 1}"
+              right_extras << CastExpr.new(ColumnExpr.new(rc), common).alias(new_rc)
+              temp_cols.add(new_rc)
+            end
+            new_keys << {new_lc, new_rc}
+          end
+        end
+
+        work_left = if left_extras.empty?
+                      left
+                    else
+                      exprs = left.schema.fields.map { |f| ColumnExpr.new(f.name).as(LogicalExpr) }
+                      exprs.concat(left_extras)
+                      Plan::Projection.new(left, exprs).as(LogicalPlan)
+                    end
+
+        work_right = if right_extras.empty?
+                       right
+                     else
+                       exprs = right.schema.fields.map { |f| ColumnExpr.new(f.name).as(LogicalExpr) }
+                       exprs.concat(right_extras)
+                       Plan::Projection.new(right, exprs).as(LogicalPlan)
+                     end
+
+        {work_left, work_right, new_keys, temp_cols}
+      end
+
+      private def trim_temp_columns(plan : LogicalPlan, temp_cols : Set(String)) : LogicalPlan
+        keep = [] of LogicalExpr
+        plan.schema.fields.each do |f|
+          keep << ColumnExpr.new(f.name) unless temp_cols.includes?(f.name)
+        end
+        Plan::Projection.new(plan, keep)
       end
 
       private def split_sql_and(expr : SqlExpr) : Array(SqlExpr)
@@ -1696,9 +1773,11 @@ module Querious
 
         lcol = resolve_ident_in_side(expr.left.as(SqlIdent), left_schema, left_scope)
         return nil unless lcol
+        return nil unless left_schema.field(lcol).data_type.kind.timestamp?
 
         rcol, offset = extract_col_plus_interval(expr.right, right_schema, right_scope)
         return nil unless rcol
+        return nil unless right_schema.field(rcol).data_type.kind.timestamp?
 
         {lcol, rcol, expr.op.gte?, offset}
       end
@@ -1875,13 +1954,28 @@ module Querious
           agg_plan = Plan::Filter.new(agg_plan, hav_expr)
         end
 
+        # Support window functions evaluated over aggregated groups (SQL order: GROUP BY -> HAVING -> WINDOW -> SELECT)
+        win_by_key : Hash(String, String)? = nil
+        if sel.projection.any? { |item| item.is_a?(ExprItem) && contains_window?(item.expr) }
+          win_exprs = [] of LogicalExpr
+          wmap = {} of String => String
+          agg_schema = agg_plan.schema
+          sel.projection.each do |item|
+            if item.is_a?(ExprItem)
+              extract_windows_post_agg(item.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, win_exprs, wmap)
+            end
+          end
+          agg_plan = Plan::Window.new(agg_plan, win_exprs) unless win_exprs.empty?
+          win_by_key = wmap
+        end
+
         proj_exprs = [] of LogicalExpr
         sel.projection.each do |item|
           case item
           when WildcardItem
             agg_plan.schema.fields.each { |f| proj_exprs << ColumnExpr.new(f.name) }
           when ExprItem
-            e = plan_post_agg_expr(item.expr, in_schema, agg_plan.schema, scope, group_names, agg_by_key)
+            e = plan_post_agg_expr(item.expr, in_schema, agg_plan.schema, scope, group_names, agg_by_key, nil, nil, nil, win_by_key)
             proj_exprs << (item.alias_name ? e.alias(item.alias_name.not_nil!) : e)
           end
         end
@@ -2053,7 +2147,11 @@ module Querious
       ) : Nil
         case expr
         when SqlFunction
-          if agg = try_build_aggregate(expr, schema, scope)
+          if over = expr.over
+            expr.args.each { |a| extract_aggregates(a, schema, scope, agg_exprs, agg_by_key) }
+            over.partition_by.each { |p| extract_aggregates(p, schema, scope, agg_exprs, agg_by_key) }
+            over.order_by.each { |ob| extract_aggregates(ob.expr, schema, scope, agg_exprs, agg_by_key) }
+          elsif agg = try_build_aggregate(expr, schema, scope)
             key = agg.to_s
             unless agg_by_key.has_key?(key)
               col_name = "__agg_#{agg_exprs.size}"
@@ -2103,6 +2201,104 @@ module Querious
         end
       end
 
+      private def extract_windows_post_agg(
+        expr : SqlExpr,
+        in_schema : Columnar::Schema,
+        agg_schema : Columnar::Schema,
+        scope : RelationScope,
+        group_names : Hash(String, String),
+        agg_by_key : Hash(String, String),
+        select_aliases : Hash(String, SqlExpr)?,
+        win_exprs : Array(LogicalExpr),
+        win_by_key : Hash(String, String),
+      ) : Nil
+        case expr
+        when SqlFunction
+          if over = expr.over
+            w = build_window_expr_post_agg(expr, over, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases)
+            key = w.to_s
+            unless win_by_key.has_key?(key)
+              col_name = "__win_#{win_exprs.size}"
+              win_by_key[key] = col_name
+              win_exprs << w.alias(col_name)
+            end
+          else
+            expr.args.each { |a| extract_windows_post_agg(a, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, win_exprs, win_by_key) }
+          end
+        when SqlBinary
+          extract_windows_post_agg(expr.left, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, win_exprs, win_by_key)
+          extract_windows_post_agg(expr.right, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, win_exprs, win_by_key)
+        when SqlExtendedBinary
+          extract_windows_post_agg(expr.left, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, win_exprs, win_by_key)
+          extract_windows_post_agg(expr.right, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, win_exprs, win_by_key)
+        when SqlUnary  then extract_windows_post_agg(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, win_exprs, win_by_key)
+        when SqlCast   then extract_windows_post_agg(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, win_exprs, win_by_key)
+        when SqlIsNull then extract_windows_post_agg(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, win_exprs, win_by_key)
+        when SqlIsBool then extract_windows_post_agg(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, win_exprs, win_by_key)
+        when SqlBetween
+          extract_windows_post_agg(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, win_exprs, win_by_key)
+          extract_windows_post_agg(expr.low, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, win_exprs, win_by_key)
+          extract_windows_post_agg(expr.high, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, win_exprs, win_by_key)
+        when SqlCase
+          expr.branches.each do |c, v|
+            extract_windows_post_agg(c, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, win_exprs, win_by_key)
+            extract_windows_post_agg(v, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, win_exprs, win_by_key)
+          end
+          if e = expr.else_expr
+            extract_windows_post_agg(e, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, win_exprs, win_by_key)
+          end
+        end
+      end
+
+      private def build_window_expr_post_agg(
+        fn : SqlFunction,
+        over : SqlWindowSpec,
+        in_schema : Columnar::Schema,
+        agg_schema : Columnar::Schema,
+        scope : RelationScope,
+        group_names : Hash(String, String),
+        agg_by_key : Hash(String, String),
+        select_aliases : Hash(String, SqlExpr)?,
+      ) : WindowExpr
+        wfunc, udwf = resolve_window_func(fn)
+        args = fn.args.map { |a| plan_post_agg_expr(a, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases).as(LogicalExpr) }
+        parts = over.partition_by.map { |p| plan_post_agg_expr(p, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases).as(LogicalExpr) }
+        orders = over.order_by.map do |ob|
+          SortExpr.new(plan_post_agg_expr(ob.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases), asc: ob.asc?, nulls_first: ob.nulls_first?)
+        end
+        WindowExpr.new(wfunc, args, parts, orders, frame: over.frame, udwf: udwf)
+      end
+
+      private def resolve_window_func(fn : SqlFunction) : {WindowFunc, WindowUDF?}
+        udwf : WindowUDF? = nil
+        wfunc = case fn.name.upcase
+                when "ROW_NUMBER"   then WindowFunc::RowNumber
+                when "RANK"         then WindowFunc::Rank
+                when "DENSE_RANK"   then WindowFunc::DenseRank
+                when "NTILE"        then WindowFunc::Ntile
+                when "PERCENT_RANK" then WindowFunc::PercentRank
+                when "CUME_DIST"    then WindowFunc::CumeDist
+                when "LAG"          then WindowFunc::Lag
+                when "LEAD"         then WindowFunc::Lead
+                when "SUM"          then WindowFunc::Sum
+                when "AVG"          then WindowFunc::Avg
+                when "MIN"          then WindowFunc::Min
+                when "MAX"          then WindowFunc::Max
+                when "COUNT"        then fn.wildcard? ? WindowFunc::CountAll : WindowFunc::Count
+                when "FIRST_VALUE"  then WindowFunc::FirstValue
+                when "LAST_VALUE"   then WindowFunc::LastValue
+                when "NTH_VALUE"    then WindowFunc::NthValue
+                else
+                  if custom = @session.udwf?(fn.name)
+                    udwf = custom
+                    WindowFunc::Udf
+                  else
+                    raise UnsupportedError.new("Unsupported window function #{fn.name.inspect}")
+                  end
+                end
+        {wfunc, udwf}
+      end
+
       private def plan_post_agg_expr(
         expr : SqlExpr,
         in_schema : Columnar::Schema,
@@ -2113,10 +2309,11 @@ module Querious
         select_aliases : Hash(String, SqlExpr)? = nil,
         active_grouping_keys : Set(String)? = nil,
         all_group_types : Hash(String, Columnar::DataType)? = nil,
+        win_by_key : Hash(String, String)? = nil,
       ) : LogicalExpr
         # If the whole non-aggregate expression matches a GROUP BY expression (e.g. COALESCE(...), CASE ... END),
         # substitute the aggregated group key column directly instead of requiring inner columns individually.
-        unless expr.is_a?(SqlIdent) || expr.is_a?(SqlLiteral) || contains_aggregate?(expr)
+        unless expr.is_a?(SqlIdent) || expr.is_a?(SqlLiteral) || contains_aggregate?(expr) || contains_window?(expr)
           begin
             planned_full = plan_expr(expr, in_schema, scope)
             if gname = group_names[planned_full.to_s]?
@@ -2131,6 +2328,10 @@ module Querious
 
         case expr
         when SqlFunction
+          if (over = expr.over) && (wmap = win_by_key)
+            w = build_window_expr_post_agg(expr, over, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases)
+            return ColumnExpr.new(wmap[w.to_s])
+          end
           if expr.name.upcase == "GROUPING"
             raise ParseError.new("GROUPING() expects at least 1 argument", Span.new(1, 1, 0)) if expr.args.empty?
             mask = 0_i64
@@ -2150,7 +2351,7 @@ module Querious
             return ColumnExpr.new(col_name)
           end
           args = Array(LogicalExpr).new(expr.args.size)
-          expr.args.each { |a| args << plan_post_agg_expr(a, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types).as(LogicalExpr) }
+          expr.args.each { |a| args << plan_post_agg_expr(a, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key).as(LogicalExpr) }
           plan_scalar_function(expr.name, args)
         when SqlIdent
           if expr.parts.size == 1 && (expr.parts[0] == "window_start" || expr.parts[0] == "window_end")
@@ -2180,55 +2381,55 @@ module Querious
         when SqlInterval
           LiteralExpr.new(ScalarValue.interval(expr.to_interval))
         when SqlBinary
-          l = plan_post_agg_expr(expr.left, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types)
-          r = plan_post_agg_expr(expr.right, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types)
+          l = plan_post_agg_expr(expr.left, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key)
+          r = plan_post_agg_expr(expr.right, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key)
           BinaryExpr.new(l, expr.op, r)
         when SqlExtendedBinary
-          l = plan_post_agg_expr(expr.left, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types)
-          r = plan_post_agg_expr(expr.right, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types)
+          l = plan_post_agg_expr(expr.left, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key)
+          r = plan_post_agg_expr(expr.right, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key)
           ExtendedBinaryExpr.new(l, map_extended_op(expr.op), r)
         when SqlUnary
-          inner = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types)
+          inner = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key)
           expr.op.not? ? NotExpr.new(inner) : BinaryExpr.new(LiteralExpr.new(ScalarValue.from(0_i64)), BinaryOp::Sub, inner)
         when SqlCast
-          inner = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types)
+          inner = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key)
           CastExpr.new(inner, expr.data_type)
         when SqlIsNull
-          inner = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types)
+          inner = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key)
           IsNullExpr.new(inner, expr.negated?)
         when SqlIsBool
-          inner = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types)
+          inner = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key)
           IsBoolExpr.new(inner, expected: expr.expected?, negated: expr.negated?)
         when SqlArrayLiteral
-          elems = expr.elements.map { |it| plan_post_agg_expr(it, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types).as(LogicalExpr) }
+          elems = expr.elements.map { |it| plan_post_agg_expr(it, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key).as(LogicalExpr) }
           ArrayLiteralExpr.new(elems)
         when SqlSubscript
-          base = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types)
-          idx = plan_post_agg_expr(expr.index, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types)
+          base = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key)
+          idx = plan_post_agg_expr(expr.index, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key)
           SubscriptExpr.new(base, idx)
         when SqlLike
-          e = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types)
-          p = plan_post_agg_expr(expr.pattern, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types)
+          e = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key)
+          p = plan_post_agg_expr(expr.pattern, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key)
           LikeExpr.new(e, p, expr.case_insensitive?, expr.negated?, expr.escape)
         when SqlInList
-          e = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types)
-          list = expr.list.map { |it| plan_post_agg_expr(it, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types).as(LogicalExpr) }
+          e = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key)
+          list = expr.list.map { |it| plan_post_agg_expr(it, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key).as(LogicalExpr) }
           InListExpr.new(e, list, expr.negated?)
         when SqlBetween
-          val = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types)
-          lo = plan_post_agg_expr(expr.low, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types)
-          hi = plan_post_agg_expr(expr.high, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types)
+          val = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key)
+          lo = plan_post_agg_expr(expr.low, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key)
+          hi = plan_post_agg_expr(expr.high, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key)
           between = val.gte(lo).and(val.lte(hi))
           expr.negated? ? between.not : between
         when SqlCase
           branches = Array({LogicalExpr, LogicalExpr}).new(expr.branches.size)
           expr.branches.each do |c, v|
             branches << {
-              plan_post_agg_expr(c, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types).as(LogicalExpr),
-              plan_post_agg_expr(v, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types).as(LogicalExpr),
+              plan_post_agg_expr(c, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key).as(LogicalExpr),
+              plan_post_agg_expr(v, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key).as(LogicalExpr),
             }
           end
-          else_e = expr.else_expr.try { |e| plan_post_agg_expr(e, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types) }
+          else_e = expr.else_expr.try { |e| plan_post_agg_expr(e, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key) }
           CaseExpr.new(branches, else_e)
         else
           raise UnsupportedError.new("Unsupported post-aggregate SQL expression #{expr.class}")
@@ -2392,7 +2593,11 @@ module Querious
       private def contains_aggregate?(expr : SqlExpr) : Bool
         case expr
         when SqlFunction
-          return false if expr.over # Window function OVER (...), not a grouped aggregate
+          if over = expr.over
+            return expr.args.any? { |a| contains_aggregate?(a) } ||
+              over.partition_by.any? { |p| contains_aggregate?(p) } ||
+              over.order_by.any? { |ob| contains_aggregate?(ob.expr) }
+          end
           return true if aggregate_name?(expr.name)
           expr.args.any? { |a| contains_aggregate?(a) }
         when SqlBinary         then contains_aggregate?(expr.left) || contains_aggregate?(expr.right)
@@ -2563,32 +2768,7 @@ module Querious
         schema : Columnar::Schema,
         scope : RelationScope,
       ) : WindowExpr
-        udwf : WindowUDF? = nil
-        wfunc = case fn.name.upcase
-                when "ROW_NUMBER"   then WindowFunc::RowNumber
-                when "RANK"         then WindowFunc::Rank
-                when "DENSE_RANK"   then WindowFunc::DenseRank
-                when "NTILE"        then WindowFunc::Ntile
-                when "PERCENT_RANK" then WindowFunc::PercentRank
-                when "CUME_DIST"    then WindowFunc::CumeDist
-                when "LAG"          then WindowFunc::Lag
-                when "LEAD"         then WindowFunc::Lead
-                when "SUM"          then WindowFunc::Sum
-                when "AVG"          then WindowFunc::Avg
-                when "MIN"          then WindowFunc::Min
-                when "MAX"          then WindowFunc::Max
-                when "COUNT"        then fn.wildcard? ? WindowFunc::CountAll : WindowFunc::Count
-                when "FIRST_VALUE"  then WindowFunc::FirstValue
-                when "LAST_VALUE"   then WindowFunc::LastValue
-                when "NTH_VALUE"    then WindowFunc::NthValue
-                else
-                  if custom = @session.udwf?(fn.name)
-                    udwf = custom
-                    WindowFunc::Udf
-                  else
-                    raise UnsupportedError.new("Unsupported window function #{fn.name.inspect}")
-                  end
-                end
+        wfunc, udwf = resolve_window_func(fn)
 
         args = Array(LogicalExpr).new(fn.args.size)
         fn.args.each { |a| args << plan_expr(a, schema, scope).as(LogicalExpr) }

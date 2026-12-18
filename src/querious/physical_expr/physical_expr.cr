@@ -1630,35 +1630,92 @@ module Querious
 
     def evaluate(batch : Columnar::RecordBatch, pool : Columnar::MemoryPool) : Columnar::ColumnArray
       len = batch.row_count
-      conds = Array(Columnar::BooleanArray).new(@branches.size)
-      vals = Array(Columnar::ColumnArray).new(@branches.size)
-      else_arr : Columnar::ColumnArray? = nil
+      branch_vals = [] of Columnar::ColumnArray
+      row_owner = Array(Int32).new(len, -1)
+      row_pos = Array(Int32).new(len, 0)
+      remaining = Array(Int32).new(len) { |i| i }
 
       begin
         @branches.each do |c_expr, v_expr|
-          c_raw = c_expr.evaluate(batch, pool)
-          c_dense = Querious.materialize_if_constant(c_raw, pool)
-          c_raw.release unless c_dense.same?(c_raw)
-          conds << c_dense.as(Columnar::BooleanArray)
+          break if remaining.empty?
 
-          v_raw = v_expr.evaluate(batch, pool)
-          v_dense = Querious.materialize_if_constant(v_raw, pool)
-          v_raw.release unless v_dense.same?(v_raw)
-          vals << v_dense
+          cond_batch = take_sub_batch(batch, remaining, pool)
+          matched = [] of Int32
+          next_remaining = [] of Int32
+          begin
+            c_raw = c_expr.evaluate(cond_batch, pool)
+            begin
+              c_dense = Querious.materialize_if_constant(c_raw, pool)
+              begin
+                if c_dense.is_a?(Columnar::BooleanArray)
+                  remaining.each_with_index do |orig_r, sub_i|
+                    if c_dense.valid?(sub_i) && c_dense.raw_value(sub_i)
+                      matched << orig_r
+                    else
+                      next_remaining << orig_r
+                    end
+                  end
+                else
+                  next_remaining.concat(remaining)
+                end
+              ensure
+                c_dense.release unless c_dense.same?(c_raw)
+              end
+            ensure
+              c_raw.release
+            end
+          ensure
+            cond_batch.release
+          end
+
+          unless matched.empty?
+            then_batch = take_sub_batch(batch, matched, pool)
+            begin
+              v_raw = v_expr.evaluate(then_batch, pool)
+              begin
+                v_dense = Querious.materialize_if_constant(v_raw, pool)
+                v_owned = v_dense.same?(v_raw) ? v_raw.retain : v_dense
+                b_idx = branch_vals.size
+                branch_vals << v_owned
+                matched.each_with_index do |orig_r, pos|
+                  row_owner[orig_r] = b_idx
+                  row_pos[orig_r] = pos
+                end
+              ensure
+                v_raw.release
+              end
+            ensure
+              then_batch.release
+            end
+          end
+
+          remaining = next_remaining
         end
 
-        if e = @else_expr
-          e_raw = e.evaluate(batch, pool)
-          e_dense = Querious.materialize_if_constant(e_raw, pool)
-          e_raw.release unless e_dense.same?(e_raw)
-          else_arr = e_dense
+        if !remaining.empty? && (e = @else_expr)
+          else_batch = take_sub_batch(batch, remaining, pool)
+          begin
+            e_raw = e.evaluate(else_batch, pool)
+            begin
+              e_dense = Querious.materialize_if_constant(e_raw, pool)
+              e_owned = e_dense.same?(e_raw) ? e_raw.retain : e_dense
+              b_idx = branch_vals.size
+              branch_vals << e_owned
+              remaining.each_with_index do |orig_r, pos|
+                row_owner[orig_r] = b_idx
+                row_pos[orig_r] = pos
+              end
+            ensure
+              e_raw.release
+            end
+          ensure
+            else_batch.release
+          end
         end
 
-        select_rows(conds, vals, else_arr, len, pool)
+        scatter_rows(branch_vals, row_owner, row_pos, len, pool)
       ensure
-        conds.each(&.release)
-        vals.each(&.release)
-        else_arr.try(&.release)
+        branch_vals.each(&.release)
       end
     end
 
@@ -1666,44 +1723,64 @@ module Querious
       io << "CASE ..."
     end
 
-    private def select_rows(
-      conds : Array(Columnar::BooleanArray),
+    private def take_sub_batch(
+      batch : Columnar::RecordBatch,
+      rows : Array(Int32),
+      pool : Columnar::MemoryPool,
+    ) : Columnar::RecordBatch
+      return batch.retain if rows.size == batch.row_count && !batch.filtered?
+      sel = batch.selection
+      phys_rows = sel ? rows.map { |r| sel[r].to_i32 } : rows
+      cols = Array(Columnar::ColumnArray).new(batch.column_count)
+      begin
+        batch.columns.each do |col|
+          cols << Columnar::Kernels.take_nullable(col, phys_rows, pool)
+        end
+        Columnar::RecordBatch.new(batch.schema, cols, rows.size, nil)
+      rescue ex
+        cols.each(&.release)
+        raise ex
+      end
+    end
+
+    private def scatter_rows(
       vals : Array(Columnar::ColumnArray),
-      else_arr : Columnar::ColumnArray?,
+      row_owner : Array(Int32),
+      row_pos : Array(Int32),
       len : Int32,
       pool : Columnar::MemoryPool,
     ) : Columnar::ColumnArray
       case @data_type.kind
       when .int8?
-        select_primitive(Int8, conds, vals, else_arr, len, pool)
+        scatter_primitive(Int8, vals, row_owner, row_pos, len, pool)
       when .int16?
-        select_primitive(Int16, conds, vals, else_arr, len, pool)
+        scatter_primitive(Int16, vals, row_owner, row_pos, len, pool)
       when .int32?, .date32?
-        select_primitive(Int32, conds, vals, else_arr, len, pool)
+        scatter_primitive(Int32, vals, row_owner, row_pos, len, pool)
       when .int64?, .timestamp?, .duration?
-        select_primitive(Int64, conds, vals, else_arr, len, pool)
+        scatter_primitive(Int64, vals, row_owner, row_pos, len, pool)
       when .uint8?
-        select_primitive(UInt8, conds, vals, else_arr, len, pool)
+        scatter_primitive(UInt8, vals, row_owner, row_pos, len, pool)
       when .uint16?
-        select_primitive(UInt16, conds, vals, else_arr, len, pool)
+        scatter_primitive(UInt16, vals, row_owner, row_pos, len, pool)
       when .uint32?
-        select_primitive(UInt32, conds, vals, else_arr, len, pool)
+        scatter_primitive(UInt32, vals, row_owner, row_pos, len, pool)
       when .uint64?
-        select_primitive(UInt64, conds, vals, else_arr, len, pool)
+        scatter_primitive(UInt64, vals, row_owner, row_pos, len, pool)
       when .float64?
-        select_primitive(Float64, conds, vals, else_arr, len, pool)
+        scatter_primitive(Float64, vals, row_owner, row_pos, len, pool)
       when .float32?
-        select_primitive(Float32, conds, vals, else_arr, len, pool)
+        scatter_primitive(Float32, vals, row_owner, row_pos, len, pool)
       when .boolean?
-        select_boolean(conds, vals, else_arr, len, pool)
+        scatter_boolean(vals, row_owner, row_pos, len, pool)
       when .utf8_view?
-        select_utf8(conds, vals, else_arr, len, pool)
+        scatter_utf8(vals, row_owner, row_pos, len, pool)
       when .binary_view?
-        select_binary(conds, vals, else_arr, len, pool)
+        scatter_binary(vals, row_owner, row_pos, len, pool)
       when .decimal128?
-        select_decimal128(conds, vals, else_arr, len, pool)
+        scatter_decimal128(vals, row_owner, row_pos, len, pool)
       when .interval?
-        select_interval(conds, vals, else_arr, len, pool)
+        scatter_interval(vals, row_owner, row_pos, len, pool)
       when .null?
         Columnar::NullColumnArray.new(len)
       else
@@ -1711,35 +1788,27 @@ module Querious
       end
     end
 
-    private def select_binary(
-      conds : Array(Columnar::BooleanArray),
+    private def scatter_binary(
       vals : Array(Columnar::ColumnArray),
-      else_arr : Columnar::ColumnArray?,
+      row_owner : Array(Int32),
+      row_pos : Array(Int32),
       len : Int32,
       pool : Columnar::MemoryPool,
     ) : Columnar::BinaryViewArray
       builder = Columnar::BinaryViewArrayBuilder.new(len, pool: pool)
       begin
         len.times do |r|
-          matched = false
-          conds.each_with_index do |c, b|
-            if c.valid?(r) && c.raw_value(r)
-              src = vals[b]
-              if src.is_a?(Columnar::BinaryViewArray) && src.valid?(r)
-                builder.append(src.raw_bytes(r))
-              else
-                builder.append_null
-              end
-              matched = true
-              break
-            end
-          end
-          unless matched
-            if (te = else_arr) && te.is_a?(Columnar::BinaryViewArray) && te.valid?(r)
-              builder.append(te.raw_bytes(r))
+          owner = row_owner[r]
+          if owner >= 0
+            src = vals[owner]
+            pos = row_pos[r]
+            if src.is_a?(Columnar::BinaryViewArray) && src.valid?(pos)
+              builder.append(src.raw_bytes(pos))
             else
               builder.append_null
             end
+          else
+            builder.append_null
           end
         end
         builder.finish
@@ -1749,35 +1818,27 @@ module Querious
       end
     end
 
-    private def select_decimal128(
-      conds : Array(Columnar::BooleanArray),
+    private def scatter_decimal128(
       vals : Array(Columnar::ColumnArray),
-      else_arr : Columnar::ColumnArray?,
+      row_owner : Array(Int32),
+      row_pos : Array(Int32),
       len : Int32,
       pool : Columnar::MemoryPool,
     ) : Columnar::Decimal128Array
       builder = Columnar::Decimal128ArrayBuilder.new(@data_type, len, pool: pool)
       begin
         len.times do |r|
-          matched = false
-          conds.each_with_index do |c, b|
-            if c.valid?(r) && c.raw_value(r)
-              src = vals[b]
-              if src.is_a?(Columnar::Decimal128Array) && src.valid?(r)
-                builder.append(src.raw_value(r))
-              else
-                builder.append_null
-              end
-              matched = true
-              break
-            end
-          end
-          unless matched
-            if (te = else_arr) && te.is_a?(Columnar::Decimal128Array) && te.valid?(r)
-              builder.append(te.raw_value(r))
+          owner = row_owner[r]
+          if owner >= 0
+            src = vals[owner]
+            pos = row_pos[r]
+            if src.is_a?(Columnar::Decimal128Array) && src.valid?(pos)
+              builder.append(src.raw_value(pos))
             else
               builder.append_null
             end
+          else
+            builder.append_null
           end
         end
         builder.finish
@@ -1787,10 +1848,10 @@ module Querious
       end
     end
 
-    private def select_interval(
-      conds : Array(Columnar::BooleanArray),
+    private def scatter_interval(
       vals : Array(Columnar::ColumnArray),
-      else_arr : Columnar::ColumnArray?,
+      row_owner : Array(Int32),
+      row_pos : Array(Int32),
       len : Int32,
       pool : Columnar::MemoryPool,
     ) : Columnar::IntervalArray
@@ -1798,25 +1859,17 @@ module Querious
       builder = Columnar::IntervalArrayBuilder.new(unit, len, pool: pool)
       begin
         len.times do |r|
-          matched = false
-          conds.each_with_index do |c, b|
-            if c.valid?(r) && c.raw_value(r)
-              src = vals[b]
-              if src.is_a?(Columnar::IntervalArray) && (v = src[r])
-                builder.append(v)
-              else
-                builder.append_null
-              end
-              matched = true
-              break
-            end
-          end
-          unless matched
-            if (te = else_arr) && te.is_a?(Columnar::IntervalArray) && (v = te[r])
+          owner = row_owner[r]
+          if owner >= 0
+            src = vals[owner]
+            pos = row_pos[r]
+            if src.is_a?(Columnar::IntervalArray) && (v = src[pos])
               builder.append(v)
             else
               builder.append_null
             end
+          else
+            builder.append_null
           end
         end
         builder.finish
@@ -1826,56 +1879,41 @@ module Querious
       end
     end
 
-    private def select_primitive(
+    private def scatter_primitive(
       type : T.class,
-      conds : Array(Columnar::BooleanArray),
       vals : Array(Columnar::ColumnArray),
-      else_arr : Columnar::ColumnArray?,
+      row_owner : Array(Int32),
+      row_pos : Array(Int32),
       len : Int32,
       pool : Columnar::MemoryPool,
     ) : Columnar::PrimitiveArray(T) forall T
       out_buf = Columnar::AlignedBuffer.allocate(len * sizeof(T), pool: pool, zero: true)
       out_ptr = out_buf.as_ptr(T)
       vb = Columnar::ValidityBitmapBuilder.new(len, pool: pool)
-      typed_vals = vals.map(&.as(Columnar::PrimitiveArray(T)))
-      typed_else = else_arr.try(&.as(Columnar::PrimitiveArray(T)))
 
       len.times do |r|
-        matched = false
-        conds.each_with_index do |c, b|
-          if c.valid?(r) && c.raw_value(r)
-            src = typed_vals[b]
-            if src.valid?(r)
-              out_ptr[r] = src.raw_value(r)
-              vb.append(true)
-            else
-              vb.append(false)
-            end
-            matched = true
-            break
-          end
-        end
-        unless matched
-          if te = typed_else
-            if te.valid?(r)
-              out_ptr[r] = te.raw_value(r)
-              vb.append(true)
-            else
-              vb.append(false)
-            end
+        owner = row_owner[r]
+        if owner >= 0
+          src = vals[owner]
+          pos = row_pos[r]
+          if src.is_a?(Columnar::PrimitiveArray(T)) && src.valid?(pos)
+            out_ptr[r] = src.raw_value(pos)
+            vb.append(true)
           else
             vb.append(false)
           end
+        else
+          vb.append(false)
         end
       end
 
       Columnar::PrimitiveArray(T).new(out_buf, len, vb.finish, @data_type)
     end
 
-    private def select_boolean(
-      conds : Array(Columnar::BooleanArray),
+    private def scatter_boolean(
       vals : Array(Columnar::ColumnArray),
-      else_arr : Columnar::ColumnArray?,
+      row_owner : Array(Int32),
+      row_pos : Array(Int32),
       len : Int32,
       pool : Columnar::MemoryPool,
     ) : Columnar::BooleanArray
@@ -1883,77 +1921,48 @@ module Querious
       val_buf = Columnar::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
       val_ptr = val_buf.data_ptr
       vb = Columnar::ValidityBitmapBuilder.new(len, pool: pool)
-      typed_vals = vals.map(&.as(Columnar::BooleanArray))
-      typed_else = else_arr.try(&.as(Columnar::BooleanArray))
 
       len.times do |r|
-        matched = false
-        conds.each_with_index do |c, b|
-          if c.valid?(r) && c.raw_value(r)
-            src = typed_vals[b]
-            if src.valid?(r)
-              val_ptr[r >> 3] |= (1_u8 << (r & 7)) if src.raw_value(r)
-              vb.append(true)
-            else
-              vb.append(false)
-            end
-            matched = true
-            break
-          end
-        end
-        unless matched
-          if te = typed_else
-            if te.valid?(r)
-              val_ptr[r >> 3] |= (1_u8 << (r & 7)) if te.raw_value(r)
-              vb.append(true)
-            else
-              vb.append(false)
-            end
+        owner = row_owner[r]
+        if owner >= 0
+          src = vals[owner]
+          pos = row_pos[r]
+          if src.is_a?(Columnar::BooleanArray) && src.valid?(pos)
+            val_ptr[r >> 3] |= (1_u8 << (r & 7)) if src.raw_value(pos)
+            vb.append(true)
           else
             vb.append(false)
           end
+        else
+          vb.append(false)
         end
       end
 
       Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, len), vb.finish, len)
     end
 
-    private def select_utf8(
-      conds : Array(Columnar::BooleanArray),
+    private def scatter_utf8(
       vals : Array(Columnar::ColumnArray),
-      else_arr : Columnar::ColumnArray?,
+      row_owner : Array(Int32),
+      row_pos : Array(Int32),
       len : Int32,
       pool : Columnar::MemoryPool,
     ) : Columnar::Utf8ViewArray
       builder = Columnar::Utf8ViewArrayBuilder.new(len, pool: pool)
-      typed_vals = vals.map(&.as(Columnar::Utf8ViewArray))
-      typed_else = else_arr.try(&.as(Columnar::Utf8ViewArray))
 
       begin
         len.times do |r|
-          matched = false
-          conds.each_with_index do |c, b|
-            if c.valid?(r) && c.raw_value(r)
-              src = typed_vals[b]
-              if src.valid?(r)
-                builder.append_bytes(src.raw_bytes(r))
-              else
-                builder.append_null
-              end
-              matched = true
-              break
-            end
-          end
-          unless matched
-            if te = typed_else
-              if te.valid?(r)
-                builder.append_bytes(te.raw_bytes(r))
-              else
-                builder.append_null
-              end
+          owner = row_owner[r]
+          if owner >= 0
+            src = vals[owner]
+            pos = row_pos[r]
+            if src.is_a?(Columnar::Utf8ViewArray) && src.valid?(pos)
+              builder.append_bytes(src.raw_bytes(pos))
             else
               builder.append_null
             end
+          else
+            builder.append_null
           end
         end
         builder.finish
@@ -2906,6 +2915,24 @@ module Querious
         if compiled.is_a?(PhysicalLiteral)
           if compiled.value.data_type.string? && !expr.target_type.string?
             PhysicalLiteral.new(PhysicalCast.cast_utf8_scalar(compiled.value, expr.target_type, expr.strict?))
+          elsif expr.target_type.kind.utf8_view? && !compiled.value.null? &&
+                (compiled.value.data_type.kind.date32? || compiled.value.data_type.kind.timestamp? || compiled.value.data_type.decimal128?)
+            src_dt = compiled.value.data_type
+            raw = compiled.value.value
+            formatted = if src_dt.kind.date32? && raw.is_a?(Int32)
+                          PhysicalCast.format_date32(raw)
+                        elsif src_dt.kind.timestamp? && raw.is_a?(Int64)
+                          PhysicalCast.format_timestamp(raw, src_dt.time_unit || Columnar::TimeUnit::Nanosecond)
+                        elsif src_dt.decimal128? && raw.is_a?(Int128)
+                          Columnar::Decimal128Array.format_i128(raw, src_dt.decimal_scale.to_i32)
+                        else
+                          nil
+                        end
+            if formatted
+              PhysicalLiteral.new(ScalarValue.from(formatted))
+            else
+              PhysicalLiteral.new(compiled.value.cast_to(expr.target_type, expr.strict?))
+            end
           else
             PhysicalLiteral.new(compiled.value.cast_to(expr.target_type, expr.strict?))
           end
@@ -2984,9 +3011,14 @@ module Querious
               right = coerce_operand(right, target)
             end
           elsif left.data_type != right.data_type
-            target = TypeCoercion.common_type(left.data_type, right.data_type)
-            left = coerce_operand(left, target)
-            right = coerce_operand(right, target)
+            if expr.op.mul? && left.data_type.decimal128? && right.data_type.decimal128?
+              # Columnar::Kernels.mul multiplies Decimal128(p1, s1) * Decimal128(p2, s2) directly
+              # producing Decimal128(min(38, p1+p2), s1+s2) without rescaling both to common_type!
+            else
+              target = TypeCoercion.common_type(left.data_type, right.data_type)
+              left = coerce_operand(left, target)
+              right = coerce_operand(right, target)
+            end
           end
         end
 
