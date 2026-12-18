@@ -313,6 +313,31 @@ module Querious
             end
           when .min?, .max?
             eval_window_minmax(arg_cols[0], spec.func.min?, partitions, order_cols, spec.order_by, spec.frame, has_order, n)
+          when .first_value?, .last_value?
+            is_first = spec.func.first_value?
+            gather_idx = Array(Int32).new(n, -1)
+            partitions.each do |rows|
+              @cancellation.check!
+              m = rows.size
+              rows.each_with_index do |row_idx, pos|
+                lo, hi = if frame = spec.frame
+                           frame_range_for(rows, pos, order_cols, spec.order_by, frame)
+                         elsif has_order
+                           # Default SQL window frame with ORDER BY is RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                           p = pos
+                           while p + 1 < m && compare_order_rows(order_cols, spec.order_by, rows[p + 1], row_idx) == 0
+                             p += 1
+                           end
+                           {0, p}
+                         else
+                           {0, m - 1}
+                         end
+                if lo <= hi && lo >= 0 && hi < m
+                  gather_idx[row_idx] = is_first ? rows[lo] : rows[hi]
+                end
+              end
+            end
+            Columnar::Kernels.take_nullable(arg_cols[0], gather_idx, @pool)
           else
             raise UnsupportedError.new("WindowExec does not support #{spec.func} yet")
           end

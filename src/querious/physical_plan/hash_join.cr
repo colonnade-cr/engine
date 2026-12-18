@@ -308,6 +308,16 @@ module Querious
                 b.release
                 next
               end
+
+              if @spilled_mode
+                begin
+                  HashJoinStream.partition_batch_to_disk(b, @build_keys, @build_part_spills, @disk.not_nil!, @pool)
+                ensure
+                  b.release
+                end
+                next
+              end
+
               chunks << b
               build_bytes += ColumnarSpillCodec.estimate_batch_bytes(b)
 
@@ -317,22 +327,10 @@ module Querious
                 chunks.each(&.release)
                 chunks.clear
                 build_bytes = 0_i64
-                break
               end
             end
 
-            if @spilled_mode
-              bstream.each_batch do |b|
-                @cancellation.check!
-                begin
-                  HashJoinStream.partition_batch_to_disk(b, @build_keys, @build_part_spills, @disk.not_nil!, @pool) unless b.empty?
-                ensure
-                  b.release
-                end
-              end
-              return
-            end
-
+            return if @spilled_mode
             return if chunks.empty?
 
             dense = if chunks.size == 1 && !chunks[0].filtered?
@@ -701,6 +699,16 @@ module Querious
                 b.release
                 next
               end
+
+              if @spilled_mode
+                begin
+                  partition_batch_to_disk(b, bkeys, @build_part_spills)
+                ensure
+                  b.release
+                end
+                next
+              end
+
               chunks << b
               build_bytes += ColumnarSpillCodec.estimate_batch_bytes(b)
 
@@ -712,20 +720,10 @@ module Querious
                 chunks.each(&.release)
                 chunks.clear
                 build_bytes = 0_i64
-                break
               end
             end
 
             if @spilled_mode
-              # Partition remaining build batches
-              bstream.each_batch do |b|
-                @cancellation.check!
-                begin
-                  partition_batch_to_disk(b, bkeys, @build_part_spills) unless b.empty?
-                ensure
-                  b.release
-                end
-              end
               # Partition probe stream
               pkeys = probe_keys
               probe_stream.each_batch do |b|

@@ -407,6 +407,70 @@ describe "Querious HashJoinExec & SymmetricHashJoinExec" do
       end
     end
   end
+
+  it "preserves 100% of build-side rows across multi-batch Grace-Hash disk spill (single and multi-partition)" do
+    with_checked_pool do |pool|
+      spill_dir = File.tempname("q_hj_grace_spill")
+      Dir.mkdir_p(spill_dir)
+      begin
+        # 10 build batches x 1000 rows = 10,000 distinct keys; tiny 32 KiB budget forces spill on batch ~2
+        build_batches = (0...10).map do |bi|
+          ids = Array(Int64).new(1000) { |i| (bi * 1000 + i).to_i64 }
+          names = Array(String).new(1000) { |i| "u_#{bi}_#{i}" }
+          Querious::Columnar::RecordBatch.new(users_schema, [
+            Querious::Columnar::Int64Array.from_values(ids, pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_values(names, pool: pool),
+          ] of Querious::Columnar::ColumnArray)
+        end
+        probe_batches = (0...10).map do |bi|
+          oids = Array(Int64).new(1000) { |i| (bi * 1000 + i).to_i64 }
+          uids = Array(Int64).new(1000) { |i| (bi * 1000 + i).to_i64 }
+          amts = Array(Float64).new(1000) { |i| (bi * 1000 + i).to_f64 }
+          Querious::Columnar::RecordBatch.new(orders_schema, [
+            Querious::Columnar::Int64Array.from_values(oids, pool: pool),
+            Querious::Columnar::Int64Array.from_values(uids, pool: pool),
+            Querious::Columnar::Float64Array.from_values(amts, pool: pool),
+          ] of Querious::Columnar::ColumnArray)
+        end
+
+        begin
+          out_schema = Querious::Columnar::Schema.new(orders_schema.fields + users_schema.fields)
+          [1, 4].each do |parts|
+            disk = Querious::DiskManager.new(spill_dir)
+            begin
+              env = Querious::RuntimeEnv.default_parallel(
+                memory_pool: pool,
+                target_partitions: parts,
+                disk_manager: disk,
+                spill_memory_budget: 32_i64 * 1024_i64,
+              )
+              probe_exec = Querious::Physical::MemorySourceExec.new(orders_schema, probe_batches, partitions: parts)
+              build_exec = Querious::Physical::MemorySourceExec.new(users_schema, build_batches, partitions: 1)
+              join = Querious::Physical::HashJoinExec.new(
+                probe_exec, build_exec, [1], [0], Querious::JoinType::Inner, out_schema, build_left: false
+              )
+              plan = parts > 1 ? Querious::Physical::CoalescePartitionsExec.new(join) : join
+              total_rows = 0_i64
+              plan.execute(0, Querious::TaskContext.new(env)).each_batch do |b|
+                total_rows += b.row_count
+                b.release
+              end
+              total_rows.should eq(10_000_i64)
+              disk.spilled_bytes.should be > 0_i64
+              Dir.children(spill_dir).should be_empty
+            ensure
+              disk.cleanup
+            end
+          end
+        ensure
+          build_batches.each(&.release)
+          probe_batches.each(&.release)
+        end
+      ensure
+        FileUtils.rm_rf(spill_dir)
+      end
+    end
+  end
 end
 
 private class RaceDetectingMultiPartExec < Querious::ExecutionPlan

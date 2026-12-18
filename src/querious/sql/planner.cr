@@ -384,6 +384,7 @@ module Querious
         unless query.order_by.empty?
           empty_scope = RelationScope.new
           if !is_aggregate && plan.is_a?(Plan::Projection) && pre_proj_plan
+            proj_input = plan.input
             extra_exprs = [] of LogicalExpr
             extra_names = Set(String).new
             plan.schema.fields.each { |f| extra_names.add(f.name) }
@@ -396,7 +397,7 @@ module Querious
                   e = plan_expr(ob.expr, plan.schema, empty_scope)
                   SortExpr.new(e, asc: ob.asc?, nulls_first: ob.nulls_first?)
                 rescue SchemaError
-                  e = plan_expr(ob.expr, pre_proj_plan.schema, scope)
+                  e = plan_expr(ob.expr, proj_input.schema, scope)
                   e.referenced_columns.each do |col_name|
                     unless extra_names.includes?(col_name)
                       extra_names.add(col_name)
@@ -414,7 +415,7 @@ module Querious
               orig_fields = plan.schema.fields
               wide_exprs = plan.exprs.dup
               extra_exprs.each { |ee| wide_exprs << ee }
-              wide_proj = Plan::Projection.new(pre_proj_plan, wide_exprs)
+              wide_proj = Plan::Projection.new(proj_input, wide_exprs)
               sorted = Plan::Sort.new(wide_proj, sort_exprs)
               trim_exprs = Array(LogicalExpr).new(orig_fields.size)
               orig_fields.each { |f| trim_exprs << ColumnExpr.new(f.name).as(LogicalExpr) }
@@ -538,21 +539,27 @@ module Querious
                    end
 
         result : LogicalPlan = if in_sub.negated?
-          # SQL NOT IN semantics: NULL lhs never matches; if subquery contains any NULL, NOT IN returns 0 rows.
-          filtered_outer = Plan::Filter.new(work_outer, IsNullExpr.new(ColumnExpr.new(lhs_key_col), negated: true))
-          anti = Plan::Join.new(filtered_outer, work_sub, [{lhs_key_col, sub_col}], JoinType::LeftAnti)
-          if sub_plan.schema[0].nullable?
-            null_cnt_col = "__notin_nulls_#{@subq_counter += 1}"
-            null_check = Plan::Aggregate.new(
-              Plan::Filter.new(work_sub, IsNullExpr.new(ColumnExpr.new(sub_col), negated: false)),
-              [] of LogicalExpr,
-              [AggregateExpr.new(AggregateFunc::CountAll, nil).alias(null_cnt_col).as(LogicalExpr)]
-            )
-            crossed = Plan::CrossJoin.new(anti, null_check)
-            Plan::Filter.new(crossed, BinaryExpr.new(ColumnExpr.new(null_cnt_col), BinaryOp::Eq, LiteralExpr.new(ScalarValue.from(0_i64))))
-          else
-            anti
-          end
+          # SQL NOT IN 3VL semantics:
+          # - If subquery is empty (total_cnt == 0): ALL outer rows pass (even when lhs IS NULL).
+          # - If subquery contains any NULL (total_cnt != non_null_cnt): 0 rows pass.
+          # - Otherwise (total_cnt > 0 and no NULLs): pass iff lhs IS NOT NULL and not matched in LeftAnti.
+          anti = Plan::Join.new(work_outer, work_sub, [{lhs_key_col, sub_col}], JoinType::LeftAnti)
+          total_cnt_col = "__notin_total_#{@subq_counter += 1}"
+          non_null_cnt_col = "__notin_nonnull_#{@subq_counter += 1}"
+          sub_stats = Plan::Aggregate.new(
+            work_sub,
+            [] of LogicalExpr,
+            [
+              AggregateExpr.new(AggregateFunc::CountAll, nil).alias(total_cnt_col).as(LogicalExpr),
+              AggregateExpr.new(AggregateFunc::Count, ColumnExpr.new(sub_col)).alias(non_null_cnt_col).as(LogicalExpr),
+            ]
+          )
+          crossed = Plan::CrossJoin.new(anti, sub_stats)
+          empty_sub = BinaryExpr.new(ColumnExpr.new(total_cnt_col), BinaryOp::Eq, LiteralExpr.new(ScalarValue.from(0_i64)))
+          no_sub_nulls = BinaryExpr.new(ColumnExpr.new(total_cnt_col), BinaryOp::Eq, ColumnExpr.new(non_null_cnt_col))
+          lhs_not_null = IsNullExpr.new(ColumnExpr.new(lhs_key_col), negated: true)
+          cond = BinaryExpr.new(empty_sub, BinaryOp::Or, BinaryExpr.new(no_sub_nulls, BinaryOp::And, lhs_not_null))
+          Plan::Filter.new(crossed, cond)
         else
           Plan::Join.new(work_outer, work_sub, [{lhs_key_col, sub_col}], JoinType::LeftSemi)
         end
@@ -1064,7 +1071,7 @@ module Querious
         agg_plan : LogicalPlan = Plan::Aggregate.new(input, group_exprs, agg_exprs, window_spec, emit_mode)
 
         if hav = sel.having
-          hav_expr = plan_post_agg_expr(hav, in_schema, agg_plan.schema, scope, group_names, agg_by_key)
+          hav_expr = plan_post_agg_expr(hav, in_schema, agg_plan.schema, scope, group_names, agg_by_key, select_aliases)
           agg_plan = Plan::Filter.new(agg_plan, hav_expr)
         end
 
@@ -1138,6 +1145,7 @@ module Querious
         scope : RelationScope,
         group_names : Hash(String, String),
         agg_by_key : Hash(String, String),
+        select_aliases : Hash(String, SqlExpr)? = nil,
       ) : LogicalExpr
         # If the whole non-aggregate expression matches a GROUP BY expression (e.g. COALESCE(...), CASE ... END),
         # substitute the aggregated group key column directly instead of requiring inner columns individually.
@@ -1158,17 +1166,25 @@ module Querious
             return ColumnExpr.new(col_name)
           end
           args = Array(LogicalExpr).new(expr.args.size)
-          expr.args.each { |a| args << plan_post_agg_expr(a, in_schema, agg_schema, scope, group_names, agg_by_key).as(LogicalExpr) }
+          expr.args.each { |a| args << plan_post_agg_expr(a, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases).as(LogicalExpr) }
           plan_scalar_function(expr.name, args)
         when SqlIdent
           if expr.parts.size == 1 && (expr.parts[0] == "window_start" || expr.parts[0] == "window_end")
             return ColumnExpr.new(expr.parts[0])
+          end
+          if expr.parts.size == 1 && (aliases = select_aliases)
+            ident_name = expr.parts[0]
+            if !in_schema.index_of?(ident_name) && (aliased_sql = aliases[ident_name]?)
+              return plan_post_agg_expr(aliased_sql, in_schema, agg_schema, scope, group_names, agg_by_key, nil)
+            end
           end
           resolved = plan_ident(expr, in_schema, scope)
           if gname = group_names[resolved.to_s]?
             ColumnExpr.new(gname)
           elsif agg_schema.index_of?(resolved.name)
             ColumnExpr.new(resolved.name)
+          elsif expr.parts.size == 1 && (aliases = select_aliases) && (aliased_sql = aliases[expr.parts[0]]?)
+            plan_post_agg_expr(aliased_sql, in_schema, agg_schema, scope, group_names, agg_by_key, nil)
           else
             raise SchemaError.new("Column #{resolved.name.inspect} must appear in GROUP BY or an aggregate function")
           end
@@ -1177,41 +1193,41 @@ module Querious
         when SqlInterval
           LiteralExpr.new(ScalarValue.from(expr.nanoseconds))
         when SqlBinary
-          l = plan_post_agg_expr(expr.left, in_schema, agg_schema, scope, group_names, agg_by_key)
-          r = plan_post_agg_expr(expr.right, in_schema, agg_schema, scope, group_names, agg_by_key)
+          l = plan_post_agg_expr(expr.left, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases)
+          r = plan_post_agg_expr(expr.right, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases)
           BinaryExpr.new(l, expr.op, r)
         when SqlUnary
-          inner = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key)
+          inner = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases)
           expr.op.not? ? NotExpr.new(inner) : BinaryExpr.new(LiteralExpr.new(ScalarValue.from(0_i64)), BinaryOp::Sub, inner)
         when SqlCast
-          inner = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key)
+          inner = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases)
           CastExpr.new(inner, expr.data_type)
         when SqlIsNull
-          inner = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key)
+          inner = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases)
           IsNullExpr.new(inner, expr.negated?)
         when SqlLike
-          e = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key)
-          p = plan_post_agg_expr(expr.pattern, in_schema, agg_schema, scope, group_names, agg_by_key)
+          e = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases)
+          p = plan_post_agg_expr(expr.pattern, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases)
           LikeExpr.new(e, p, expr.case_insensitive?, expr.negated?, expr.escape)
         when SqlInList
-          e = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key)
-          list = expr.list.map { |it| plan_post_agg_expr(it, in_schema, agg_schema, scope, group_names, agg_by_key).as(LogicalExpr) }
+          e = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases)
+          list = expr.list.map { |it| plan_post_agg_expr(it, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases).as(LogicalExpr) }
           InListExpr.new(e, list, expr.negated?)
         when SqlBetween
-          val = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key)
-          lo = plan_post_agg_expr(expr.low, in_schema, agg_schema, scope, group_names, agg_by_key)
-          hi = plan_post_agg_expr(expr.high, in_schema, agg_schema, scope, group_names, agg_by_key)
+          val = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases)
+          lo = plan_post_agg_expr(expr.low, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases)
+          hi = plan_post_agg_expr(expr.high, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases)
           between = val.gte(lo).and(val.lte(hi))
           expr.negated? ? between.not : between
         when SqlCase
           branches = Array({LogicalExpr, LogicalExpr}).new(expr.branches.size)
           expr.branches.each do |c, v|
             branches << {
-              plan_post_agg_expr(c, in_schema, agg_schema, scope, group_names, agg_by_key).as(LogicalExpr),
-              plan_post_agg_expr(v, in_schema, agg_schema, scope, group_names, agg_by_key).as(LogicalExpr),
+              plan_post_agg_expr(c, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases).as(LogicalExpr),
+              plan_post_agg_expr(v, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases).as(LogicalExpr),
             }
           end
-          else_e = expr.else_expr.try { |e| plan_post_agg_expr(e, in_schema, agg_schema, scope, group_names, agg_by_key) }
+          else_e = expr.else_expr.try { |e| plan_post_agg_expr(e, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases) }
           CaseExpr.new(branches, else_e)
         else
           raise UnsupportedError.new("Unsupported post-aggregate SQL expression #{expr.class}")
@@ -1475,9 +1491,11 @@ module Querious
                 when "LEAD"       then WindowFunc::Lead
                 when "SUM"        then WindowFunc::Sum
                 when "AVG"        then WindowFunc::Avg
-                when "MIN"        then WindowFunc::Min
-                when "MAX"        then WindowFunc::Max
-                when "COUNT"      then fn.wildcard? ? WindowFunc::CountAll : WindowFunc::Count
+                when "MIN"         then WindowFunc::Min
+                when "MAX"         then WindowFunc::Max
+                when "COUNT"       then fn.wildcard? ? WindowFunc::CountAll : WindowFunc::Count
+                when "FIRST_VALUE" then WindowFunc::FirstValue
+                when "LAST_VALUE"  then WindowFunc::LastValue
                 else
                   raise UnsupportedError.new("Unsupported window function #{fn.name.inspect}")
                 end
@@ -1496,7 +1514,8 @@ module Querious
       end
 
       private def plan_scalar_function(name : String, args : Array(LogicalExpr)) : LogicalExpr
-        if name.upcase == "COALESCE"
+        up = name.upcase
+        if up == "COALESCE"
           raise ParseError.new("COALESCE expects at least 1 argument", Span.new(1, 1, 0)) if args.empty?
           return args[0] if args.size == 1
           branches = Array({LogicalExpr, LogicalExpr}).new(args.size - 1)
@@ -1504,6 +1523,11 @@ module Querious
             branches << {IsNullExpr.new(args[i], true).as(LogicalExpr), args[i]}
           end
           return CaseExpr.new(branches, args.last)
+        elsif up == "NULLIF"
+          raise ParseError.new("NULLIF expects 2 arguments, got #{args.size}", Span.new(1, 1, 0)) unless args.size == 2
+          cond = BinaryExpr.new(args[0], BinaryOp::Eq, args[1]).as(LogicalExpr)
+          null_lit = LiteralExpr.new(ScalarValue.null(Columnar::DataType.null)).as(LogicalExpr)
+          return CaseExpr.new([{cond, null_lit}], args[0])
         end
         udf = @session.udf?(name) || raise UnsupportedError.new("Unknown SQL function #{name.inspect}")
         ScalarUdfExpr.new(udf, args)

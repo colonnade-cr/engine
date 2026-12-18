@@ -53,6 +53,9 @@ module Querious
     end
 
     def evaluate(batch : Columnar::RecordBatch, pool : Columnar::MemoryPool) : Columnar::ColumnArray
+      if @value.data_type.kind.null?
+        return SchemaEvolution::NullColumnArray.new(batch.row_count)
+      end
       @value.to_constant_array(batch.row_count, pool)
     end
 
@@ -782,6 +785,9 @@ module Querious
         elsif arr.is_a?(Columnar::ConstantArray)
           val = @negated ? arr.valid?(0) : arr.null?(0)
           Columnar::BooleanArray.new(Columnar::ValidityBitmap.new_filled(len, val, pool: pool), nil, len)
+        elsif arr.null_count == len && len > 0
+          # All-null array without validity bitmap (e.g. NullColumnArray)
+          Columnar::BooleanArray.new(Columnar::ValidityBitmap.new_filled(len, !@negated, pool: pool), nil, len)
         else
           # No validity bitmap -> all non-null
           Columnar::BooleanArray.new(Columnar::ValidityBitmap.new_filled(len, @negated, pool: pool), nil, len)
@@ -880,6 +886,8 @@ module Querious
         select_boolean(conds, vals, else_arr, len, pool)
       when .utf8_view?
         select_utf8(conds, vals, else_arr, len, pool)
+      when .null?
+        SchemaEvolution::NullColumnArray.new(len)
       else
         raise UnsupportedError.new("CASE not implemented for #{@data_type}")
       end
@@ -1443,7 +1451,12 @@ module Querious
       when NotExpr
         PhysicalNot.new(compile(expr.expr, schema))
       when IsNullExpr
-        PhysicalIsNull.new(compile(expr.expr, schema), expr.negated?)
+        compiled = compile(expr.expr, schema)
+        if compiled.is_a?(PhysicalLiteral)
+          PhysicalLiteral.new(ScalarValue.from(expr.negated? ? !compiled.value.null? : compiled.value.null?))
+        else
+          PhysicalIsNull.new(compiled, expr.negated?)
+        end
       when LikeExpr
         PhysicalLike.new(compile(expr.expr, schema), compile(expr.pattern, schema), expr.case_insensitive?, expr.negated?, expr.escape)
       when InListExpr

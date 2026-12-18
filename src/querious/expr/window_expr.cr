@@ -15,21 +15,25 @@ module Querious
     CountAll
     Min
     Max
+    FirstValue
+    LastValue
 
     def sql_name : String
       case self
-      when .row_number? then "ROW_NUMBER"
-      when .rank?       then "RANK"
-      when .dense_rank? then "DENSE_RANK"
-      when .lag?        then "LAG"
-      when .lead?       then "LEAD"
-      when .sum?        then "SUM"
-      when .avg?        then "AVG"
-      when .count?      then "COUNT"
-      when .count_all?  then "COUNT"
-      when .min?        then "MIN"
-      when .max?        then "MAX"
-      else                   to_s.upcase
+      when .row_number?  then "ROW_NUMBER"
+      when .rank?        then "RANK"
+      when .dense_rank?  then "DENSE_RANK"
+      when .lag?         then "LAG"
+      when .lead?        then "LEAD"
+      when .sum?         then "SUM"
+      when .avg?         then "AVG"
+      when .count?       then "COUNT"
+      when .count_all?   then "COUNT"
+      when .min?         then "MIN"
+      when .max?         then "MAX"
+      when .first_value? then "FIRST_VALUE"
+      when .last_value?  then "LAST_VALUE"
+      else                    to_s.upcase
       end
     end
   end
@@ -80,7 +84,7 @@ module Querious
       when .sum?
         dt = @args[0].data_type(schema)
         dt.float? ? Columnar::DataType.float64 : Columnar::DataType.int64
-      when .lag?, .lead?, .min?, .max?
+      when .lag?, .lead?, .min?, .max?, .first_value?, .last_value?
         @args[0].data_type(schema)
       else
         raise UnsupportedError.new("Unknown WindowFunc #{@func}")

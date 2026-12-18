@@ -415,4 +415,85 @@ describe "SQL Completeness & Aggregates" do
       end
     end
   end
+
+  it "supports simple CASE, NULLIF, COALESCE with leading NULL, HAVING aliases, NOT IN empty subquery 3VL, FIRST_VALUE/LAST_VALUE, and window ORDER BY non-SELECT columns" do
+    with_checked_pool do |pool|
+      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      schema = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: true),
+        Querious::Columnar::Field.new("grp", Querious::Columnar::DataType.utf8_view, nullable: true),
+        Querious::Columnar::Field.new("name", Querious::Columnar::DataType.utf8_view, nullable: true),
+        Querious::Columnar::Field.new("val", Querious::Columnar::DataType.int64, nullable: true),
+      ])
+      tbl = session.register_batches("items", schema, [
+        Querious::Columnar::RecordBatch.new(schema, [
+          Querious::Columnar::Int64Array.from_nullable([1_i64, 2_i64, 3_i64, nil], pool: pool),
+          Querious::Columnar::Utf8ViewArray.from_nullable(["a", "a", "b", nil], pool: pool),
+          Querious::Columnar::Utf8ViewArray.from_nullable(["z", "m", "a", "k"], pool: pool),
+          Querious::Columnar::Int64Array.from_nullable([10_i64, 0_i64, nil, 20_i64], pool: pool),
+        ] of Querious::Columnar::ColumnArray),
+      ])
+
+      begin
+        # 1. Simple CASE, NULLIF, COALESCE(NULL, ...)
+        r1 = session.collect(session.sql(<<-SQL))
+          SELECT
+            CASE grp WHEN 'a' THEN 1 WHEN 'b' THEN 2 ELSE 0 END AS g_code,
+            NULLIF(val, 0) AS nz_val,
+            COALESCE(NULL, val, -1) AS c_val
+          FROM items
+          ORDER BY name ASC
+        SQL
+        begin
+          # Ordered by name: "a"(id=3,grp="b",val=nil), "k"(id=nil,grp=nil,val=20), "m"(id=2,grp="a",val=0), "z"(id=1,grp="a",val=10)
+          r1[0]["g_code"].as(Querious::Columnar::Int64Array).to_a.should eq([2_i64, 0_i64, 1_i64, 1_i64])
+          r1[0]["nz_val"].as(Querious::Columnar::Int64Array).to_a.should eq([nil, 20_i64, nil, 10_i64])
+          r1[0]["c_val"].as(Querious::Columnar::Int64Array).to_a.should eq([-1_i64, 20_i64, 0_i64, 10_i64])
+        ensure
+          r1.each(&.release)
+        end
+
+        # 2. HAVING referencing SELECT alias
+        r2 = session.collect(session.sql("SELECT grp, COUNT(*) AS cnt FROM items GROUP BY grp HAVING cnt >= 2"))
+        begin
+          r2[0].row_count.should eq(1)
+          phys_idx = r2[0].selection ? r2[0].selection.not_nil![0].to_i32 : 0
+          r2[0]["grp"].as(Querious::Columnar::Utf8ViewArray)[phys_idx].should eq("a")
+          r2[0]["cnt"].as(Querious::Columnar::Int64Array)[phys_idx].should eq(2_i64)
+        ensure
+          r2.each(&.release)
+        end
+
+        # 3. NOT IN (empty subquery) preserves NULL outer keys per SQL 3VL
+        r3 = session.collect(session.sql("SELECT id FROM items WHERE id NOT IN (SELECT id FROM items WHERE id = -999)"))
+        begin
+          r3.sum(&.row_count).should eq(4)
+        ensure
+          r3.each(&.release)
+        end
+
+        # 4. FIRST_VALUE / LAST_VALUE and window query with ORDER BY non-SELECT column
+        r4 = session.collect(session.sql(<<-SQL))
+          SELECT
+            id,
+            FIRST_VALUE(val) OVER (PARTITION BY grp ORDER BY id ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS fv,
+            LAST_VALUE(val) OVER (PARTITION BY grp ORDER BY id ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS lv,
+            ROW_NUMBER() OVER (ORDER BY id ASC NULLS LAST) AS rn
+          FROM items
+          ORDER BY name ASC
+        SQL
+        begin
+          # Ordered by name: "a"(id=3,grp="b"), "k"(id=nil,grp=nil), "m"(id=2,grp="a"), "z"(id=1,grp="a")
+          r4[0]["id"].as(Querious::Columnar::Int64Array).to_a.should eq([3_i64, nil, 2_i64, 1_i64])
+          r4[0]["fv"].as(Querious::Columnar::Int64Array).to_a.should eq([nil, 20_i64, 10_i64, 10_i64])
+          r4[0]["lv"].as(Querious::Columnar::Int64Array).to_a.should eq([nil, 20_i64, 0_i64, 0_i64])
+          r4[0]["rn"].as(Querious::Columnar::Int64Array).to_a.should eq([3_i64, 4_i64, 2_i64, 1_i64])
+        ensure
+          r4.each(&.release)
+        end
+      ensure
+        tbl.release
+      end
+    end
+  end
 end
