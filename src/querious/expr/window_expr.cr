@@ -55,6 +55,12 @@ module Querious
     )
     end
 
+    def each_referenced_column(&block : String ->) : Nil
+      @args.each(&.each_referenced_column(&block))
+      @partition_by.each(&.each_referenced_column(&block))
+      @order_by.each { |o| o.expr.each_referenced_column(&block) }
+    end
+
     def children : Array(LogicalExpr)
       list = [] of LogicalExpr
       @args.each { |a| list << a }
@@ -142,6 +148,13 @@ module Querious
           fields << Columnar::Field.new(we.output_name, we.data_type(in_schema), nullable: we.nullable?(in_schema))
         end
         @schema = Columnar::Schema.new(fields)
+      end
+
+      protected def initialize(@input : LogicalPlan, @window_exprs : Array(LogicalExpr), @schema : Columnar::Schema)
+      end
+
+      def with_input_preserving_schema(new_input : LogicalPlan) : Window
+        Window.new(new_input, @window_exprs, @schema)
       end
 
       def boundedness : Boundedness

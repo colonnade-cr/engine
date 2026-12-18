@@ -22,6 +22,12 @@ module Querious
       end
     end
 
+    def each_referenced_column(&block : String ->) : Nil
+      if e = @expr
+        e.each_referenced_column(&block)
+      end
+    end
+
     def children : Array(LogicalExpr)
       if e = @expr
         [e] of LogicalExpr

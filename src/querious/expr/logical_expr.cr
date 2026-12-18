@@ -48,20 +48,45 @@ module Querious
     abstract def ==(other : LogicalExpr) : Bool
     abstract def to_s(io : IO) : Nil
 
+    def each_referenced_column(&block : String ->) : Nil
+      case self
+      when ColumnExpr
+        yield self.name
+      when LiteralExpr
+        return
+      when BinaryExpr
+        self.left.each_referenced_column(&block)
+        self.right.each_referenced_column(&block)
+      when NotExpr
+        self.expr.each_referenced_column(&block)
+      when CastExpr
+        self.expr.each_referenced_column(&block)
+      when AliasExpr
+        self.expr.each_referenced_column(&block)
+      else
+        children.each(&.each_referenced_column(&block))
+      end
+    end
+
     def referenced_columns : Set(String)
       cols = Set(String).new
-      visit do |node|
-        cols << node.name if node.is_a?(ColumnExpr)
-      end
+      each_referenced_column { |name| cols << name }
       cols
     end
 
     # Splits `a AND b AND c` into flat conjuncts for filter pushdown.
     def split_conjuncts : Array(LogicalExpr)
+      acc = [] of LogicalExpr
+      collect_conjuncts(acc)
+      acc
+    end
+
+    protected def collect_conjuncts(acc : Array(LogicalExpr)) : Nil
       if self.is_a?(BinaryExpr) && self.op.and?
-        self.left.split_conjuncts + self.right.split_conjuncts
+        self.left.collect_conjuncts(acc)
+        self.right.collect_conjuncts(acc)
       else
-        [self] of LogicalExpr
+        acc << self
       end
     end
 

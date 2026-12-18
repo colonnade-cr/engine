@@ -108,6 +108,13 @@ module Querious
         end
       end
 
+      protected def initialize(@input : LogicalPlan, @predicate : LogicalExpr, *, validated : Bool)
+      end
+
+      def with_input_preserving_schema(new_input : LogicalPlan) : Filter
+        Filter.new(new_input, @predicate, validated: true)
+      end
+
       def schema : Columnar::Schema
         @input.schema
       end
@@ -145,6 +152,13 @@ module Querious
           )
         end
         @schema = Columnar::Schema.new(fields)
+      end
+
+      protected def initialize(@input : LogicalPlan, @exprs : Array(LogicalExpr), @schema : Columnar::Schema)
+      end
+
+      def with_input_preserving_schema(new_input : LogicalPlan) : Projection
+        Projection.new(new_input, @exprs, @schema)
       end
 
       def boundedness : Boundedness
@@ -373,6 +387,19 @@ module Querious
           fields << Columnar::Field.new(out_name, f.data_type, nullable: f.nullable?, qualifier: f.qualifier, metadata: f.metadata)
         end
         @schema = Columnar::Schema.new(fields)
+      end
+
+      protected def initialize(
+        @left : LogicalPlan,
+        @right : LogicalPlan,
+        @right_suffix : String,
+        @schema : Columnar::Schema,
+        @right_output_names : Array(String),
+      )
+      end
+
+      def with_inputs_preserving_schema(new_left : LogicalPlan, new_right : LogicalPlan) : CrossJoin
+        CrossJoin.new(new_left, new_right, @right_suffix, @schema, @right_output_names)
       end
 
       def boundedness : Boundedness

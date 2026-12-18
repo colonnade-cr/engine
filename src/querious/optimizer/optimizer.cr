@@ -32,12 +32,13 @@ module Querious
 
     def optimize(plan : LogicalPlan) : LogicalPlan
       current = plan
-      @max_passes.times do
-        before = current.explain
+      @max_passes.times do |pass|
+        prev = current
         @rules.each do |rule|
           current = rule.rewrite(current)
         end
-        break if current.explain == before
+        break if current.same?(prev)
+        break if pass > 0 && current.explain == prev.explain
       end
       current
     end

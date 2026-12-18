@@ -81,6 +81,20 @@ module Querious
         @schema = Columnar::Schema.new(fields)
       end
 
+      protected def initialize(
+        @input : LogicalPlan,
+        @group_exprs : Array(LogicalExpr),
+        @aggr_exprs : Array(LogicalExpr),
+        @window : WindowSpec?,
+        @emit_mode : EmitMode,
+        @schema : Columnar::Schema,
+      )
+      end
+
+      def with_input_preserving_schema(new_input : LogicalPlan) : Aggregate
+        Aggregate.new(new_input, @group_exprs, @aggr_exprs, @window, @emit_mode, @schema)
+      end
+
       def boundedness : Boundedness
         @input.boundedness
       end
@@ -174,6 +188,22 @@ module Querious
         end
 
         @schema = Columnar::Schema.new(fields)
+      end
+
+      protected def initialize(
+        @left : LogicalPlan,
+        @right : LogicalPlan,
+        @on : Array({String, String}),
+        @join_type : JoinType,
+        @interval : IntervalBound?,
+        @right_suffix : String,
+        @schema : Columnar::Schema,
+        @right_output_names : Array(String),
+      )
+      end
+
+      def with_inputs_preserving_schema(new_left : LogicalPlan, new_right : LogicalPlan) : Join
+        Join.new(new_left, new_right, @on, @join_type, @interval, @right_suffix, @schema, @right_output_names)
       end
 
       def boundedness : Boundedness
