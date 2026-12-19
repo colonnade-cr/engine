@@ -1,6 +1,7 @@
 require "querious-columnar"
-require "querious-object-store"
+require "object-store"
 require "querious-sqlparser"
+require "./querious/io/object_store_compat"
 
 require "./querious/common/stream_message"
 require "./querious/common/tree_node"

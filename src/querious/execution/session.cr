@@ -475,7 +475,7 @@ module Querious
       sch_name = ref.schema || @default_schema_name
       cat = catalog?(cat_name) || raise SchemaError.new("Catalog #{cat_name.inspect} not found")
       sch = cat.schema?(sch_name) || raise SchemaError.new("Schema #{sch_name.inspect} not found in catalog #{cat_name.inspect}")
-      sch.table?(ref.table) || raise SchemaError.new("Table #{ref} not found")
+      (sch.table?(ref.table) || raise SchemaError.new("Table #{ref} not found")).as(TableProvider)
     end
 
     def register_batches(
@@ -860,7 +860,7 @@ module Querious
           memory_limit_bytes: cfg_snap.memory_limit_bytes,
           state_store: @runtime_env.state_store,
         )
-        ActiveQueryStream.new(phys.execute(0, ctx), @runtime_env)
+        ActiveQueryStream.new(phys.execute(0, ctx), @runtime_env).as(RecordBatchStream)
       rescue ex
         @runtime_env.decrement_active_queries
         raise ex

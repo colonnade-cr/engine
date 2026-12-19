@@ -15,7 +15,7 @@ dependencies:
   querious-columnar:
     github: querious-cr/columnar
     branch: main
-  querious-object-store:
+  object-store:
     github: querious-cr/object-store
     branch: main
   querious-sqlparser:

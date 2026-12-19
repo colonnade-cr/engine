@@ -1,4 +1,4 @@
-require "querious-object-store"
+require "./object_store_compat"
 require "../catalog/table_provider"
 require "../physical_plan/execution_plan"
 require "querious-columnar"
