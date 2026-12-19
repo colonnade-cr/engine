@@ -492,12 +492,61 @@ module Querious
       v_ptr = arr.values_ptr
       valid = arr.validity
 
-      i = 0
-      while i < row_count
-        if valid.nil? || valid.valid?(i)
-          update_one(out_ptr, seen_ptr, group_ids[i], v_ptr[i])
+      if valid.nil?
+        case @mode
+        when .max?
+          i = 0
+          while i < row_count
+            gid = group_ids[i]
+            val = v_ptr[i]
+            if seen_ptr[gid] == 0_u8
+              out_ptr[gid] = val
+              seen_ptr[gid] = 1_u8
+            elsif val > out_ptr[gid]
+              out_ptr[gid] = val
+            end
+            i += 1
+          end
+        when .min?
+          i = 0
+          while i < row_count
+            gid = group_ids[i]
+            val = v_ptr[i]
+            if seen_ptr[gid] == 0_u8
+              out_ptr[gid] = val
+              seen_ptr[gid] = 1_u8
+            elsif val < out_ptr[gid]
+              out_ptr[gid] = val
+            end
+            i += 1
+          end
+        when .last?
+          i = 0
+          while i < row_count
+            gid = group_ids[i]
+            out_ptr[gid] = v_ptr[i]
+            seen_ptr[gid] = 1_u8
+            i += 1
+          end
+        when .first?
+          i = 0
+          while i < row_count
+            gid = group_ids[i]
+            if seen_ptr[gid] == 0_u8
+              out_ptr[gid] = v_ptr[i]
+              seen_ptr[gid] = 1_u8
+            end
+            i += 1
+          end
         end
-        i += 1
+      else
+        i = 0
+        while i < row_count
+          if valid.valid?(i)
+            update_one(out_ptr, seen_ptr, group_ids[i], v_ptr[i])
+          end
+          i += 1
+        end
       end
     end
 
@@ -598,14 +647,24 @@ module Querious
       v_ptr = arr.values_ptr
       valid = arr.validity
 
-      i = 0
-      while i < row_count
-        if valid.nil? || valid.valid?(i)
+      if valid.nil?
+        i = 0
+        while i < row_count
           gid = group_ids[i]
           s_ptr[gid] += v_ptr[i].to_f64
           c_ptr[gid] &+= 1_i64
+          i += 1
         end
-        i += 1
+      else
+        i = 0
+        while i < row_count
+          if valid.valid?(i)
+            gid = group_ids[i]
+            s_ptr[gid] += v_ptr[i].to_f64
+            c_ptr[gid] &+= 1_i64
+          end
+          i += 1
+        end
       end
     end
 

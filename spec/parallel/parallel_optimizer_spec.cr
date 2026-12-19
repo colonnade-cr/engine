@@ -191,4 +191,88 @@ describe "Querious Parallel Execution & PhysicalOptimizer" do
       end
     end
   end
+
+  it "avoids redundant Hash repartitioning for 1-partition bounded HashAggregateExec and handles colliding 1-key and 2-key UTF-8 groups" do
+    with_checked_pool do |pool|
+      env = Querious::RuntimeEnv.new(memory_pool: pool, target_partitions: 8)
+      sess = Querious::Session.new(env, config: Querious::SessionConfig.new(target_partitions: 8))
+
+      schema = Querious::Columnar::Schema.new([
+        Querious::Columnar::Field.new("op", Querious::Columnar::DataType.utf8_view, nullable: false),
+        Querious::Columnar::Field.new("sev", Querious::Columnar::DataType.utf8_view, nullable: false),
+        Querious::Columnar::Field.new("dur", Querious::Columnar::DataType.int64, nullable: false),
+      ])
+
+      # All 4 ops share the exact same 4-byte prefix ("GET ") and length (14) to
+      # stress 2-way set-associative prefix+length caching in assign_single_utf8_groups
+      # and assign_pair_utf8_groups.
+      ops = ["GET /v1/orders", "GET /v1/search", "GET /v1/health", "GET /v1/status"]
+      sevs = ["INFO", "WARN", "ERROR"]
+      n = 1_200
+      b = Querious::Columnar::RecordBatch.new(schema, [
+        Querious::Columnar::Utf8ViewArray.from_values(Array(String).new(n) { |i| ops[i % ops.size] }, pool: pool),
+        Querious::Columnar::Utf8ViewArray.from_values(Array(String).new(n) { |i| sevs[i % sevs.size] }, pool: pool),
+        Querious::Columnar::Int64Array.from_values(Array(Int64).new(n) { |i| (i % 10 + 1).to_i64 }, pool: pool),
+      ] of Querious::Columnar::ColumnArray)
+      begin
+        # Single-batch MemoryTable has 1 partition even with target_partitions=8
+        sess.register_table("logs", Querious::MemoryTable.new(schema, [b]))
+
+        sql1 = "SELECT op, COUNT(*) AS cnt, SUM(dur) AS total FROM logs GROUP BY op ORDER BY op"
+        phys1 = sess.create_physical_plan(sess.sql(sql1).build)
+        phys1.explain.should_not contain("RepartitionExec")
+        out1 = sess.collect(sess.sql(sql1).build)
+        begin
+          out1.size.should eq(1)
+          out1[0].row_count.should eq(4)
+          out1[0]["op"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(ops.sort)
+          out1[0]["cnt"].as(Querious::Columnar::Int64Array).to_a.should eq([300_i64, 300_i64, 300_i64, 300_i64])
+        ensure
+          out1.each(&.release)
+        end
+
+        sql2 = "SELECT op, sev, COUNT(*) AS cnt FROM logs GROUP BY op, sev ORDER BY op, sev"
+        phys2 = sess.create_physical_plan(sess.sql(sql2).build)
+        phys2.explain.should_not contain("RepartitionExec")
+        out2 = sess.collect(sess.sql(sql2).build)
+        begin
+          out2.size.should eq(1)
+          out2[0].row_count.should eq(12)
+          out2[0]["cnt"].as(Querious::Columnar::Int64Array).to_a.all? { |c| c == 100_i64 }.should be_true
+        ensure
+          out2.each(&.release)
+        end
+
+        # Verify execute_sql_stream hits cached LogicalPlan and reflects fresh data after re-registration
+        2.times do
+          out_cached = sess.execute_sql_stream(sql1).collect_batches
+          begin
+            out_cached[0]["cnt"].as(Querious::Columnar::Int64Array).to_a.should eq([300_i64, 300_i64, 300_i64, 300_i64])
+          ensure
+            out_cached.each(&.release)
+          end
+        end
+        b2 = Querious::Columnar::RecordBatch.new(schema, [
+          Querious::Columnar::Utf8ViewArray.from_values([ops[0]], pool: pool),
+          Querious::Columnar::Utf8ViewArray.from_values([sevs[0]], pool: pool),
+          Querious::Columnar::Int64Array.from_values([42_i64], pool: pool),
+        ] of Querious::Columnar::ColumnArray)
+        begin
+          sess.register_table("logs", Querious::MemoryTable.new(schema, [b2]))
+          out_re = sess.execute_sql_stream(sql1).collect_batches
+          begin
+            out_re[0].row_count.should eq(1)
+            out_re[0]["cnt"].as(Querious::Columnar::Int64Array)[0].should eq(1_i64)
+            out_re[0]["total"].as(Querious::Columnar::Int64Array)[0].should eq(42_i64)
+          ensure
+            out_re.each(&.release)
+          end
+        ensure
+          b2.release
+        end
+      ensure
+        b.release
+      end
+    end
+  end
 end

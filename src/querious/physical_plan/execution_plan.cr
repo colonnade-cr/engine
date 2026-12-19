@@ -382,6 +382,14 @@ module Querious
       self
     end
 
+    # Optional hint propagated from a small upstream `LimitExec` down through
+    # streaming filter/projection pipelines so leaf scans can read in small
+    # prefix windows instead of decoding an entire chunk before `LimitExec`
+    # closes. Must never alter query semantics (batching/window hint only).
+    def with_soft_limit_hint(limit : Int64) : ExecutionPlan
+      self
+    end
+
     def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
       return self if children.empty?
       raise UnsupportedError.new("#{self.class} does not implement with_new_children")

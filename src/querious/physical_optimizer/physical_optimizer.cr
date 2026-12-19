@@ -278,7 +278,6 @@ module Querious
       end
 
       def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
-        return plan if config.target_partitions <= 1
         rewrite(plan, config.target_partitions)
       end
 
@@ -286,17 +285,24 @@ module Querious
         # Small-LIMIT streaming filter/projection queries short-circuit after the
         # first few matching batches; fanning out to N partitions with eager
         # CoalescePartitionsExec channels wastes work scanning all partitions.
+        # Propagate a soft limit hint to leaf scans so they decode small prefix
+        # windows before `LimitExec` closes the stream.
         if node.is_a?(Physical::LimitExec) &&
            (f = node.fetch) &&
            (node.skip + f <= 4096_i64) &&
            streaming_filter_scan_only?(node.input)
+          hint = node.skip + f
+          if hint > 0_i64
+            opt_in = propagate_soft_limit_hint(node.input, hint)
+            return opt_in.same?(node.input) ? node : node.with_new_children([opt_in])
+          end
           return node
         end
 
         # Allow any leaf scan operator (MemorySourceExec or custom partitioned scan)
         # to shard itself across `target_partitions`.
         if node.children.empty?
-          return node.with_target_partitions(target_partitions)
+          return target_partitions > 1 ? node.with_target_partitions(target_partitions) : node
         end
 
         kids = node.children
@@ -313,7 +319,8 @@ module Querious
                     changed ? node.with_new_children(new_kids) : node
                   end
 
-        if current.is_a?(Physical::HashAggregateExec) &&
+        if target_partitions > 1 &&
+           current.is_a?(Physical::HashAggregateExec) &&
            current.mode.single? &&
            current.emit_mode.final? &&
            current.window.nil? &&
@@ -334,6 +341,19 @@ module Querious
         else
           false
         end
+      end
+
+      private def propagate_soft_limit_hint(node : ExecutionPlan, hint : Int64) : ExecutionPlan
+        return node.with_soft_limit_hint(hint) if node.children.empty?
+        kids = node.children
+        changed = false
+        new_kids = Array(ExecutionPlan).new(kids.size)
+        kids.each do |c|
+          opt_c = propagate_soft_limit_hint(c, hint)
+          changed = true unless opt_c.same?(c)
+          new_kids << opt_c
+        end
+        changed ? node.with_new_children(new_kids) : node
       end
 
       private def split_partial_final(agg : Physical::HashAggregateExec) : ExecutionPlan
@@ -422,10 +442,14 @@ module Querious
                          opt_child
                        end
                      when Distribution::HashPartitioned
-                       # Avoid fanning a small M-partition partial input out to N >> M hash
-                       # partitions (e.g. 3 Vortex chunks -> 18 Final aggregate partitions).
+                       # Avoid fanning a small M-partition input out to N >> M hash
+                       # partitions (e.g. 3 Vortex chunks -> 18 Final aggregate partitions,
+                       # or a 1-partition bounded scan -> 18 partitions for a single-input
+                       # HashAggregateExec where all keys already live on partition 0).
                        eff_hash_parts = if opt_child.output_partitions > 1
                                           Math.min(config.target_partitions, opt_child.output_partitions)
+                                        elsif kids.size == 1 && opt_child.boundedness.bounded?
+                                          1
                                         else
                                           config.target_partitions
                                         end

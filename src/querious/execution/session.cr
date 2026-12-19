@@ -317,6 +317,8 @@ module Querious
     alias CopyWriterHandler = Proc(Session, LogicalPlan, String, Hash(String, String), Int64)
 
     @mutex = Mutex.new
+    @sql_plan_cache_mutex = Mutex.new
+    @sql_plan_cache = Hash({String, SQL::SqlDialect}, LogicalPlan).new
     @dialect : SQL::SqlDialect
     @config : SessionConfig
     @catalogs : Hash(String, CatalogProvider)
@@ -402,8 +404,13 @@ module Querious
       @mutex.synchronize { @config }
     end
 
+    def clear_sql_plan_cache : Nil
+      @sql_plan_cache_mutex.synchronize { @sql_plan_cache.clear }
+    end
+
     def config=(value : SessionConfig) : SessionConfig
       @mutex.synchronize { @config = value }
+      clear_sql_plan_cache
       ensure_information_schema! if value.information_schema?
       value
     end
@@ -418,6 +425,7 @@ module Querious
 
     def register_catalog(name : String, provider : CatalogProvider) : Nil
       @mutex.synchronize { @catalogs[name] = provider }
+      clear_sql_plan_cache
     end
 
     def catalog?(name : String) : CatalogProvider?
@@ -426,6 +434,7 @@ module Querious
 
     def register_schema(name : String, provider : SchemaProvider = MemorySchemaProvider.new) : SchemaProvider
       default_catalog.register_schema(name, provider)
+      clear_sql_plan_cache
       provider
     end
 
@@ -436,6 +445,7 @@ module Querious
       cat = catalog?(cat_name) || raise SchemaError.new("Catalog #{cat_name.inspect} not found")
       sch = cat.schema?(sch_name) || raise SchemaError.new("Schema #{sch_name.inspect} not found in catalog #{cat_name.inspect}")
       sch.register_table(ref.table, provider)
+      clear_sql_plan_cache
     end
 
     def deregister_table(name : String, release_memory : Bool = false) : TableProvider?
@@ -445,6 +455,7 @@ module Querious
       cat = catalog?(cat_name) || return nil
       sch = cat.schema?(sch_name) || return nil
       removed = sch.deregister_table(ref.table)
+      clear_sql_plan_cache
       if release_memory && removed.is_a?(MemoryTable)
         removed.release
       end
@@ -610,6 +621,7 @@ module Querious
 
     def register_udf(udf : ScalarUDF) : Nil
       @mutex.synchronize { @udfs[udf.name.downcase] = udf }
+      clear_sql_plan_cache
     end
 
     def register_udf(
@@ -634,6 +646,7 @@ module Querious
 
     def register_udaf(udaf : AggregateUDF) : Nil
       @mutex.synchronize { @udafs[udaf.name.downcase] = udaf }
+      clear_sql_plan_cache
     end
 
     def register_udaf(
@@ -656,6 +669,7 @@ module Querious
 
     def register_udwf(udwf : WindowUDF) : Nil
       @mutex.synchronize { @udwfs[udwf.name.downcase] = udwf }
+      clear_sql_plan_cache
     end
 
     def register_udwf(
@@ -678,6 +692,7 @@ module Querious
 
     def register_udtf(udtf : TableFunction) : Nil
       @mutex.synchronize { @udtfs[udtf.name.downcase] = udtf }
+      clear_sql_plan_cache
     end
 
     def register_udtf(
@@ -727,8 +742,15 @@ module Querious
     end
 
     def create_physical_plan(plan : LogicalPlan, target_partitions_override : Int32? = nil) : ExecutionPlan
+      create_physical_plan_from_optimized(optimize(plan), target_partitions_override: target_partitions_override)
+    end
+
+    private def create_physical_plan_from_optimized(
+      opt_plan : LogicalPlan,
+      target_partitions_override : Int32? = nil,
+    ) : ExecutionPlan
       cfg_snap = self.config
-      raw_phys = @planner.create_physical_plan(optimize(plan), @runtime_env, cfg_snap)
+      raw_phys = @planner.create_physical_plan(opt_plan, @runtime_env, cfg_snap)
       target_parts = target_partitions_override || Math.max(@runtime_env.target_partitions, cfg_snap.target_partitions)
       cfg = PhysicalOptimizerConfig.new(
         target_partitions: target_parts,
@@ -736,6 +758,30 @@ module Querious
         batch_size: cfg_snap.batch_size,
       )
       @physical_optimizer.optimize(raw_phys, cfg)
+    end
+
+    # Parses, plans, optimizes (with bounded SQL-to-optimized-`LogicalPlan` caching
+    # for pure read-only `SELECT` queries without volatile UDFs), and streams results.
+    # Underlying `TableProvider`s are still snapshotted fresh on every execution.
+    def execute_sql_stream(
+      query : String,
+      dialect : SQL::SqlDialect = self.dialect,
+      cancellation : CancellationToken = CancellationToken.new,
+    ) : RecordBatchStream
+      key = {query, dialect}
+      opt_plan = @sql_plan_cache_mutex.synchronize { @sql_plan_cache[key]? }
+      unless opt_plan
+        stmt = SQL::Parser.parse(query, dialect)
+        raw_plan = SQL::SqlToRel.new(self).plan_statement(stmt)
+        opt_plan = optimize(raw_plan)
+        if stmt.is_a?(SQL::QueryStatement)
+          @sql_plan_cache_mutex.synchronize do
+            @sql_plan_cache.clear if @sql_plan_cache.size >= 256
+            @sql_plan_cache[key] = opt_plan
+          end
+        end
+      end
+      execute_optimized_stream(opt_plan, cancellation)
     end
 
     def create_physical_plan(builder : LogicalPlanBuilder) : ExecutionPlan
@@ -787,12 +833,19 @@ module Querious
       plan : LogicalPlan,
       cancellation : CancellationToken = CancellationToken.new,
     ) : RecordBatchStream
+      execute_optimized_stream(optimize(plan), cancellation)
+    end
+
+    private def execute_optimized_stream(
+      opt_plan : LogicalPlan,
+      cancellation : CancellationToken = CancellationToken.new,
+    ) : RecordBatchStream
       cfg_snap = self.config
       base_parts = Math.max(@runtime_env.target_partitions, cfg_snap.target_partitions)
       @runtime_env.increment_active_queries
       begin
         eff_parts = @runtime_env.effective_target_partitions(base_parts)
-        phys = create_physical_plan(plan, target_partitions_override: eff_parts)
+        phys = create_physical_plan_from_optimized(opt_plan, target_partitions_override: eff_parts)
         if phys.output_partitions > 1
           phys = Physical::CoalescePartitionsExec.new(phys)
         end
