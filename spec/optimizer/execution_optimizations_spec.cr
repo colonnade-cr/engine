@@ -628,4 +628,764 @@ describe "Execution Optimizations" do
       end
     end
   end
+
+  describe "5. SmallIntJoinIndex (Sparse L1 Hash Probe)" do
+    it "joins sparse UInt32/UInt64/Int64/Int32 keys with duplicates, nulls, extremes across Inner/Left/Right/Full/LeftSemi/LeftAnti with zero leaks" do
+      with_checked_pool do |pool|
+        # Sparse UInt32 hashed resource_id keys (span >> 65_536 so DenseIntJoinIndex does not trigger, rows <= 256)
+        l_schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("rid", Querious::Columnar::DataType.uint32, nullable: true),
+          Querious::Columnar::Field.new("lv", Querious::Columnar::DataType.int64, nullable: false),
+        ])
+        r_schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("rid", Querious::Columnar::DataType.uint32, nullable: true),
+          Querious::Columnar::Field.new("rv", Querious::Columnar::DataType.int64, nullable: false),
+        ])
+
+        k_a = 0x0000_0000_u32
+        k_b = 0x1234_5678_u32
+        k_c = 0x9ABC_DEF0_u32
+        k_d = 0xFFFF_FFFF_u32
+        k_miss = 0x5555_5555_u32
+
+        l_batch = Querious::Columnar::RecordBatch.new(
+          l_schema,
+          [
+            Querious::Columnar::UInt32Array.from_nullable(
+              [k_a, k_b, k_miss, nil, k_d, k_b], pool: pool
+            ),
+            Querious::Columnar::Int64Array.from_values(
+              [1_i64, 2_i64, 3_i64, 4_i64, 5_i64, 6_i64], pool: pool
+            ),
+          ] of Querious::Columnar::ColumnArray
+        )
+
+        # Duplicate key k_b (rows 1 & 2), unmatched key k_c, null key
+        r_batch = Querious::Columnar::RecordBatch.new(
+          r_schema,
+          [
+            Querious::Columnar::UInt32Array.from_nullable(
+              [k_a, k_b, k_b, k_c, k_d, nil], pool: pool
+            ),
+            Querious::Columnar::Int64Array.from_values(
+              [10_i64, 20_i64, 21_i64, 30_i64, 40_i64, 50_i64], pool: pool
+            ),
+          ] of Querious::Columnar::ColumnArray
+        )
+
+        env = Querious::RuntimeEnv.new(memory_pool: pool)
+        session = Querious::Session.new(runtime_env: env)
+        lt = session.register_batches("left_sparse", l_schema, [l_batch])
+        rt = session.register_batches("right_sparse", r_schema, [r_batch])
+
+        begin
+          # INNER JOIN (duplicate build keys in ascending order)
+          inner_bs = session.execute_sql_stream(
+            "SELECT left_sparse.lv, right_sparse.rv FROM left_sparse INNER JOIN right_sparse ON left_sparse.rid = right_sparse.rid ORDER BY left_sparse.lv, right_sparse.rv"
+          ).collect_batches
+          begin
+            pairs = [] of {Int64, Int64}
+            inner_bs.each do |b|
+              c0 = b[0].as(Querious::Columnar::Int64Array)
+              c1 = b[1].as(Querious::Columnar::Int64Array)
+              b.row_count.times { |r| pairs << {c0.raw_value(r), c1.raw_value(r)} }
+            end
+            pairs.should eq([
+              {1_i64, 10_i64},
+              {2_i64, 20_i64},
+              {2_i64, 21_i64},
+              {5_i64, 40_i64},
+              {6_i64, 20_i64},
+              {6_i64, 21_i64},
+            ])
+          ensure
+            inner_bs.each(&.release)
+          end
+
+          # LEFT JOIN (preserves missed & null probe keys)
+          left_bs = session.execute_sql_stream(
+            "SELECT left_sparse.lv, right_sparse.rv FROM left_sparse LEFT JOIN right_sparse ON left_sparse.rid = right_sparse.rid ORDER BY left_sparse.lv, right_sparse.rv"
+          ).collect_batches
+          begin
+            pairs = [] of {Int64, Int64?}
+            left_bs.each do |b|
+              c0 = b[0].as(Querious::Columnar::Int64Array)
+              c1 = b[1].as(Querious::Columnar::Int64Array)
+              b.row_count.times { |r| pairs << {c0.raw_value(r), c1[r]} }
+            end
+            pairs.should eq([
+              {1_i64, 10_i64},
+              {2_i64, 20_i64},
+              {2_i64, 21_i64},
+              {3_i64, nil},
+              {4_i64, nil},
+              {5_i64, 40_i64},
+              {6_i64, 20_i64},
+              {6_i64, 21_i64},
+            ])
+          ensure
+            left_bs.each(&.release)
+          end
+
+          # LEFT SEMI & LEFT ANTI
+          semi_exec = Querious::Physical::HashJoinExec.new(
+            Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+            Querious::Physical::MemorySourceExec.new(r_schema, [r_batch]),
+            [0],
+            [0],
+            Querious::JoinType::LeftSemi,
+            l_schema
+          )
+          semi_bs = semi_exec.execute(0, Querious::TaskContext.new(env)).collect_batches
+          begin
+            lvs = [] of Int64
+            semi_bs.each do |b|
+              c = b[1].as(Querious::Columnar::Int64Array)
+              b.row_count.times { |r| lvs << c.raw_value(r) }
+            end
+            lvs.should eq([1_i64, 2_i64, 5_i64, 6_i64])
+          ensure
+            semi_bs.each(&.release)
+          end
+
+          anti_exec = Querious::Physical::HashJoinExec.new(
+            Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+            Querious::Physical::MemorySourceExec.new(r_schema, [r_batch]),
+            [0],
+            [0],
+            Querious::JoinType::LeftAnti,
+            l_schema
+          )
+          anti_bs = anti_exec.execute(0, Querious::TaskContext.new(env)).collect_batches
+          begin
+            lvs = [] of Int64
+            anti_bs.each do |b|
+              c = b[1].as(Querious::Columnar::Int64Array)
+              b.row_count.times { |r| lvs << c.raw_value(r) }
+            end
+            lvs.should eq([3_i64, 4_i64])
+          ensure
+            anti_bs.each(&.release)
+          end
+        ensure
+          lt.release
+          rt.release
+        end
+      end
+    end
+
+    it "handles unique sparse UInt64 and Int64 keys on fast SelectionVector path and multi-partition SharedBuildCoordinator with zero leaks" do
+      with_checked_pool do |pool|
+        p_schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("mid", Querious::Columnar::DataType.uint64, nullable: false),
+          Querious::Columnar::Field.new("val", Querious::Columnar::DataType.int64, nullable: false),
+        ])
+        b_schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("mid", Querious::Columnar::DataType.uint64, nullable: false),
+          Querious::Columnar::Field.new("name", Querious::Columnar::DataType.utf8_view, nullable: false),
+        ])
+
+        build_keys = Array(UInt64).new(64) { |i| (i.to_u64 &* 0x9E37_79B9_7F4A_7C15_u64) ^ 0xDEAD_BEEF_u64 }
+        build_names = Array(String).new(64) { |i| "metric_name_long_prefix_#{i}" }
+        b_batch = Querious::Columnar::RecordBatch.new(
+          b_schema,
+          [
+            Querious::Columnar::UInt64Array.from_values(build_keys, pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_values(build_names, pool: pool),
+          ] of Querious::Columnar::ColumnArray
+        )
+
+        # 4 probe batches (for multi-partition execution)
+        p_batches = Array(Querious::Columnar::RecordBatch).new(4) do |part|
+          mids = Array(UInt64).new(100) { |r| r % 5 == 0 ? 0x1111_2222_3333_4444_u64 : build_keys[(part * 13 + r) % 64] }
+          vals = Array(Int64).new(100) { |r| (part * 100 + r).to_i64 }
+          Querious::Columnar::RecordBatch.new(
+            p_schema,
+            [
+              Querious::Columnar::UInt64Array.from_values(mids, pool: pool),
+              Querious::Columnar::Int64Array.from_values(vals, pool: pool),
+            ] of Querious::Columnar::ColumnArray
+          )
+        end
+
+        begin
+          out_schema = Querious::Columnar::Schema.new(p_schema.fields + b_schema.fields)
+          p_src = Querious::Physical::MemorySourceExec.new(p_schema, p_batches, partitions: 4)
+          b_src = Querious::Physical::MemorySourceExec.new(b_schema, [b_batch])
+          join = Querious::Physical::HashJoinExec.new(p_src, b_src, [0], [0], Querious::JoinType::Inner, out_schema)
+          coal = Querious::Physical::CoalescePartitionsExec.new(join)
+
+          env = Querious::RuntimeEnv.new(memory_pool: pool, target_partitions: 4)
+          res = coal.execute(0, Querious::TaskContext.new(env)).collect_batches
+          begin
+            matched = 0
+            res.each do |b|
+              matched += b.row_count
+              m_col = b[0].as(Querious::Columnar::UInt64Array)
+              bm_col = b[2].as(Querious::Columnar::UInt64Array)
+              b.row_count.times { |r| m_col.raw_value(r).should eq(bm_col.raw_value(r)) }
+            end
+            # 80 of 100 rows match per partition * 4 partitions = 320
+            matched.should eq(320)
+          ensure
+            res.each(&.release)
+          end
+        ensure
+          b_batch.release
+          p_batches.each(&.release)
+        end
+      end
+    end
+  end
+
+  describe "6. PushDictionaryPreservation + Zero-Copy HashJoinExec Dict + 2-Key Dict HashAggregateExec" do
+    it "pushes preserve_dictionary through ProjectionExec/FilterExec into HashJoinExec and emits zero-copy DictionaryArray on build side" do
+      with_checked_pool do |pool|
+        l_schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("resource_id", Querious::Columnar::DataType.uint32, nullable: false),
+          Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.int64, nullable: false),
+          Querious::Columnar::Field.new("latency", Querious::Columnar::DataType.int64, nullable: false),
+        ])
+        r_schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("id", Querious::Columnar::DataType.uint32, nullable: false),
+          Querious::Columnar::Field.new("service_name", Querious::Columnar::DataType.utf8_view, nullable: true),
+          Querious::Columnar::Field.new("env", Querious::Columnar::DataType.utf8_view, nullable: true),
+        ])
+
+        # 8 resource rows (including one nullable service_name and one nullable env)
+        r_ids = Array(UInt32).new(8) { |i| (i.to_u32 &* 0x1000_0003_u32) &+ 100_u32 }
+        r_svcs = ["auth-service-prod", "payments-api-core", "checkout-worker-v2", "auth-service-prod", nil, "search-indexer-v1", "payments-api-core", "edge-gateway-long"]
+        r_envs = ["prod", "prod", "staging", "staging", "prod", nil, "dev", "prod"]
+        r_batch = Querious::Columnar::RecordBatch.new(
+          r_schema,
+          [
+            Querious::Columnar::UInt32Array.from_values(r_ids, pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_nullable(r_svcs, pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_nullable(r_envs, pool: pool),
+          ] of Querious::Columnar::ColumnArray
+        )
+
+        # 400 log rows (>= 8 * 4 = 32 -> triggers zero-copy DictionaryArray build-side emission!)
+        l_rids = Array(UInt32).new(400) { |i| r_ids[i % 8] }
+        l_ts = Array(Int64).new(400) { |i| (1000 + i).to_i64 }
+        l_lat = Array(Int64).new(400) { |i| ((i % 10) + 1).to_i64 }
+        l_batch = Querious::Columnar::RecordBatch.new(
+          l_schema,
+          [
+            Querious::Columnar::UInt32Array.from_values(l_rids, pool: pool),
+            Querious::Columnar::Int64Array.from_values(l_ts, pool: pool),
+            Querious::Columnar::Int64Array.from_values(l_lat, pool: pool),
+          ] of Querious::Columnar::ColumnArray
+        )
+
+        begin
+          join_schema = Querious::Columnar::Schema.new(l_schema.fields + r_schema.fields)
+          join_plain = Querious::Physical::HashJoinExec.new(
+            Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+            Querious::Physical::MemorySourceExec.new(r_schema, [r_batch]),
+            [0],
+            [0],
+            Querious::JoinType::Inner,
+            join_schema
+          )
+          # Direct verification: preserve_dictionary: true emits DictionaryArray for build Utf8View columns!
+          join_dict = join_plain.with_preserve_dictionary(true).as(Querious::Physical::HashJoinExec)
+          join_dict.preserve_dictionary?.should be_true
+          join_plain.preserve_dictionary?.should be_false
+
+          env = Querious::RuntimeEnv.new(memory_pool: pool)
+          j_batches = join_dict.execute(0, Querious::TaskContext.new(env)).collect_batches
+          begin
+            j_batches.size.should eq(1)
+            jb = j_batches[0]
+            jb[4].should be_a(Querious::Columnar::DictionaryArray)
+            jb[5].should be_a(Querious::Columnar::DictionaryArray)
+            # Verify null validity on build-side DictionaryArray matches r_svcs/r_envs
+            d_svc = jb[4].as(Querious::Columnar::DictionaryArray)
+            d_env = jb[5].as(Querious::Columnar::DictionaryArray)
+            400.times do |i|
+              d_svc.value_string_at?(i).should eq(r_svcs[i % 8])
+              d_env.value_string_at?(i).should eq(r_envs[i % 8])
+            end
+          ensure
+            j_batches.each(&.release)
+          end
+
+          # End-to-end optimizer pushdown through FilterExec(ts >= 1100) -> ProjectionExec -> HashJoinExec
+          # into 2-key HashAggregateExec(GROUP BY service_name, env) with COUNT(*), COUNT(service_name), SUM(latency)
+          filter_pred = Querious::PhysicalBinary.new(
+            Querious::PhysicalColumn.new("ts", 1, Querious::Columnar::DataType.int64, false),
+            Querious::BinaryOp::Gte,
+            Querious::PhysicalLiteral.new(Querious::ScalarValue.from(1100_i64)),
+            Querious::Columnar::DataType.boolean,
+            false
+          )
+          filtered_join = Querious::Physical::FilterExec.new(join_plain, filter_pred)
+          proj_schema = Querious::Columnar::Schema.new([
+            join_schema[4], # service_name
+            join_schema[5], # env
+            join_schema[2], # latency
+          ])
+          proj = Querious::Physical::ProjectionExec.new(
+            filtered_join,
+            [
+              Querious::PhysicalColumn.new("service_name", 4, Querious::Columnar::DataType.utf8_view, true),
+              Querious::PhysicalColumn.new("env", 5, Querious::Columnar::DataType.utf8_view, true),
+              Querious::PhysicalColumn.new("latency", 2, Querious::Columnar::DataType.int64, false),
+            ] of Querious::PhysicalExpr,
+            proj_schema
+          )
+          agg_schema = Querious::Columnar::Schema.new([
+            Querious::Columnar::Field.new("service_name", Querious::Columnar::DataType.utf8_view, nullable: true),
+            Querious::Columnar::Field.new("env", Querious::Columnar::DataType.utf8_view, nullable: true),
+            Querious::Columnar::Field.new("cnt_all", Querious::Columnar::DataType.int64, nullable: false),
+            Querious::Columnar::Field.new("cnt_svc", Querious::Columnar::DataType.int64, nullable: false),
+            Querious::Columnar::Field.new("sum_lat", Querious::Columnar::DataType.int64, nullable: true),
+          ])
+          agg_unopt = Querious::Physical::HashAggregateExec.new(
+            proj,
+            [
+              Querious::PhysicalColumn.new("service_name", 0, Querious::Columnar::DataType.utf8_view, true),
+              Querious::PhysicalColumn.new("env", 1, Querious::Columnar::DataType.utf8_view, true),
+            ] of Querious::PhysicalExpr,
+            [
+              Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::CountAll, nil, "cnt_all"),
+              Querious::Physical::PhysicalAggregateSpec.new(
+                Querious::AggregateFunc::Count,
+                Querious::PhysicalColumn.new("service_name", 0, Querious::Columnar::DataType.utf8_view, true),
+                "cnt_svc"
+              ),
+              Querious::Physical::PhysicalAggregateSpec.new(
+                Querious::AggregateFunc::Sum,
+                Querious::PhysicalColumn.new("latency", 2, Querious::Columnar::DataType.int64, false),
+                "sum_lat"
+              ),
+            ],
+            agg_schema
+          )
+
+          opt = Querious::PhysicalOptimizer.default.optimize(agg_unopt, Querious::PhysicalOptimizerConfig.new(target_partitions: 1))
+          opt.explain.should contain("dict=preserve")
+
+          collect_agg = ->(plan : Querious::ExecutionPlan) do
+            bs = plan.execute(0, Querious::TaskContext.new(env)).collect_batches
+            out = {} of {String?, String?} => {Int64, Int64, Int64?}
+            begin
+              bs.each do |b|
+                # Output schema and actual columns MUST be Utf8ViewArray matching agg_schema!
+                b.schema[0].data_type.should eq(Querious::Columnar::DataType.utf8_view)
+                b.schema[1].data_type.should eq(Querious::Columnar::DataType.utf8_view)
+                c0 = b[0].as(Querious::Columnar::Utf8ViewArray)
+                c1 = b[1].as(Querious::Columnar::Utf8ViewArray)
+                c2 = b[2].as(Querious::Columnar::Int64Array)
+                c3 = b[3].as(Querious::Columnar::Int64Array)
+                c4 = b[4].as(Querious::Columnar::Int64Array)
+                b.row_count.times do |r|
+                  out[{c0[r], c1[r]}] = {c2.raw_value(r), c3.raw_value(r), c4[r]}
+                end
+              end
+            ensure
+              bs.each(&.release)
+            end
+            out
+          end
+
+          res_plain = collect_agg.call(agg_unopt)
+          res_opt = collect_agg.call(opt)
+          res_opt.should eq(res_plain)
+          res_opt[{nil, "prod"}][1].should eq(0_i64) # COUNT(service_name) must be 0 for NULL service_name!
+
+          # Verify safety: PushDictionaryPreservation does NOT push when an aggregate operates on string (MIN(service_name))
+          min_str_schema = Querious::Columnar::Schema.new([
+            Querious::Columnar::Field.new("env", Querious::Columnar::DataType.utf8_view, nullable: true),
+            Querious::Columnar::Field.new("min_svc", Querious::Columnar::DataType.utf8_view, nullable: true),
+          ])
+          agg_min_str = Querious::Physical::HashAggregateExec.new(
+            proj,
+            [Querious::PhysicalColumn.new("env", 1, Querious::Columnar::DataType.utf8_view, true)] of Querious::PhysicalExpr,
+            [
+              Querious::Physical::PhysicalAggregateSpec.new(
+                Querious::AggregateFunc::Min,
+                Querious::PhysicalColumn.new("service_name", 0, Querious::Columnar::DataType.utf8_view, true),
+                "min_svc"
+              ),
+            ],
+            min_str_schema
+          )
+          opt_min = Querious::PhysicalOptimizer.default.optimize(agg_min_str, Querious::PhysicalOptimizerConfig.new(target_partitions: 1))
+          opt_min.explain.should_not contain("dict=preserve")
+        ensure
+          l_batch.release
+          r_batch.release
+        end
+      end
+    end
+
+    it "aggregates 2-key mixed (DictionaryArray + Utf8ViewArray) and (DictionaryArray + Int64Array) with nulls and SelectionVector with zero leaks" do
+      with_checked_pool do |pool|
+        dict_dt = Querious::Columnar::DataType.dictionary(
+          Querious::Columnar::DataType.int32,
+          Querious::Columnar::DataType.utf8_view
+        )
+        schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("svc", dict_dt, nullable: true),
+          Querious::Columnar::Field.new("sev", Querious::Columnar::DataType.utf8_view, nullable: true),
+          Querious::Columnar::Field.new("code", Querious::Columnar::DataType.int64, nullable: true),
+        ])
+
+        raw_svcs = Querious::Columnar::Utf8ViewArray.from_nullable(
+          ["auth", "pay", nil, "auth", "pay", "auth", "cart", "auth"], pool: pool
+        )
+        dict_svcs = Querious::Columnar::DictionaryArray.encode(raw_svcs, pool)
+        raw_svcs.release
+        sevs = Querious::Columnar::Utf8ViewArray.from_nullable(
+          ["INFO", "ERROR", "ERROR", "ERROR", nil, "INFO", "WARN", "INFO"], pool: pool
+        )
+        codes = Querious::Columnar::Int64Array.from_nullable(
+          [200_i64, 500_i64, 500_i64, 500_i64, nil, 200_i64, 404_i64, 200_i64], pool: pool
+        )
+        # Select rows [0, 1, 2, 3, 4, 5, 7] (exclude row 6 "cart")
+        sel = Querious::Columnar::SelectionVector.from_indices([0_u32, 1_u32, 2_u32, 3_u32, 4_u32, 5_u32, 7_u32], pool: pool)
+        batch = Querious::Columnar::RecordBatch.new(schema, [dict_svcs, sevs, codes] of Querious::Columnar::ColumnArray, 8, sel)
+
+        begin
+          env = Querious::RuntimeEnv.new(memory_pool: pool)
+
+          # (DictionaryArray, Utf8ViewArray) outputting Utf8ViewArray!
+          out_s1 = Querious::Columnar::Schema.new([
+            Querious::Columnar::Field.new("svc", Querious::Columnar::DataType.utf8_view, nullable: true),
+            Querious::Columnar::Field.new("sev", Querious::Columnar::DataType.utf8_view, nullable: true),
+            Querious::Columnar::Field.new("cnt", Querious::Columnar::DataType.int64, nullable: false),
+          ])
+          agg1 = Querious::Physical::HashAggregateExec.new(
+            Querious::Physical::MemorySourceExec.new(schema, [batch]),
+            [
+              Querious::PhysicalColumn.new("svc", 0, Querious::Columnar::DataType.utf8_view, true),
+              Querious::PhysicalColumn.new("sev", 1, Querious::Columnar::DataType.utf8_view, true),
+            ] of Querious::PhysicalExpr,
+            [Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::CountAll, nil, "cnt")],
+            out_s1
+          )
+          bs1 = agg1.execute(0, Querious::TaskContext.new(env)).collect_batches
+          begin
+            m1 = {} of {String?, String?} => Int64
+            bs1.each do |b|
+              c0 = b[0].as(Querious::Columnar::Utf8ViewArray)
+              c1 = b[1].as(Querious::Columnar::Utf8ViewArray)
+              c2 = b[2].as(Querious::Columnar::Int64Array)
+              b.row_count.times { |r| m1[{c0[r], c1[r]}] = c2.raw_value(r) }
+            end
+            m1.should eq({
+              {"auth", "INFO"}  => 3_i64,
+              {"pay", "ERROR"}  => 1_i64,
+              {nil, "ERROR"}    => 1_i64,
+              {"auth", "ERROR"} => 1_i64,
+              {"pay", nil}      => 1_i64,
+            })
+          ensure
+            bs1.each(&.release)
+          end
+
+          # (Int64Array, DictionaryArray) reversed order!
+          out_s2 = Querious::Columnar::Schema.new([
+            Querious::Columnar::Field.new("code", Querious::Columnar::DataType.int64, nullable: true),
+            Querious::Columnar::Field.new("svc", Querious::Columnar::DataType.utf8_view, nullable: true),
+            Querious::Columnar::Field.new("cnt", Querious::Columnar::DataType.int64, nullable: false),
+          ])
+          agg2 = Querious::Physical::HashAggregateExec.new(
+            Querious::Physical::MemorySourceExec.new(schema, [batch]),
+            [
+              Querious::PhysicalColumn.new("code", 2, Querious::Columnar::DataType.int64, true),
+              Querious::PhysicalColumn.new("svc", 0, Querious::Columnar::DataType.utf8_view, true),
+            ] of Querious::PhysicalExpr,
+            [Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::CountAll, nil, "cnt")],
+            out_s2
+          )
+          bs2 = agg2.execute(0, Querious::TaskContext.new(env)).collect_batches
+          begin
+            m2 = {} of {Int64?, String?} => Int64
+            bs2.each do |b|
+              c0 = b[0].as(Querious::Columnar::Int64Array)
+              c1 = b[1].as(Querious::Columnar::Utf8ViewArray)
+              c2 = b[2].as(Querious::Columnar::Int64Array)
+              b.row_count.times { |r| m2[{c0[r], c1[r]}] = c2.raw_value(r) }
+            end
+            m2.should eq({
+              {200_i64, "auth"} => 3_i64,
+              {500_i64, "pay"}  => 1_i64,
+              {500_i64, nil}    => 1_i64,
+              {500_i64, "auth"} => 1_i64,
+              {nil, "pay"}      => 1_i64,
+            })
+          ensure
+            bs2.each(&.release)
+          end
+        ensure
+          batch.release
+        end
+      end
+    end
+  end
+
+  describe "7. Off-GC 8-bit LSD Radix Sort in SortExec" do
+    it "matches exact sort order & stability on Int32, UInt32, Int64, UInt64, Timestamp, Float32, Float64 with negatives, extremes, nulls, NaN, -0.0, ASC/DESC, NULLS FIRST/LAST with zero leaks" do
+      with_checked_pool do |pool|
+        env = Querious::RuntimeEnv.new(memory_pool: pool)
+        n = 512 # >= 256 so LSD Radix Sort triggers!
+        row_ids = Array(Int32).new(n) { |i| i }
+        rng = Random.new(42)
+
+        # Helper to compare SortExec output against expected sorted row_ids
+        verify_sort = ->(col : Querious::Columnar::ColumnArray, dt : Querious::Columnar::DataType, asc : Bool, nulls_first : Bool, fetch : Int64?, expected_ids : Array(Int32)) do
+          schema = Querious::Columnar::Schema.new([
+            Querious::Columnar::Field.new("k", dt, nullable: true),
+            Querious::Columnar::Field.new("rid", Querious::Columnar::DataType.int32, nullable: false),
+          ])
+          rid_col = Querious::Columnar::Int32Array.from_values(row_ids, pool: pool)
+          batch = Querious::Columnar::RecordBatch.new(schema, [col.retain, rid_col] of Querious::Columnar::ColumnArray)
+          begin
+            src = Querious::Physical::MemorySourceExec.new(schema, [batch])
+            sort_exec = Querious::Physical::SortExec.new(
+              src,
+              [Querious::Physical::PhysicalSortExpr.new(Querious::PhysicalColumn.new("k", 0, dt, true), asc: asc, nulls_first: nulls_first)],
+              fetch
+            )
+            res = sort_exec.execute(0, Querious::TaskContext.new(env)).collect_batches
+            begin
+              actual_ids = [] of Int32
+              res.each do |b|
+                rc = b[1].as(Querious::Columnar::Int32Array)
+                b.row_count.times { |r| actual_ids << rc.raw_value(r) }
+              end
+              actual_ids.should eq(expected_ids)
+            ensure
+              res.each(&.release)
+            end
+          ensure
+            batch.release
+          end
+        end
+
+        # 1. Int32 with MIN, MAX, negatives, duplicates, nulls
+        i32_vals = Array(Int32?).new(n) do |i|
+          case i
+          when  0 then nil
+          when  1 then Int32::MIN
+          when  2 then Int32::MAX
+          when  3 then 0
+          when  4 then -1
+          when  5 then 0
+          when 10 then nil
+          else         rng.rand(-100_000..100_000)
+          end
+        end
+        i32_col = Querious::Columnar::Int32Array.from_nullable(i32_vals, pool: pool)
+        begin
+          [{true, false}, {true, true}, {false, false}, {false, true}].each do |asc, nf|
+            expected = row_ids.sort do |a, b|
+              va = i32_vals[a]
+              vb = i32_vals[b]
+              if va.nil? || vb.nil?
+                va.nil? && vb.nil? ? (a <=> b) : (va.nil? ? (nf ? -1 : 1) : (nf ? 1 : -1))
+              else
+                c = va <=> vb
+                c == 0 ? (a <=> b) : (asc ? c : -c)
+              end
+            end
+            verify_sort.call(i32_col, Querious::Columnar::DataType.int32, asc, nf, nil, expected)
+            verify_sort.call(i32_col, Querious::Columnar::DataType.int32, asc, nf, 1000_i64, expected)
+          end
+        ensure
+          i32_col.release
+        end
+
+        # 2. UInt32 (non-null, exercises pass-skipping when high bytes match + extremes)
+        u32_vals = Array(UInt32).new(n) { |i| i == 0 ? 0_u32 : (i == 1 ? UInt32::MAX : rng.rand(0_u32..50_000_u32)) }
+        u32_col = Querious::Columnar::UInt32Array.from_values(u32_vals, pool: pool)
+        begin
+          [true, false].each do |asc|
+            expected = row_ids.sort do |a, b|
+              c = u32_vals[a] <=> u32_vals[b]
+              c == 0 ? (a <=> b) : (asc ? c : -c)
+            end
+            verify_sort.call(u32_col, Querious::Columnar::DataType.uint32, asc, false, nil, expected)
+          end
+        ensure
+          u32_col.release
+        end
+
+        # 3. Timestamp (Int64 with uniform upper 4 bytes -> exercises O(1) pass-skipping!)
+        base_ts = 1_700_000_000_000_000_000_i64
+        ts_vals = Array(Int64?).new(n) { |i| i % 37 == 0 ? nil : base_ts + rng.rand(0_i64..10_000_000_i64) }
+        ts_dt = Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond)
+        ts_col = Querious::Columnar::Int64Array.from_nullable(ts_vals, pool: pool, data_type: ts_dt)
+        begin
+          [{true, false}, {false, true}].each do |asc, nf|
+            expected = row_ids.sort do |a, b|
+              va = ts_vals[a]
+              vb = ts_vals[b]
+              if va.nil? || vb.nil?
+                va.nil? && vb.nil? ? (a <=> b) : (va.nil? ? (nf ? -1 : 1) : (nf ? 1 : -1))
+              else
+                c = va <=> vb
+                c == 0 ? (a <=> b) : (asc ? c : -c)
+              end
+            end
+            verify_sort.call(ts_col, ts_dt, asc, nf, nil, expected)
+          end
+        ensure
+          ts_col.release
+        end
+
+        # 4. Int64 extremes & UInt64 extremes
+        i64_vals = Array(Int64).new(n) { |i| i == 0 ? Int64::MIN : (i == 1 ? Int64::MAX : rng.rand(-1_000_000_000_000_i64..1_000_000_000_000_i64)) }
+        i64_col = Querious::Columnar::Int64Array.from_values(i64_vals, pool: pool)
+        u64_vals = Array(UInt64).new(n) { |i| i == 0 ? 0_u64 : (i == 1 ? UInt64::MAX : rng.rand(UInt64)) }
+        u64_col = Querious::Columnar::UInt64Array.from_values(u64_vals, pool: pool)
+        begin
+          expected_i64 = row_ids.sort { |a, b| c = i64_vals[a] <=> i64_vals[b]; c == 0 ? (a <=> b) : c }
+          verify_sort.call(i64_col, Querious::Columnar::DataType.int64, true, false, nil, expected_i64)
+          expected_u64 = row_ids.sort { |a, b| c = u64_vals[a] <=> u64_vals[b]; c == 0 ? (a <=> b) : -c }
+          verify_sort.call(u64_col, Querious::Columnar::DataType.uint64, false, false, nil, expected_u64)
+        ensure
+          i64_col.release
+          u64_col.release
+        end
+
+        # 5. Float64 & Float32 with -Inf, +Inf, -0.0, +0.0, +NaN, -NaN, nulls
+        f64_vals = Array(Float64?).new(n) do |i|
+          case i
+          when 0 then nil
+          when 1 then Float64::NAN
+          when 2 then -Float64::NAN
+          when 3 then -0.0
+          when 4 then 0.0
+          when 5 then -Float64::INFINITY
+          when 6 then Float64::INFINITY
+          when 7 then -0.0
+          when 8 then nil
+          when 9 then Float64::NAN
+          else        (rng.rand - 0.5) * 1000.0
+          end
+        end
+        f64_col = Querious::Columnar::Float64Array.from_nullable(f64_vals, pool: pool)
+        f32_vals = f64_vals.map { |v| v.try(&.to_f32) }
+        f32_col = Querious::Columnar::Float32Array.from_nullable(f32_vals, pool: pool)
+        begin
+          [{true, false}, {true, true}, {false, false}, {false, true}].each do |asc, nf|
+            expected_f64 = row_ids.sort do |a, b|
+              va = f64_vals[a]
+              vb = f64_vals[b]
+              if va.nil? || vb.nil?
+                va.nil? && vb.nil? ? (a <=> b) : (va.nil? ? (nf ? -1 : 1) : (nf ? 1 : -1))
+              else
+                c = if va.nan? || vb.nan?
+                      (va.nan? && vb.nan?) ? 0 : (va.nan? ? 1 : -1)
+                    else
+                      va < vb ? -1 : (va > vb ? 1 : 0)
+                    end
+                c == 0 ? (a <=> b) : (asc ? c : -c)
+              end
+            end
+            verify_sort.call(f64_col, Querious::Columnar::DataType.float64, asc, nf, nil, expected_f64)
+
+            expected_f32 = row_ids.sort do |a, b|
+              va = f32_vals[a]
+              vb = f32_vals[b]
+              if va.nil? || vb.nil?
+                va.nil? && vb.nil? ? (a <=> b) : (va.nil? ? (nf ? -1 : 1) : (nf ? 1 : -1))
+              else
+                c = if va.nan? || vb.nan?
+                      (va.nan? && vb.nan?) ? 0 : (va.nan? ? 1 : -1)
+                    else
+                      va < vb ? -1 : (va > vb ? 1 : 0)
+                    end
+                c == 0 ? (a <=> b) : (asc ? c : -c)
+              end
+            end
+            verify_sort.call(f32_col, Querious::Columnar::DataType.float32, asc, nf, nil, expected_f32)
+          end
+        ensure
+          f64_col.release
+          f32_col.release
+        end
+      end
+    end
+  end
+
+  describe "8. Zero-Copy UTF-8 WindowExec" do
+    it "evaluates UTF-8 FIRST_VALUE, LAST_VALUE, NTH_VALUE, LAG, LEAD, MIN, MAX with inline/outline strings and nulls with zero leaks" do
+      with_checked_pool do |pool|
+        schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("grp", Querious::Columnar::DataType.utf8_view, nullable: false),
+          Querious::Columnar::Field.new("ord", Querious::Columnar::DataType.int64, nullable: false),
+          Querious::Columnar::Field.new("msg", Querious::Columnar::DataType.utf8_view, nullable: true),
+        ])
+
+        batch = Querious::Columnar::RecordBatch.new(
+          schema,
+          [
+            Querious::Columnar::Utf8ViewArray.from_values(["a", "a", "a", "a", "b", "b"], pool: pool),
+            Querious::Columnar::Int64Array.from_values([1_i64, 2_i64, 3_i64, 4_i64, 1_i64, 2_i64], pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_nullable(
+              ["delta-long-outline-string", nil, "alpha", "zeta-long-outline-payload", nil, "short"], pool: pool
+            ),
+          ] of Querious::Columnar::ColumnArray
+        )
+
+        env = Querious::RuntimeEnv.new(memory_pool: pool)
+        session = Querious::Session.new(runtime_env: env)
+        tbl = session.register_batches("win_utf8", schema, [batch])
+
+        begin
+          sql = <<-SQL
+            SELECT
+              grp,
+              ord,
+              FIRST_VALUE(msg) OVER (PARTITION BY grp ORDER BY ord) AS fv,
+              LAST_VALUE(msg) OVER (PARTITION BY grp ORDER BY ord) AS lv,
+              LAG(msg, 1, 'fallback-default-value') OVER (PARTITION BY grp ORDER BY ord) AS lg,
+              LEAD(msg, 1) OVER (PARTITION BY grp ORDER BY ord) AS ld,
+              MIN(msg) OVER (PARTITION BY grp ORDER BY ord) AS mn,
+              MAX(msg) OVER (PARTITION BY grp ORDER BY ord) AS mx,
+              MIN(msg) OVER (PARTITION BY grp) AS part_mn
+            FROM win_utf8
+            ORDER BY grp, ord
+          SQL
+
+          res = session.execute_sql_stream(sql).collect_batches
+          begin
+            rows = [] of {String, Int64, String?, String?, String?, String?, String?, String?, String?}
+            res.each do |b|
+              c_grp = b[0].as(Querious::Columnar::Utf8ViewArray)
+              c_ord = b[1].as(Querious::Columnar::Int64Array)
+              c_fv = b[2].as(Querious::Columnar::Utf8ViewArray)
+              c_lv = b[3].as(Querious::Columnar::Utf8ViewArray)
+              c_lg = b[4].as(Querious::Columnar::Utf8ViewArray)
+              c_ld = b[5].as(Querious::Columnar::Utf8ViewArray)
+              c_mn = b[6].as(Querious::Columnar::Utf8ViewArray)
+              c_mx = b[7].as(Querious::Columnar::Utf8ViewArray)
+              c_pmn = b[8].as(Querious::Columnar::Utf8ViewArray)
+              b.row_count.times do |r|
+                rows << {c_grp[r].not_nil!, c_ord.raw_value(r), c_fv[r], c_lv[r], c_lg[r], c_ld[r], c_mn[r], c_mx[r], c_pmn[r]}
+              end
+            end
+
+            rows.should eq([
+              {"a", 1_i64, "delta-long-outline-string", "delta-long-outline-string", "fallback-default-value", nil, "delta-long-outline-string", "delta-long-outline-string", "alpha"},
+              {"a", 2_i64, "delta-long-outline-string", nil, "delta-long-outline-string", "alpha", "delta-long-outline-string", "delta-long-outline-string", "alpha"},
+              {"a", 3_i64, "delta-long-outline-string", "alpha", nil, "zeta-long-outline-payload", "alpha", "delta-long-outline-string", "alpha"},
+              {"a", 4_i64, "delta-long-outline-string", "zeta-long-outline-payload", "alpha", nil, "alpha", "zeta-long-outline-payload", "alpha"},
+              {"b", 1_i64, nil, nil, "fallback-default-value", "short", nil, nil, "short"},
+              {"b", 2_i64, nil, "short", nil, nil, "short", "short", "short"},
+            ])
+          ensure
+            res.each(&.release)
+          end
+        ensure
+          tbl.release
+        end
+      end
+    end
+  end
 end

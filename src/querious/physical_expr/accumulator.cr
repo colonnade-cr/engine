@@ -200,7 +200,24 @@ module Querious
       ensure_capacity(total_groups)
       c_ptr = @counts.not_nil!.as_ptr(Int64)
 
-      if @count_all || values.nil? || values.validity.nil?
+      if @count_all || values.nil?
+        i = 0
+        while i < row_count
+          c_ptr[group_ids[i]] &+= 1_i64
+          i += 1
+        end
+      elsif values.is_a?(Columnar::DictionaryArray) && values.values.null_count > 0
+        dict_valid = values.validity
+        vals_valid = values.values.validity.not_nil!
+        keys_ptr = values.keys.values_ptr
+        i = 0
+        while i < row_count
+          if (dict_valid.nil? || dict_valid.valid?(i)) && vals_valid.valid?(keys_ptr[i])
+            c_ptr[group_ids[i]] &+= 1_i64
+          end
+          i += 1
+        end
+      elsif values.validity.nil?
         i = 0
         while i < row_count
           c_ptr[group_ids[i]] &+= 1_i64
@@ -227,7 +244,25 @@ module Querious
       ensure_capacity(total_groups)
       c_ptr = @counts.not_nil!.as_ptr(Int64)
 
-      if @count_all || values.nil? || values.validity.nil?
+      if @count_all || values.nil?
+        k = 0
+        while k < count
+          c_ptr[group_ids[k]] &+= 1_i64
+          k += 1
+        end
+      elsif values.is_a?(Columnar::DictionaryArray) && values.values.null_count > 0
+        dict_valid = values.validity
+        vals_valid = values.values.validity.not_nil!
+        keys_ptr = values.keys.values_ptr
+        k = 0
+        while k < count
+          r = row_indices[k]
+          if (dict_valid.nil? || dict_valid.valid?(r)) && vals_valid.valid?(keys_ptr[r])
+            c_ptr[group_ids[k]] &+= 1_i64
+          end
+          k += 1
+        end
+      elsif values.validity.nil?
         k = 0
         while k < count
           c_ptr[group_ids[k]] &+= 1_i64

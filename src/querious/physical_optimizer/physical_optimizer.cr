@@ -44,6 +44,7 @@ module Querious
         PhysicalOptimizerRules::EnforceDistribution.new,
         PhysicalOptimizerRules::EnforceSorting.new,
         PhysicalOptimizerRules::CoalesceBatches.new,
+        PhysicalOptimizerRules::PushDictionaryPreservation.new,
       ] of PhysicalOptimizerRule)
     end
 
@@ -303,6 +304,7 @@ module Querious
               current.join_type,
               current.schema,
               build_left: true,
+              preserve_dictionary: current.preserve_dictionary?,
             )
           end
         end
@@ -728,6 +730,76 @@ module Querious
           return Physical::CoalesceBatchesExec.new(current, target_batch_size: batch_size)
         end
         current
+      end
+    end
+
+    # 6. Pushes `with_preserve_dictionary(true)` from dictionary-aware
+    #    `HashAggregateExec` nodes (1 or 2 plain `PhysicalColumn` group keys
+    #    where all aggregate expressions are dictionary-safe) down through
+    #    verified pass-through operators into leaf scans and small-build
+    #    `HashJoinExec`s so low-cardinality UTF-8 columns stay zero-copy
+    #    `DictionaryArray`s end-to-end while `HashAggregateExec` still emits
+    #    exact `Utf8ViewArray`s matching its output schema.
+    struct PushDictionaryPreservation
+      include PhysicalOptimizerRule
+
+      def name : String
+        "push_dictionary_preservation"
+      end
+
+      def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
+        rewrite(plan)
+      end
+
+      private def rewrite(node : ExecutionPlan) : ExecutionPlan
+        kids = node.children
+        current = if kids.empty?
+                    node
+                  else
+                    changed = false
+                    new_kids = Array(ExecutionPlan).new(kids.size)
+                    kids.each do |c|
+                      opt_c = rewrite(c)
+                      changed = true unless opt_c.same?(c)
+                      new_kids << opt_c
+                    end
+                    changed ? node.with_new_children(new_kids) : node
+                  end
+
+        if current.is_a?(Physical::HashAggregateExec) && eligible_for_dictionary_preservation?(current)
+          pushed_input = current.input.with_preserve_dictionary(true)
+          return current.with_new_children([pushed_input]) unless pushed_input.same?(current.input)
+        end
+
+        current
+      end
+
+      private def eligible_for_dictionary_preservation?(agg : Physical::HashAggregateExec) : Bool
+        return false unless agg.window.nil? && agg.emit_mode.final? && !agg.mode.final?
+        gsize = agg.group_exprs.size
+        return false unless gsize == 1 || gsize == 2
+        return false unless agg.group_exprs.all?(&.is_a?(PhysicalColumn))
+        return false unless agg.group_exprs.any? do |ge|
+                              k = ge.data_type.kind
+                              k.utf8_view? || k.binary_view? || k.dictionary?
+                            end
+
+        agg.aggr_specs.all? do |spec|
+          next false unless spec.order_by.empty?
+          if fexpr = spec.filter_expr
+            next false unless Querious.expr_safe_for_dictionary?(fexpr)
+          end
+          if spec.func.count_all?
+            true
+          elsif spec.func.count?
+            arg = spec.arg_expr
+            arg.nil? || arg.is_a?(PhysicalColumn) || Querious.expr_safe_for_dictionary?(arg)
+          else
+            arg_ok = (arg = spec.arg_expr).nil? || Querious.expr_safe_for_dictionary?(arg)
+            sec_ok = (sec = spec.second_arg_expr).nil? || Querious.expr_safe_for_dictionary?(sec)
+            arg_ok && sec_ok
+          end
+        end
       end
     end
   end

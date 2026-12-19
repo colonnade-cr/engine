@@ -280,6 +280,14 @@ module Querious
         @cached_dict_values : Columnar::ColumnArray? = nil
         @dict_code_to_gid = [] of Int32
         @dict_null_gid : Int32 = -1
+        @cached_pair_dict0 : Columnar::ColumnArray? = nil
+        @cached_pair_dict1 : Columnar::ColumnArray? = nil
+        @pair_dict_keys = [] of UInt64
+        @pair_dict_gids = [] of Int32
+        @pair_dict_count : Int32 = 0
+        @pair_dict_shift : Int32 = 56
+        @pair_dict_mask : Int32 = 255
+        @pair_key_heap : Bytes? = nil
         @finished = false
         @closed = false
 
@@ -719,6 +727,12 @@ module Querious
                (raw_dict = batch[ge0.index]).is_a?(Columnar::DictionaryArray) &&
                assign_single_dict_groups(raw_dict, row_count, tbl, gids_ptr, batch.selection)
               # Handled via dictionary-preserving direct code -> group_id fast path
+            elsif @group_exprs.size == 2 &&
+                  (ge0 = @group_exprs[0]).is_a?(PhysicalColumn) &&
+                  (ge1 = @group_exprs[1]).is_a?(PhysicalColumn) &&
+                  (batch[ge0.index].is_a?(Columnar::DictionaryArray) || batch[ge1.index].is_a?(Columnar::DictionaryArray)) &&
+                  assign_pair_dict_groups(batch[ge0.index], batch[ge1.index], row_count, tbl, gids_ptr, batch.selection)
+              # Handled via dictionary-preserving 2-key fast path
             else
               group_cols = @group_cols_scratch
               group_owned = @group_cols_owned
@@ -968,6 +982,8 @@ module Querious
           case cached
           when Columnar::Utf8ViewArray
             incoming.is_a?(Columnar::Utf8ViewArray) && cached.views_ptr == incoming.views_ptr
+          when Columnar::BinaryViewArray
+            incoming.is_a?(Columnar::BinaryViewArray) && cached.views_ptr == incoming.views_ptr
           when Columnar::Int64Array
             incoming.is_a?(Columnar::Int64Array) && cached.values_ptr == incoming.values_ptr
           when Columnar::UInt64Array
@@ -976,6 +992,20 @@ module Querious
             incoming.is_a?(Columnar::Int32Array) && cached.values_ptr == incoming.values_ptr
           when Columnar::UInt32Array
             incoming.is_a?(Columnar::UInt32Array) && cached.values_ptr == incoming.values_ptr
+          when Columnar::Int16Array
+            incoming.is_a?(Columnar::Int16Array) && cached.values_ptr == incoming.values_ptr
+          when Columnar::UInt16Array
+            incoming.is_a?(Columnar::UInt16Array) && cached.values_ptr == incoming.values_ptr
+          when Columnar::Int8Array
+            incoming.is_a?(Columnar::Int8Array) && cached.values_ptr == incoming.values_ptr
+          when Columnar::UInt8Array
+            incoming.is_a?(Columnar::UInt8Array) && cached.values_ptr == incoming.values_ptr
+          when Columnar::Float64Array
+            incoming.is_a?(Columnar::Float64Array) && cached.values_ptr == incoming.values_ptr
+          when Columnar::Float32Array
+            incoming.is_a?(Columnar::Float32Array) && cached.values_ptr == incoming.values_ptr
+          when Columnar::BooleanArray
+            incoming.is_a?(Columnar::BooleanArray) && cached.values.buffer.data_ptr == incoming.values.buffer.data_ptr
           else
             false
           end
@@ -1170,12 +1200,625 @@ module Querious
           tbl : Columnar::FlatGroupTable,
           gids_ptr : Pointer(Int32),
         ) : Bool
+          if col0.is_a?(Columnar::DictionaryArray) || col1.is_a?(Columnar::DictionaryArray)
+            return assign_pair_dict_groups(col0, col1, row_count, tbl, gids_ptr, nil)
+          end
           if col0.is_a?(Columnar::Utf8ViewArray) && col1.is_a?(Columnar::Utf8ViewArray) &&
              col0.null_count == 0 && col1.null_count == 0
             assign_pair_utf8_groups(col0, col1, row_count, tbl, gids_ptr)
             return true
           end
           false
+        end
+
+        DICT_NULL_CODE     =          0xFFFF_FFFF_u32
+        PAIR_DICT_FIB_MULT = 11400714819323198485_u64
+
+        private def dict_cell_supported?(col : Columnar::ColumnArray) : Bool
+          case col
+          when Columnar::Utf8ViewArray,
+               Columnar::BinaryViewArray,
+               Columnar::Int8Array,
+               Columnar::Int16Array,
+               Columnar::Int32Array,
+               Columnar::Int64Array,
+               Columnar::UInt8Array,
+               Columnar::UInt16Array,
+               Columnar::UInt32Array,
+               Columnar::UInt64Array,
+               Columnar::Float32Array,
+               Columnar::Float64Array,
+               Columnar::BooleanArray
+            true
+          else
+            false
+          end
+        end
+
+        # Dictionary-preserving 2-key aggregation:
+        # - When BOTH columns are `DictionaryArray` with small dictionaries (`<= 4096`),
+        #   maps packed `(code0 << 32) | code1` directly to `group_id` via an L1 flat
+        #   open-addressed hash table cached across batches sharing dictionary identity.
+        # - When ONE column is `DictionaryArray` and the other is `Utf8ViewArray` or
+        #   a 32/64-bit integer primitive, uses a 64-slot 2-way stack cache keyed by
+        #   `(dict_code, other_key)` to bypass RowEncoder and FlatGroupTable probing.
+        private def assign_pair_dict_groups(
+          col0 : Columnar::ColumnArray,
+          col1 : Columnar::ColumnArray,
+          row_count : Int32,
+          tbl : Columnar::FlatGroupTable,
+          gids_ptr : Pointer(Int32),
+          sel : Columnar::SelectionVector? = nil,
+        ) : Bool
+          if col0.is_a?(Columnar::DictionaryArray) && col1.is_a?(Columnar::DictionaryArray)
+            d0 = col0.dictionary_size
+            d1 = col1.dictionary_size
+            if d0 <= 4096 && d1 <= 4096 && dict_cell_supported?(col0.values) && dict_cell_supported?(col1.values)
+              assign_pair_both_dict_groups(col0, col1, row_count, tbl, gids_ptr, sel)
+              return true
+            end
+            return false
+          end
+
+          if col0.is_a?(Columnar::DictionaryArray) && dict_cell_supported?(col0.values)
+            case col1
+            when Columnar::Utf8ViewArray
+              assign_pair_dict_utf8_groups(col0, col1, dict_first: true, row_count: row_count, tbl: tbl, gids_ptr: gids_ptr, sel: sel)
+              return true
+            when Columnar::Int64Array
+              assign_pair_dict_prim_groups(col0, col1, dict_first: true, row_count: row_count, tbl: tbl, gids_ptr: gids_ptr, sel: sel)
+              return true
+            when Columnar::UInt64Array
+              assign_pair_dict_prim_groups(col0, col1, dict_first: true, row_count: row_count, tbl: tbl, gids_ptr: gids_ptr, sel: sel)
+              return true
+            when Columnar::Int32Array
+              assign_pair_dict_prim_groups(col0, col1, dict_first: true, row_count: row_count, tbl: tbl, gids_ptr: gids_ptr, sel: sel)
+              return true
+            when Columnar::UInt32Array
+              assign_pair_dict_prim_groups(col0, col1, dict_first: true, row_count: row_count, tbl: tbl, gids_ptr: gids_ptr, sel: sel)
+              return true
+            end
+          elsif col1.is_a?(Columnar::DictionaryArray) && dict_cell_supported?(col1.values)
+            case col0
+            when Columnar::Utf8ViewArray
+              assign_pair_dict_utf8_groups(col1, col0, dict_first: false, row_count: row_count, tbl: tbl, gids_ptr: gids_ptr, sel: sel)
+              return true
+            when Columnar::Int64Array
+              assign_pair_dict_prim_groups(col1, col0, dict_first: false, row_count: row_count, tbl: tbl, gids_ptr: gids_ptr, sel: sel)
+              return true
+            when Columnar::UInt64Array
+              assign_pair_dict_prim_groups(col1, col0, dict_first: false, row_count: row_count, tbl: tbl, gids_ptr: gids_ptr, sel: sel)
+              return true
+            when Columnar::Int32Array
+              assign_pair_dict_prim_groups(col1, col0, dict_first: false, row_count: row_count, tbl: tbl, gids_ptr: gids_ptr, sel: sel)
+              return true
+            when Columnar::UInt32Array
+              assign_pair_dict_prim_groups(col1, col0, dict_first: false, row_count: row_count, tbl: tbl, gids_ptr: gids_ptr, sel: sel)
+              return true
+            end
+          end
+
+          false
+        end
+
+        private def ensure_pair_dict_cache!(vals0 : Columnar::ColumnArray, vals1 : Columnar::ColumnArray) : Nil
+          if same_dictionary?(@cached_pair_dict0, vals0) && same_dictionary?(@cached_pair_dict1, vals1) && !@pair_dict_gids.empty?
+            return
+          end
+
+          @cached_pair_dict0.try(&.release)
+          @cached_pair_dict1.try(&.release)
+          @cached_pair_dict0 = vals0.retain
+          @cached_pair_dict1 = vals1.retain
+
+          if @pair_dict_gids.empty?
+            cap = 256
+            @pair_dict_keys = Array(UInt64).new(cap, 0_u64)
+            @pair_dict_gids = Array(Int32).new(cap, -1)
+            @pair_dict_shift = 56 # 64 - 8
+            @pair_dict_mask = cap - 1
+          else
+            Intrinsics.memset(@pair_dict_gids.to_unsafe.as(Void*), 0xFF_u8, (@pair_dict_gids.size.to_i64 * sizeof(Int32)).to_u64, false)
+          end
+          @pair_dict_count = 0
+        end
+
+        @[NoInline]
+        private def grow_pair_dict_cache! : Nil
+          old_cap = @pair_dict_gids.size
+          new_cap = old_cap << 1
+          new_shift = @pair_dict_shift - 1
+          new_mask = new_cap - 1
+          new_keys = Array(UInt64).new(new_cap, 0_u64)
+          new_gids = Array(Int32).new(new_cap, -1)
+          nk = new_keys.to_unsafe
+          ng = new_gids.to_unsafe
+          ok = @pair_dict_keys.to_unsafe
+          og = @pair_dict_gids.to_unsafe
+
+          i = 0
+          while i < old_cap
+            g = og[i]
+            if g >= 0
+              k = ok[i]
+              slot = ((k &* PAIR_DICT_FIB_MULT) >> new_shift).to_i32
+              while ng[slot] >= 0
+                slot = (slot + 1) & new_mask
+              end
+              nk[slot] = k
+              ng[slot] = g
+            end
+            i += 1
+          end
+
+          @pair_dict_keys = new_keys
+          @pair_dict_gids = new_gids
+          @pair_dict_shift = new_shift
+          @pair_dict_mask = new_mask
+        end
+
+        private def assign_pair_both_dict_groups(
+          dict0 : Columnar::DictionaryArray,
+          dict1 : Columnar::DictionaryArray,
+          row_count : Int32,
+          tbl : Columnar::FlatGroupTable,
+          gids_ptr : Pointer(Int32),
+          sel : Columnar::SelectionVector?,
+        ) : Nil
+          vals0 = dict0.values
+          vals1 = dict1.values
+          ensure_pair_dict_cache!(vals0, vals1)
+
+          keys0_ptr = dict0.keys.values_ptr
+          keys1_ptr = dict1.keys.values_ptr
+          d0_u = dict0.dictionary_size.to_u32
+          d1_u = dict1.dictionary_size.to_u32
+          has_nulls = dict0.null_count > 0 || dict1.null_count > 0
+
+          ktbl = @pair_dict_keys.to_unsafe
+          gtbl = @pair_dict_gids.to_unsafe
+          shift = @pair_dict_shift
+          mask = @pair_dict_mask
+          cap = @pair_dict_gids.size
+
+          if sel
+            sel_ptr = sel.indices_ptr
+            r = 0
+            while r < row_count
+              phys = sel_ptr[r].to_i32
+              c0 = if has_nulls && dict0.null?(phys)
+                     DICT_NULL_CODE
+                   else
+                     code = keys0_ptr[phys].to_u32!
+                     raise IndexOutOfBoundsError.new("Dictionary code #{code} out of range 0...#{d0_u}") if code >= d0_u
+                     code
+                   end
+              c1 = if has_nulls && dict1.null?(phys)
+                     DICT_NULL_CODE
+                   else
+                     code = keys1_ptr[phys].to_u32!
+                     raise IndexOutOfBoundsError.new("Dictionary code #{code} out of range 0...#{d1_u}") if code >= d1_u
+                     code
+                   end
+              packed = (c0.to_u64 << 32) | c1.to_u64
+              slot = ((packed &* PAIR_DICT_FIB_MULT) >> shift).to_i32
+              loop do
+                g = gtbl[slot]
+                if g >= 0
+                  if ktbl[slot] == packed
+                    gids_ptr[r] = g
+                    break
+                  end
+                  slot = (slot + 1) & mask
+                else
+                  gid = resolve_pair_dict_entry(vals0, c0, vals1, c1, tbl)
+                  ktbl[slot] = packed
+                  gtbl[slot] = gid
+                  @pair_dict_count += 1
+                  gids_ptr[r] = gid
+                  if @pair_dict_count * 2 >= cap
+                    grow_pair_dict_cache!
+                    ktbl = @pair_dict_keys.to_unsafe
+                    gtbl = @pair_dict_gids.to_unsafe
+                    shift = @pair_dict_shift
+                    mask = @pair_dict_mask
+                    cap = @pair_dict_gids.size
+                  end
+                  break
+                end
+              end
+              r += 1
+            end
+          elsif has_nulls
+            r = 0
+            while r < row_count
+              c0 = if dict0.null?(r)
+                     DICT_NULL_CODE
+                   else
+                     code = keys0_ptr[r].to_u32!
+                     raise IndexOutOfBoundsError.new("Dictionary code #{code} out of range 0...#{d0_u}") if code >= d0_u
+                     code
+                   end
+              c1 = if dict1.null?(r)
+                     DICT_NULL_CODE
+                   else
+                     code = keys1_ptr[r].to_u32!
+                     raise IndexOutOfBoundsError.new("Dictionary code #{code} out of range 0...#{d1_u}") if code >= d1_u
+                     code
+                   end
+              packed = (c0.to_u64 << 32) | c1.to_u64
+              slot = ((packed &* PAIR_DICT_FIB_MULT) >> shift).to_i32
+              loop do
+                g = gtbl[slot]
+                if g >= 0
+                  if ktbl[slot] == packed
+                    gids_ptr[r] = g
+                    break
+                  end
+                  slot = (slot + 1) & mask
+                else
+                  gid = resolve_pair_dict_entry(vals0, c0, vals1, c1, tbl)
+                  ktbl[slot] = packed
+                  gtbl[slot] = gid
+                  @pair_dict_count += 1
+                  gids_ptr[r] = gid
+                  if @pair_dict_count * 2 >= cap
+                    grow_pair_dict_cache!
+                    ktbl = @pair_dict_keys.to_unsafe
+                    gtbl = @pair_dict_gids.to_unsafe
+                    shift = @pair_dict_shift
+                    mask = @pair_dict_mask
+                    cap = @pair_dict_gids.size
+                  end
+                  break
+                end
+              end
+              r += 1
+            end
+          else
+            r = 0
+            while r < row_count
+              c0 = keys0_ptr[r].to_u32!
+              c1 = keys1_ptr[r].to_u32!
+              raise IndexOutOfBoundsError.new("Dictionary code #{c0} out of range 0...#{d0_u}") if c0 >= d0_u
+              raise IndexOutOfBoundsError.new("Dictionary code #{c1} out of range 0...#{d1_u}") if c1 >= d1_u
+              packed = (c0.to_u64 << 32) | c1.to_u64
+              slot = ((packed &* PAIR_DICT_FIB_MULT) >> shift).to_i32
+              loop do
+                g = gtbl[slot]
+                if g >= 0
+                  if ktbl[slot] == packed
+                    gids_ptr[r] = g
+                    break
+                  end
+                  slot = (slot + 1) & mask
+                else
+                  gid = resolve_pair_dict_entry(vals0, c0, vals1, c1, tbl)
+                  ktbl[slot] = packed
+                  gtbl[slot] = gid
+                  @pair_dict_count += 1
+                  gids_ptr[r] = gid
+                  if @pair_dict_count * 2 >= cap
+                    grow_pair_dict_cache!
+                    ktbl = @pair_dict_keys.to_unsafe
+                    gtbl = @pair_dict_gids.to_unsafe
+                    shift = @pair_dict_shift
+                    mask = @pair_dict_mask
+                    cap = @pair_dict_gids.size
+                  end
+                  break
+                end
+              end
+              r += 1
+            end
+          end
+        end
+
+        # Mixed 2-key fast path: one `DictionaryArray` + one `Utf8ViewArray`.
+        private def assign_pair_dict_utf8_groups(
+          dict : Columnar::DictionaryArray,
+          utf8 : Columnar::Utf8ViewArray,
+          dict_first : Bool,
+          row_count : Int32,
+          tbl : Columnar::FlatGroupTable,
+          gids_ptr : Pointer(Int32),
+          sel : Columnar::SelectionVector?,
+        ) : Nil
+          vals = dict.values
+          keys_ptr = dict.keys.values_ptr
+          vptr = utf8.views_ptr
+          d_u = dict.dictionary_size.to_u32
+          dict_has_nulls = dict.null_count > 0
+          utf8_has_nulls = utf8.null_count > 0
+          sel_ptr = sel.try(&.indices_ptr)
+
+          c_code = StaticArray(UInt32, 64).new(0_u32)
+          c_sv = StaticArray(Columnar::StringView, 64).new(Columnar::StringView.new)
+          c_ptr = StaticArray(Pointer(UInt8), 64).new(Pointer(UInt8).null)
+          c_unull = StaticArray(UInt8, 64).new(0_u8)
+          c_gid = StaticArray(Int32, 64).new(-1)
+          c_rr = StaticArray(UInt8, 32).new(0_u8)
+
+          cc = c_code.to_unsafe
+          csv = c_sv.to_unsafe
+          cp = c_ptr.to_unsafe
+          cun = c_unull.to_unsafe
+          cg = c_gid.to_unsafe
+          crr = c_rr.to_unsafe
+
+          r = 0
+          while r < row_count
+            phys = sel_ptr ? sel_ptr[r].to_i32 : r
+            dcode = if dict_has_nulls && dict.null?(phys)
+                      DICT_NULL_CODE
+                    else
+                      code = keys_ptr[phys].to_u32!
+                      raise IndexOutOfBoundsError.new("Dictionary code #{code} out of range 0...#{d_u}") if code >= d_u
+                      code
+                    end
+            unull = (utf8_has_nulls && utf8.null?(phys)) ? 1_u8 : 0_u8
+            sv = unull == 1_u8 ? Columnar::StringView.new : vptr[phys]
+            hkey = (dcode &* 0x9e3779b1_u32) ^ ((sv.prefix ^ sv.length.to_u32 ^ unull.to_u32) &* 0x85ebca6b_u32)
+            set_idx = (hkey >> 27).to_i32
+            base = set_idx << 1
+
+            matched_gid = -1
+            2.times do |w|
+              slot = base + w
+              g = cg[slot]
+              break if g < 0
+              if cc[slot] == dcode && cun[slot] == unull
+                if unull == 1_u8
+                  matched_gid = g
+                  break
+                end
+                ev = csv[slot]
+                if sv.length == ev.length && sv.prefix == ev.prefix
+                  if sv.word_a == ev.word_a && sv.word_b == ev.word_b
+                    matched_gid = g
+                    break
+                  elsif sv.length > Columnar::StringView::INLINE_MAX_LEN
+                    raw = utf8.raw_bytes(phys)
+                    if Columnar::AlignedLibC.memcmp((raw.to_unsafe + 4).as(Void*), (cp[slot] + 4).as(Void*), (sv.length - 4).to_u64) == 0
+                      matched_gid = g
+                      break
+                    end
+                  end
+                end
+              end
+            end
+
+            if matched_gid >= 0
+              gids_ptr[r] = matched_gid
+              r += 1
+              next
+            end
+
+            u_idx = unull == 1_u8 ? DICT_NULL_CODE : phys.to_u32
+            gid = if dict_first
+                    resolve_pair_dict_entry(vals, dcode, utf8, u_idx, tbl)
+                  else
+                    resolve_pair_dict_entry(utf8, u_idx, vals, dcode, tbl)
+                  end
+            gids_ptr[r] = gid
+
+            victim = if cg[base] < 0
+                       base
+                     elsif cg[base + 1] < 0
+                       base + 1
+                     else
+                       rr = crr[set_idx]
+                       crr[set_idx] = rr ^ 1_u8
+                       base + rr.to_i32
+                     end
+            cc[victim] = dcode
+            csv[victim] = sv
+            cp[victim] = unull == 1_u8 ? Pointer(UInt8).null : utf8.raw_bytes(phys).to_unsafe
+            cun[victim] = unull
+            cg[victim] = gid
+            r += 1
+          end
+        end
+
+        # Mixed 2-key fast path: one `DictionaryArray` + one 32/64-bit integer primitive.
+        private def assign_pair_dict_prim_groups(
+          dict : Columnar::DictionaryArray,
+          prim : Columnar::PrimitiveArray(T),
+          dict_first : Bool,
+          row_count : Int32,
+          tbl : Columnar::FlatGroupTable,
+          gids_ptr : Pointer(Int32),
+          sel : Columnar::SelectionVector?,
+        ) : Nil forall T
+          vals = dict.values
+          keys_ptr = dict.keys.values_ptr
+          pptr = prim.values_ptr
+          d_u = dict.dictionary_size.to_u32
+          dict_has_nulls = dict.null_count > 0
+          prim_has_nulls = prim.null_count > 0
+          sel_ptr = sel.try(&.indices_ptr)
+
+          c_code = StaticArray(UInt32, 64).new(0_u32)
+          c_pval = StaticArray(UInt64, 64).new(0_u64)
+          c_pnull = StaticArray(UInt8, 64).new(0_u8)
+          c_gid = StaticArray(Int32, 64).new(-1)
+          c_rr = StaticArray(UInt8, 32).new(0_u8)
+
+          cc = c_code.to_unsafe
+          cpv = c_pval.to_unsafe
+          cpn = c_pnull.to_unsafe
+          cg = c_gid.to_unsafe
+          crr = c_rr.to_unsafe
+
+          r = 0
+          while r < row_count
+            phys = sel_ptr ? sel_ptr[r].to_i32 : r
+            dcode = if dict_has_nulls && dict.null?(phys)
+                      DICT_NULL_CODE
+                    else
+                      code = keys_ptr[phys].to_u32!
+                      raise IndexOutOfBoundsError.new("Dictionary code #{code} out of range 0...#{d_u}") if code >= d_u
+                      code
+                    end
+            pnull = (prim_has_nulls && prim.null?(phys)) ? 1_u8 : 0_u8
+            pval = pnull == 1_u8 ? 0_u64 : pptr[phys].to_u64!
+            hkey = ((dcode.to_u64 ^ pval ^ (pnull.to_u64 << 63)) &* PAIR_DICT_FIB_MULT)
+            set_idx = (hkey >> 59).to_i32
+            base = set_idx << 1
+
+            matched_gid = -1
+            2.times do |w|
+              slot = base + w
+              g = cg[slot]
+              break if g < 0
+              if cc[slot] == dcode && cpv[slot] == pval && cpn[slot] == pnull
+                matched_gid = g
+                break
+              end
+            end
+
+            if matched_gid >= 0
+              gids_ptr[r] = matched_gid
+              r += 1
+              next
+            end
+
+            p_idx = pnull == 1_u8 ? DICT_NULL_CODE : phys.to_u32
+            gid = if dict_first
+                    resolve_pair_dict_entry(vals, dcode, prim, p_idx, tbl)
+                  else
+                    resolve_pair_dict_entry(prim, p_idx, vals, dcode, tbl)
+                  end
+            gids_ptr[r] = gid
+
+            victim = if cg[base] < 0
+                       base
+                     elsif cg[base + 1] < 0
+                       base + 1
+                     else
+                       rr = crr[set_idx]
+                       crr[set_idx] = rr ^ 1_u8
+                       base + rr.to_i32
+                     end
+            cc[victim] = dcode
+            cpv[victim] = pval
+            cpn[victim] = pnull
+            cg[victim] = gid
+            r += 1
+          end
+        end
+
+        @[NoInline]
+        private def resolve_pair_dict_entry(
+          col0 : Columnar::ColumnArray,
+          idx0 : UInt32,
+          col1 : Columnar::ColumnArray,
+          idx1 : UInt32,
+          tbl : Columnar::FlatGroupTable,
+        ) : Int32
+          null0 = idx0 == DICT_NULL_CODE || col0.null?(idx0.to_i32)
+          null1 = idx1 == DICT_NULL_CODE || col1.null?(idx1.to_i32)
+          len0 = null0 ? 1 : encoded_cell_size(col0, idx0.to_i32)
+          len1 = null1 ? 1 : encoded_cell_size(col1, idx1.to_i32)
+          key_len = len0 + len1
+
+          stack_key = uninitialized StaticArray(UInt8, 256)
+          kptr = if key_len <= 256
+                   stack_key.to_unsafe
+                 else
+                   hk = @pair_key_heap
+                   if hk.nil? || hk.size < key_len
+                     hk = Bytes.new(Math.max(key_len, 512))
+                     @pair_key_heap = hk
+                   end
+                   hk.to_unsafe
+                 end
+
+          if null0
+            kptr[0] = 0_u8
+          else
+            write_encoded_cell(kptr, col0, idx0.to_i32)
+          end
+
+          if null1
+            kptr[len0] = 0_u8
+          else
+            write_encoded_cell(kptr + len0, col1, idx1.to_i32)
+          end
+
+          h = Columnar::RowEncoder.hash_bytes(kptr, key_len)
+          gid, _ = tbl.find_or_insert(kptr, key_len, h)
+          gid
+        end
+
+        @[AlwaysInline]
+        private def encoded_cell_size(col : Columnar::ColumnArray, row : Int32) : Int32
+          case col
+          when Columnar::Utf8ViewArray   then 5 + col.raw_bytes(row).size
+          when Columnar::BinaryViewArray then 5 + col.raw_bytes(row).size
+          when Columnar::Int8Array       then 2
+          when Columnar::UInt8Array      then 2
+          when Columnar::BooleanArray    then 2
+          when Columnar::Int16Array      then 3
+          when Columnar::UInt16Array     then 3
+          when Columnar::Int32Array      then 5
+          when Columnar::UInt32Array     then 5
+          when Columnar::Float32Array    then 5
+          when Columnar::Int64Array      then 9
+          when Columnar::UInt64Array     then 9
+          when Columnar::Float64Array    then 9
+          else                                raise UnsupportedError.new("Unsupported 2-key dictionary cell type #{col.class}")
+          end
+        end
+
+        @[AlwaysInline]
+        private def write_encoded_cell(dst : Pointer(UInt8), col : Columnar::ColumnArray, row : Int32) : Nil
+          dst[0] = 1_u8
+          case col
+          when Columnar::Utf8ViewArray
+            raw = col.raw_bytes(row)
+            len_u32 = raw.size.to_u32
+            Intrinsics.memcpy((dst + 1).as(Void*), pointerof(len_u32).as(Void*), 4_u64, false)
+            Columnar::AlignedLibC.memcpy((dst + 5).as(Void*), raw.to_unsafe.as(Void*), raw.size.to_u64) if raw.size > 0
+          when Columnar::BinaryViewArray
+            raw = col.raw_bytes(row)
+            len_u32 = raw.size.to_u32
+            Intrinsics.memcpy((dst + 1).as(Void*), pointerof(len_u32).as(Void*), 4_u64, false)
+            Columnar::AlignedLibC.memcpy((dst + 5).as(Void*), raw.to_unsafe.as(Void*), raw.size.to_u64) if raw.size > 0
+          when Columnar::Int8Array
+            v = col.raw_value(row)
+            Intrinsics.memcpy((dst + 1).as(Void*), pointerof(v).as(Void*), 1_u64, false)
+          when Columnar::UInt8Array
+            dst[1] = col.raw_value(row)
+          when Columnar::BooleanArray
+            dst[1] = col.raw_value(row) ? 1_u8 : 0_u8
+          when Columnar::Int16Array
+            v = col.raw_value(row)
+            Intrinsics.memcpy((dst + 1).as(Void*), pointerof(v).as(Void*), 2_u64, false)
+          when Columnar::UInt16Array
+            v = col.raw_value(row)
+            Intrinsics.memcpy((dst + 1).as(Void*), pointerof(v).as(Void*), 2_u64, false)
+          when Columnar::Int32Array
+            v = col.raw_value(row)
+            Intrinsics.memcpy((dst + 1).as(Void*), pointerof(v).as(Void*), 4_u64, false)
+          when Columnar::UInt32Array
+            v = col.raw_value(row)
+            Intrinsics.memcpy((dst + 1).as(Void*), pointerof(v).as(Void*), 4_u64, false)
+          when Columnar::Float32Array
+            bits = Columnar::RowEncoder.canonical_f32_bits(col.raw_value(row))
+            Intrinsics.memcpy((dst + 1).as(Void*), pointerof(bits).as(Void*), 4_u64, false)
+          when Columnar::Int64Array
+            v = col.raw_value(row)
+            Intrinsics.memcpy((dst + 1).as(Void*), pointerof(v).as(Void*), 8_u64, false)
+          when Columnar::UInt64Array
+            v = col.raw_value(row)
+            Intrinsics.memcpy((dst + 1).as(Void*), pointerof(v).as(Void*), 8_u64, false)
+          when Columnar::Float64Array
+            bits = Columnar::RowEncoder.canonical_f64_bits(col.raw_value(row))
+            Intrinsics.memcpy((dst + 1).as(Void*), pointerof(bits).as(Void*), 8_u64, false)
+          else
+            raise UnsupportedError.new("Unsupported 2-key dictionary cell type #{col.class}")
+          end
         end
 
         # Fast 2-way set-associative stack cache for `GROUP BY (utf8_col0, utf8_col1)`
@@ -1454,6 +2097,14 @@ module Querious
           @cached_dict_values = nil
           @dict_code_to_gid.clear
           @dict_null_gid = -1
+          @cached_pair_dict0.try(&.release)
+          @cached_pair_dict0 = nil
+          @cached_pair_dict1.try(&.release)
+          @cached_pair_dict1 = nil
+          @pair_dict_keys.clear
+          @pair_dict_gids.clear
+          @pair_dict_count = 0
+          @pair_key_heap = nil
         end
       end
 

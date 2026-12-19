@@ -41,6 +41,14 @@ module Querious
         RepartitionExec.new(children[0], @partitioning)
       end
 
+      def with_preserve_dictionary(enabled : Bool = true) : ExecutionPlan
+        if (hp = @partitioning.as?(Partitioning::Hash)) && !hp.exprs.all?(&.is_a?(PhysicalColumn))
+          return self
+        end
+        new_input = @input.with_preserve_dictionary(enabled)
+        new_input.same?(@input) ? self : RepartitionExec.new(new_input, @partitioning)
+      end
+
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         n = @partitioning.partition_count
         if partition < 0 || partition >= n
@@ -340,6 +348,11 @@ module Querious
 
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         CoalescePartitionsExec.new(children[0])
+      end
+
+      def with_preserve_dictionary(enabled : Bool = true) : ExecutionPlan
+        new_input = @input.with_preserve_dictionary(enabled)
+        new_input.same?(@input) ? self : CoalescePartitionsExec.new(new_input)
       end
 
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream

@@ -283,16 +283,21 @@ module Querious
             rc = dense.row_count
             key_cols = evaluate_keys(dense)
             begin
-              indices = if rc > k
-                          select_top_k_indices(key_cols, rc, k)
-                        else
-                          Array(UInt32).new(rc) { |i| i.to_u32 }
-                        end
-              indices.sort! { |a, b| compare_rows(key_cols, a.to_i32, b.to_i32) }
-              sel = Columnar::SelectionVector.from_indices(indices, pool: @pool)
+              sel = if rc <= k && @exprs.size == 1 && rc >= RADIX_SORT_THRESHOLD &&
+                       (rsel = try_radix_sort_single_key(key_cols[0], rc, @exprs[0]))
+                      rsel
+                    else
+                      indices = if rc > k
+                                  select_top_k_indices(key_cols, rc, k)
+                                else
+                                  Array(UInt32).new(rc) { |i| i.to_u32 }
+                                end
+                      indices.sort! { |a, b| compare_rows(key_cols, a.to_i32, b.to_i32) }
+                      Columnar::SelectionVector.from_indices(indices, pool: @pool)
+                    end
               begin
                 sorted_cols = dense.columns.map { |c| Columnar::Kernels.take(c, sel, @pool) }
-                Columnar::RecordBatch.new(dense.schema, sorted_cols, indices.size, nil)
+                Columnar::RecordBatch.new(dense.schema, sorted_cols, sel.length, nil)
               ensure
                 sel.release
               end
@@ -477,15 +482,20 @@ module Querious
               begin
                 key_cols = evaluate_keys(dense)
                 begin
-                  indices = Array(UInt32).new(dense.row_count) { |i| i.to_u32 }
-                  indices.sort! do |a, b|
-                    compare_rows(key_cols, a.to_i32, b.to_i32)
-                  end
-
-                  sel = Columnar::SelectionVector.from_indices(indices, pool: @pool)
+                  rc = dense.row_count
+                  sel = if @exprs.size == 1 && rc >= RADIX_SORT_THRESHOLD &&
+                           (rsel = try_radix_sort_single_key(key_cols[0], rc, @exprs[0]))
+                          rsel
+                        else
+                          indices = Array(UInt32).new(rc) { |i| i.to_u32 }
+                          indices.sort! do |a, b|
+                            compare_rows(key_cols, a.to_i32, b.to_i32)
+                          end
+                          Columnar::SelectionVector.from_indices(indices, pool: @pool)
+                        end
                   begin
                     sorted_cols = dense.columns.map { |c| Columnar::Kernels.take(c, sel, @pool) }
-                    @ready << Columnar::RecordBatch.new(dense.schema, sorted_cols, dense.row_count, nil)
+                    @ready << Columnar::RecordBatch.new(dense.schema, sorted_cols, rc, nil)
                   ensure
                     sel.release
                   end
@@ -503,6 +513,473 @@ module Querious
           @finished = true
           @ready << Watermark::MAX
           @ready << EndOfStream.new
+        end
+
+        RADIX_SORT_THRESHOLD = 256
+
+        # Off-GC 8-bit LSD Radix Sort for single numeric/timestamp/float sort keys
+        # (`Int32`, `UInt32`, `Int64`, `UInt64`, `Timestamp`, `Duration`, `Date32`,
+        # `Float32`, `Float64`). Uses `AlignedBuffer` scratch from `@pool` with
+        # single-pass fused histograms, O(1) pass-skipping when all keys share a
+        # byte, order-preserving IEEE-754 float bit-flipping (`-0.0 == +0.0`,
+        # all `NaN`s equal and ordered > `+Inf` in ASC), and exact `ASC`/`DESC` +
+        # `NULLS FIRST`/`NULLS LAST` + stable row-index tie-breaking parity.
+        private def try_radix_sort_single_key(
+          col : Columnar::ColumnArray,
+          rc : Int32,
+          se : PhysicalSortExpr,
+        ) : Columnar::SelectionVector?
+          asc = se.asc?
+          nulls_first = se.nulls_first?
+          case col
+          when Columnar::Int32Array
+            radix_sort_32(col, rc, asc, nulls_first) { |v| u = v.to_u32! ^ 0x8000_0000_u32; asc ? u : ~u }
+          when Columnar::UInt32Array
+            radix_sort_32(col, rc, asc, nulls_first) { |v| asc ? v : ~v }
+          when Columnar::Float32Array
+            radix_sort_32(col, rc, asc, nulls_first) { |v| float32_to_sortable_u32(v, asc) }
+          when Columnar::Int64Array
+            radix_sort_64(col, rc, asc, nulls_first) { |v| u = v.to_u64! ^ 0x8000_0000_0000_0000_u64; asc ? u : ~u }
+          when Columnar::UInt64Array
+            radix_sort_64(col, rc, asc, nulls_first) { |v| asc ? v : ~v }
+          when Columnar::Float64Array
+            radix_sort_64(col, rc, asc, nulls_first) { |v| float64_to_sortable_u64(v, asc) }
+          else
+            nil
+          end
+        end
+
+        @[AlwaysInline]
+        private def float32_to_sortable_u32(v : Float32, asc : Bool) : UInt32
+          u = if v.nan?
+                0xFFFF_FFFF_u32
+              elsif v == 0.0_f32
+                0x8000_0000_u32
+              else
+                bits = v.unsafe_as(UInt32)
+                mask = (bits >> 31) == 1_u32 ? 0xFFFF_FFFF_u32 : 0x8000_0000_u32
+                bits ^ mask
+              end
+          asc ? u : ~u
+        end
+
+        @[AlwaysInline]
+        private def float64_to_sortable_u64(v : Float64, asc : Bool) : UInt64
+          u = if v.nan?
+                0xFFFF_FFFF_FFFF_FFFF_u64
+              elsif v == 0.0_f64
+                0x8000_0000_0000_0000_u64
+              else
+                bits = v.unsafe_as(UInt64)
+                mask = (bits >> 63) == 1_u64 ? 0xFFFF_FFFF_FFFF_FFFF_u64 : 0x8000_0000_0000_0000_u64
+                bits ^ mask
+              end
+          asc ? u : ~u
+        end
+
+        private def radix_sort_32(
+          col : Columnar::PrimitiveArray(T),
+          rc : Int32,
+          asc : Bool,
+          nulls_first : Bool,
+          &to_key : T -> UInt32
+        ) : Columnar::SelectionVector forall T
+          vptr = col.values_ptr
+          null_cnt = col.null_count
+          non_null_n = rc - null_cnt
+
+          if null_cnt == rc
+            all_null_buf = Columnar::AlignedBuffer.allocate(rc.to_i64 * sizeof(UInt32), pool: @pool, zero: false)
+            op = all_null_buf.as_ptr(UInt32)
+            i = 0
+            while i < rc
+              op[i] = i.to_u32
+              i += 1
+            end
+            return Columnar::SelectionVector.new(all_null_buf, rc)
+          end
+
+          hist = StaticArray(UInt32, 1024).new(0_u32)
+          hptr = hist.to_unsafe
+
+          out_buf : Columnar::AlignedBuffer? = nil
+          keys_a : Columnar::AlignedBuffer? = nil
+          keys_b : Columnar::AlignedBuffer? = nil
+          idx_a : Columnar::AlignedBuffer? = nil
+          idx_b : Columnar::AlignedBuffer? = nil
+          final_buf : Columnar::AlignedBuffer? = nil
+
+          begin
+            if null_cnt > 0
+              ob = Columnar::AlignedBuffer.allocate(rc.to_i64 * sizeof(UInt32), pool: @pool, zero: false)
+              out_buf = ob
+              ka = Columnar::AlignedBuffer.allocate(non_null_n.to_i64 * sizeof(UInt32), pool: @pool, zero: false)
+              keys_a = ka
+              kb = Columnar::AlignedBuffer.allocate(non_null_n.to_i64 * sizeof(UInt32), pool: @pool, zero: false)
+              keys_b = kb
+              ia = Columnar::AlignedBuffer.allocate(non_null_n.to_i64 * sizeof(UInt32), pool: @pool, zero: false)
+              idx_a = ia
+              ib = Columnar::AlignedBuffer.allocate(non_null_n.to_i64 * sizeof(UInt32), pool: @pool, zero: false)
+              idx_b = ib
+
+              op = ob.as_ptr(UInt32)
+              kap = ka.as_ptr(UInt32)
+              iap = ia.as_ptr(UInt32)
+              valid = col.validity.not_nil!
+              null_pos = nulls_first ? 0 : non_null_n
+              nn_pos = 0
+              r = 0
+              while r < rc
+                if valid.valid?(r)
+                  k = yield vptr[r]
+                  kap[nn_pos] = k
+                  iap[nn_pos] = r.to_u32
+                  hptr[(k & 0xFF_u32).to_i32] += 1_u32
+                  hptr[256 + ((k >> 8) & 0xFF_u32).to_i32] += 1_u32
+                  hptr[512 + ((k >> 16) & 0xFF_u32).to_i32] += 1_u32
+                  hptr[768 + ((k >> 24) & 0xFF_u32).to_i32] += 1_u32
+                  nn_pos += 1
+                else
+                  op[null_pos] = r.to_u32
+                  null_pos += 1
+                end
+                r += 1
+              end
+
+              sorted_idx_ptr = run_lsd_passes_32(ka, kb, ia, ib, non_null_n, hptr)
+              dest_off = nulls_first ? null_cnt : 0
+              Columnar::AlignedLibC.memcpy(
+                (op + dest_off).as(Void*),
+                sorted_idx_ptr.as(Void*),
+                (non_null_n.to_i64 * sizeof(UInt32)).to_u64
+              )
+              final_buf = ob
+              out_buf = nil
+              return Columnar::SelectionVector.new(final_buf.not_nil!, rc)
+            else
+              ka = Columnar::AlignedBuffer.allocate(rc.to_i64 * sizeof(UInt32), pool: @pool, zero: false)
+              keys_a = ka
+              kb = Columnar::AlignedBuffer.allocate(rc.to_i64 * sizeof(UInt32), pool: @pool, zero: false)
+              keys_b = kb
+              ia = Columnar::AlignedBuffer.allocate(rc.to_i64 * sizeof(UInt32), pool: @pool, zero: false)
+              idx_a = ia
+              ib = Columnar::AlignedBuffer.allocate(rc.to_i64 * sizeof(UInt32), pool: @pool, zero: false)
+              idx_b = ib
+
+              kap = ka.as_ptr(UInt32)
+              iap = ia.as_ptr(UInt32)
+              r = 0
+              while r < rc
+                k = yield vptr[r]
+                kap[r] = k
+                iap[r] = r.to_u32
+                hptr[(k & 0xFF_u32).to_i32] += 1_u32
+                hptr[256 + ((k >> 8) & 0xFF_u32).to_i32] += 1_u32
+                hptr[512 + ((k >> 16) & 0xFF_u32).to_i32] += 1_u32
+                hptr[768 + ((k >> 24) & 0xFF_u32).to_i32] += 1_u32
+                r += 1
+              end
+
+              sorted_idx_ptr = run_lsd_passes_32(ka, kb, ia, ib, rc, hptr)
+              if sorted_idx_ptr == ia.as_ptr(UInt32)
+                final_buf = ia
+                idx_a = nil
+              else
+                final_buf = ib
+                idx_b = nil
+              end
+              return Columnar::SelectionVector.new(final_buf.not_nil!, rc)
+            end
+          rescue ex
+            final_buf.try(&.release)
+            raise ex
+          ensure
+            out_buf.try(&.release)
+            keys_a.try(&.release)
+            keys_b.try(&.release)
+            idx_a.try(&.release)
+            idx_b.try(&.release)
+          end
+        end
+
+        private def run_lsd_passes_32(
+          ka : Columnar::AlignedBuffer,
+          kb : Columnar::AlignedBuffer,
+          ia : Columnar::AlignedBuffer,
+          ib : Columnar::AlignedBuffer,
+          n : Int32,
+          hptr : Pointer(UInt32),
+        ) : Pointer(UInt32)
+          src_k = ka.as_ptr(UInt32)
+          dst_k = kb.as_ptr(UInt32)
+          src_i = ia.as_ptr(UInt32)
+          dst_i = ib.as_ptr(UInt32)
+          n_u32 = n.to_u32
+          first_k = src_k[0]
+
+          # Identify active (non-uniform) passes so the last active pass skips writing dst_k
+          last_active = -1
+          p = 0
+          while p < 4
+            b0 = ((first_k >> (p * 8)) & 0xFF_u32).to_i32
+            last_active = p unless hptr[p * 256 + b0] == n_u32
+            p += 1
+          end
+          return src_i if last_active < 0
+
+          p = 0
+          while p <= last_active
+            shift = p * 8
+            counts = hptr + (p * 256)
+            b0 = ((first_k >> shift) & 0xFF_u32).to_i32
+            if counts[b0] == n_u32
+              p += 1
+              next
+            end
+
+            sum = 0_u32
+            c = 0
+            while c < 256
+              cnt = counts[c]
+              counts[c] = sum
+              sum += cnt
+              c += 1
+            end
+
+            if p == last_active
+              i = 0
+              while i < n
+                b = ((src_k[i] >> shift) & 0xFF_u32).to_i32
+                pos = counts[b]
+                counts[b] = pos + 1_u32
+                dst_i[pos] = src_i[i]
+                i += 1
+              end
+            else
+              i = 0
+              while i < n
+                k = src_k[i]
+                b = ((k >> shift) & 0xFF_u32).to_i32
+                pos = counts[b]
+                counts[b] = pos + 1_u32
+                dst_k[pos] = k
+                dst_i[pos] = src_i[i]
+                i += 1
+              end
+            end
+
+            src_k, dst_k = dst_k, src_k
+            src_i, dst_i = dst_i, src_i
+            p += 1
+          end
+
+          src_i
+        end
+
+        private def radix_sort_64(
+          col : Columnar::PrimitiveArray(T),
+          rc : Int32,
+          asc : Bool,
+          nulls_first : Bool,
+          &to_key : T -> UInt64
+        ) : Columnar::SelectionVector forall T
+          vptr = col.values_ptr
+          null_cnt = col.null_count
+          non_null_n = rc - null_cnt
+
+          if null_cnt == rc
+            all_null_buf = Columnar::AlignedBuffer.allocate(rc.to_i64 * sizeof(UInt32), pool: @pool, zero: false)
+            op = all_null_buf.as_ptr(UInt32)
+            i = 0
+            while i < rc
+              op[i] = i.to_u32
+              i += 1
+            end
+            return Columnar::SelectionVector.new(all_null_buf, rc)
+          end
+
+          hist = StaticArray(UInt32, 2048).new(0_u32)
+          hptr = hist.to_unsafe
+
+          out_buf : Columnar::AlignedBuffer? = nil
+          keys_a : Columnar::AlignedBuffer? = nil
+          keys_b : Columnar::AlignedBuffer? = nil
+          idx_a : Columnar::AlignedBuffer? = nil
+          idx_b : Columnar::AlignedBuffer? = nil
+          final_buf : Columnar::AlignedBuffer? = nil
+
+          begin
+            if null_cnt > 0
+              ob = Columnar::AlignedBuffer.allocate(rc.to_i64 * sizeof(UInt32), pool: @pool, zero: false)
+              out_buf = ob
+              ka = Columnar::AlignedBuffer.allocate(non_null_n.to_i64 * sizeof(UInt64), pool: @pool, zero: false)
+              keys_a = ka
+              kb = Columnar::AlignedBuffer.allocate(non_null_n.to_i64 * sizeof(UInt64), pool: @pool, zero: false)
+              keys_b = kb
+              ia = Columnar::AlignedBuffer.allocate(non_null_n.to_i64 * sizeof(UInt32), pool: @pool, zero: false)
+              idx_a = ia
+              ib = Columnar::AlignedBuffer.allocate(non_null_n.to_i64 * sizeof(UInt32), pool: @pool, zero: false)
+              idx_b = ib
+
+              op = ob.as_ptr(UInt32)
+              kap = ka.as_ptr(UInt64)
+              iap = ia.as_ptr(UInt32)
+              valid = col.validity.not_nil!
+              null_pos = nulls_first ? 0 : non_null_n
+              nn_pos = 0
+              r = 0
+              while r < rc
+                if valid.valid?(r)
+                  k = yield vptr[r]
+                  kap[nn_pos] = k
+                  iap[nn_pos] = r.to_u32
+                  hptr[(k & 0xFF_u64).to_i32] += 1_u32
+                  hptr[256 + ((k >> 8) & 0xFF_u64).to_i32] += 1_u32
+                  hptr[512 + ((k >> 16) & 0xFF_u64).to_i32] += 1_u32
+                  hptr[768 + ((k >> 24) & 0xFF_u64).to_i32] += 1_u32
+                  hptr[1024 + ((k >> 32) & 0xFF_u64).to_i32] += 1_u32
+                  hptr[1280 + ((k >> 40) & 0xFF_u64).to_i32] += 1_u32
+                  hptr[1536 + ((k >> 48) & 0xFF_u64).to_i32] += 1_u32
+                  hptr[1792 + ((k >> 56) & 0xFF_u64).to_i32] += 1_u32
+                  nn_pos += 1
+                else
+                  op[null_pos] = r.to_u32
+                  null_pos += 1
+                end
+                r += 1
+              end
+
+              sorted_idx_ptr = run_lsd_passes_64(ka, kb, ia, ib, non_null_n, hptr)
+              dest_off = nulls_first ? null_cnt : 0
+              Columnar::AlignedLibC.memcpy(
+                (op + dest_off).as(Void*),
+                sorted_idx_ptr.as(Void*),
+                (non_null_n.to_i64 * sizeof(UInt32)).to_u64
+              )
+              final_buf = ob
+              out_buf = nil
+              return Columnar::SelectionVector.new(final_buf.not_nil!, rc)
+            else
+              ka = Columnar::AlignedBuffer.allocate(rc.to_i64 * sizeof(UInt64), pool: @pool, zero: false)
+              keys_a = ka
+              kb = Columnar::AlignedBuffer.allocate(rc.to_i64 * sizeof(UInt64), pool: @pool, zero: false)
+              keys_b = kb
+              ia = Columnar::AlignedBuffer.allocate(rc.to_i64 * sizeof(UInt32), pool: @pool, zero: false)
+              idx_a = ia
+              ib = Columnar::AlignedBuffer.allocate(rc.to_i64 * sizeof(UInt32), pool: @pool, zero: false)
+              idx_b = ib
+
+              kap = ka.as_ptr(UInt64)
+              iap = ia.as_ptr(UInt32)
+              r = 0
+              while r < rc
+                k = yield vptr[r]
+                kap[r] = k
+                iap[r] = r.to_u32
+                hptr[(k & 0xFF_u64).to_i32] += 1_u32
+                hptr[256 + ((k >> 8) & 0xFF_u64).to_i32] += 1_u32
+                hptr[512 + ((k >> 16) & 0xFF_u64).to_i32] += 1_u32
+                hptr[768 + ((k >> 24) & 0xFF_u64).to_i32] += 1_u32
+                hptr[1024 + ((k >> 32) & 0xFF_u64).to_i32] += 1_u32
+                hptr[1280 + ((k >> 40) & 0xFF_u64).to_i32] += 1_u32
+                hptr[1536 + ((k >> 48) & 0xFF_u64).to_i32] += 1_u32
+                hptr[1792 + ((k >> 56) & 0xFF_u64).to_i32] += 1_u32
+                r += 1
+              end
+
+              sorted_idx_ptr = run_lsd_passes_64(ka, kb, ia, ib, rc, hptr)
+              if sorted_idx_ptr == ia.as_ptr(UInt32)
+                final_buf = ia
+                idx_a = nil
+              else
+                final_buf = ib
+                idx_b = nil
+              end
+              return Columnar::SelectionVector.new(final_buf.not_nil!, rc)
+            end
+          rescue ex
+            final_buf.try(&.release)
+            raise ex
+          ensure
+            out_buf.try(&.release)
+            keys_a.try(&.release)
+            keys_b.try(&.release)
+            idx_a.try(&.release)
+            idx_b.try(&.release)
+          end
+        end
+
+        private def run_lsd_passes_64(
+          ka : Columnar::AlignedBuffer,
+          kb : Columnar::AlignedBuffer,
+          ia : Columnar::AlignedBuffer,
+          ib : Columnar::AlignedBuffer,
+          n : Int32,
+          hptr : Pointer(UInt32),
+        ) : Pointer(UInt32)
+          src_k = ka.as_ptr(UInt64)
+          dst_k = kb.as_ptr(UInt64)
+          src_i = ia.as_ptr(UInt32)
+          dst_i = ib.as_ptr(UInt32)
+          n_u32 = n.to_u32
+          first_k = src_k[0]
+
+          last_active = -1
+          p = 0
+          while p < 8
+            b0 = ((first_k >> (p * 8)) & 0xFF_u64).to_i32
+            last_active = p unless hptr[p * 256 + b0] == n_u32
+            p += 1
+          end
+          return src_i if last_active < 0
+
+          p = 0
+          while p <= last_active
+            shift = p * 8
+            counts = hptr + (p * 256)
+            b0 = ((first_k >> shift) & 0xFF_u64).to_i32
+            if counts[b0] == n_u32
+              p += 1
+              next
+            end
+
+            sum = 0_u32
+            c = 0
+            while c < 256
+              cnt = counts[c]
+              counts[c] = sum
+              sum += cnt
+              c += 1
+            end
+
+            if p == last_active
+              i = 0
+              while i < n
+                b = ((src_k[i] >> shift) & 0xFF_u64).to_i32
+                pos = counts[b]
+                counts[b] = pos + 1_u32
+                dst_i[pos] = src_i[i]
+                i += 1
+              end
+            else
+              i = 0
+              while i < n
+                k = src_k[i]
+                b = ((k >> shift) & 0xFF_u64).to_i32
+                pos = counts[b]
+                counts[b] = pos + 1_u32
+                dst_k[pos] = k
+                dst_i[pos] = src_i[i]
+                i += 1
+              end
+            end
+
+            src_k, dst_k = dst_k, src_k
+            src_i, dst_i = dst_i, src_i
+            p += 1
+          end
+
+          src_i
         end
 
         private def compare_rows(key_cols : Array(Columnar::ColumnArray), a : Int32, b : Int32) : Int32

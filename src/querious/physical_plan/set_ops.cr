@@ -11,8 +11,15 @@ module Querious
       getter right : ExecutionPlan
       getter? all : Bool
       getter schema : Columnar::Schema
+      getter? preserve_dictionary : Bool
 
-      def initialize(@left : ExecutionPlan, @right : ExecutionPlan, @schema : Columnar::Schema, @all : Bool = false)
+      def initialize(
+        @left : ExecutionPlan,
+        @right : ExecutionPlan,
+        @schema : Columnar::Schema,
+        @all : Bool = false,
+        @preserve_dictionary : Bool = false,
+      )
       end
 
       def boundedness : Boundedness
@@ -28,7 +35,17 @@ module Querious
       end
 
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
-        UnionExec.new(children[0], children[1], @schema, @all)
+        UnionExec.new(children[0], children[1], @schema, @all, @preserve_dictionary)
+      end
+
+      def with_preserve_dictionary(enabled : Bool = true) : ExecutionPlan
+        return self unless @all
+        new_left = @left.with_preserve_dictionary(enabled)
+        new_right = @right.with_preserve_dictionary(enabled)
+        if @preserve_dictionary == enabled && new_left.same?(@left) && new_right.same?(@right)
+          return self
+        end
+        UnionExec.new(new_left, new_right, @schema, @all, enabled)
       end
 
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
@@ -38,7 +55,8 @@ module Querious
           @schema,
           @all,
           context.memory_pool,
-          context.cancellation
+          context.cancellation,
+          @preserve_dictionary
         )
       end
 
@@ -55,11 +73,12 @@ module Querious
         @all : Bool
         @pool : Columnar::MemoryPool
         @cancellation : CancellationToken
+        @preserve_dictionary : Bool
         @phase = 0 # 0=left, 1=right, 2=done
         @seen : Columnar::FlatGroupTable? = nil
         @closed = false
 
-        def initialize(@left, @right, @schema, @all, @pool, @cancellation)
+        def initialize(@left, @right, @schema, @all, @pool, @cancellation, @preserve_dictionary = false)
           @seen = @all ? nil : Columnar::FlatGroupTable.new(64, pool: @pool)
         end
 
@@ -86,7 +105,7 @@ module Querious
             when Columnar::RecordBatch
               begin
                 next if msg.empty?
-                coerced = SetOpHelper.coerce_batch(msg, @schema, @pool)
+                coerced = SetOpHelper.coerce_batch(msg, @schema, @pool, preserve_dictionary: @preserve_dictionary && @all)
                 if tbl = @seen
                   begin
                     deduped = SetOpHelper.dedup_batch(coerced, tbl, @pool)
@@ -127,8 +146,15 @@ module Querious
       getter right : ExecutionPlan
       getter? all : Bool
       getter schema : Columnar::Schema
+      getter? preserve_dictionary : Bool
 
-      def initialize(@left : ExecutionPlan, @right : ExecutionPlan, @schema : Columnar::Schema, @all : Bool = false)
+      def initialize(
+        @left : ExecutionPlan,
+        @right : ExecutionPlan,
+        @schema : Columnar::Schema,
+        @all : Bool = false,
+        @preserve_dictionary : Bool = false,
+      )
       end
 
       def boundedness : Boundedness
@@ -315,8 +341,15 @@ module Querious
       getter right : ExecutionPlan
       getter? all : Bool
       getter schema : Columnar::Schema
+      getter? preserve_dictionary : Bool
 
-      def initialize(@left : ExecutionPlan, @right : ExecutionPlan, @schema : Columnar::Schema, @all : Bool = false)
+      def initialize(
+        @left : ExecutionPlan,
+        @right : ExecutionPlan,
+        @schema : Columnar::Schema,
+        @all : Bool = false,
+        @preserve_dictionary : Bool = false,
+      )
       end
 
       def boundedness : Boundedness
@@ -520,6 +553,7 @@ module Querious
         raw : Columnar::RecordBatch,
         target_schema : Columnar::Schema,
         pool : Columnar::MemoryPool,
+        preserve_dictionary : Bool = false,
       ) : Columnar::RecordBatch
         dense = raw.filtered? ? Columnar::Kernels.compact(raw, pool) : raw.retain
         begin
@@ -527,7 +561,8 @@ module Querious
           begin
             target_schema.fields.each_with_index do |field, i|
               col = dense[i]
-              if col.data_type == field.data_type
+              if col.data_type == field.data_type ||
+                 (preserve_dictionary && col.is_a?(Columnar::DictionaryArray) && col.data_type.dict_value_type == field.data_type)
                 cols << col.retain
               else
                 cast_expr = PhysicalCast.new(
@@ -538,7 +573,8 @@ module Querious
                 cols << cast_expr.evaluate(dense, pool)
               end
             end
-            Columnar::RecordBatch.new(target_schema, cols, dense.row_count, nil)
+            out_schema = preserve_dictionary ? ExecutionPlan.schema_for_columns(target_schema, cols) : target_schema
+            Columnar::RecordBatch.new(out_schema, cols, dense.row_count, nil)
           rescue ex
             cols.each(&.release)
             raise ex

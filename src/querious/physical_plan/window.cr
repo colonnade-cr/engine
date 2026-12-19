@@ -751,6 +751,23 @@ module Querious
               builder.release
               raise ex
             end
+          when Columnar::BinaryViewArray
+            builder = Columnar::BinaryViewArrayBuilder.new(n, pool: @pool)
+            d_arr = default_col.as(Columnar::BinaryViewArray)
+            begin
+              n.times do |r|
+                g = gather_idx[r]
+                if g >= 0
+                  src.valid?(g) ? builder.append_bytes(src.raw_bytes(g)) : builder.append_null
+                else
+                  d_arr.valid?(r) ? builder.append_bytes(d_arr.raw_bytes(r)) : builder.append_null
+                end
+              end
+              builder.finish
+            rescue ex
+              builder.release
+              raise ex
+            end
           else
             raise UnsupportedError.new("LAG/LEAD default not supported for #{src.data_type}")
           end
@@ -953,17 +970,18 @@ module Querious
           n : Int32,
         ) : Columnar::ColumnArray
           case src
-          when Columnar::Int8Array     then eval_minmax_prim(Int8, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
-          when Columnar::Int16Array    then eval_minmax_prim(Int16, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
-          when Columnar::Int32Array    then eval_minmax_prim(Int32, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
-          when Columnar::Int64Array    then eval_minmax_prim(Int64, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
-          when Columnar::UInt8Array    then eval_minmax_prim(UInt8, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
-          when Columnar::UInt16Array   then eval_minmax_prim(UInt16, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
-          when Columnar::UInt32Array   then eval_minmax_prim(UInt32, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
-          when Columnar::UInt64Array   then eval_minmax_prim(UInt64, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
-          when Columnar::Float32Array  then eval_minmax_prim(Float32, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
-          when Columnar::Float64Array  then eval_minmax_prim(Float64, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
-          when Columnar::Utf8ViewArray then eval_minmax_utf8(src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Columnar::Int8Array       then eval_minmax_prim(Int8, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Columnar::Int16Array      then eval_minmax_prim(Int16, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Columnar::Int32Array      then eval_minmax_prim(Int32, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Columnar::Int64Array      then eval_minmax_prim(Int64, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Columnar::UInt8Array      then eval_minmax_prim(UInt8, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Columnar::UInt16Array     then eval_minmax_prim(UInt16, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Columnar::UInt32Array     then eval_minmax_prim(UInt32, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Columnar::UInt64Array     then eval_minmax_prim(UInt64, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Columnar::Float32Array    then eval_minmax_prim(Float32, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Columnar::Float64Array    then eval_minmax_prim(Float64, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Columnar::Utf8ViewArray   then eval_minmax_bytes(src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Columnar::BinaryViewArray then eval_minmax_bytes(src, is_min, partitions, order_cols, order_by, frame, has_order, n)
           else
             raise UnsupportedError.new("Window MIN/MAX not supported for #{src.data_type}")
           end
@@ -1064,8 +1082,18 @@ module Querious
           Columnar::PrimitiveArray(T).new(buf, n, vb, src.data_type)
         end
 
-        private def eval_minmax_utf8(
-          src : Columnar::Utf8ViewArray,
+        @[AlwaysInline]
+        private def compare_raw_bytes(a : Bytes, b : Bytes) : Int32
+          min_len = Math.min(a.size, b.size)
+          if min_len > 0
+            c = Columnar::AlignedLibC.memcmp(a.to_unsafe.as(Void*), b.to_unsafe.as(Void*), min_len.to_u64)
+            return c if c != 0
+          end
+          a.size <=> b.size
+        end
+
+        private def eval_minmax_bytes(
+          src : Columnar::Utf8ViewArray | Columnar::BinaryViewArray,
           is_min : Bool,
           partitions : Array(Array(Int32)),
           order_cols : Array(Columnar::ColumnArray),
@@ -1073,28 +1101,33 @@ module Querious
           frame : SQL::SqlWindowFrame?,
           has_order : Bool,
           n : Int32,
-        ) : Columnar::Utf8ViewArray
-          results = Array(String?).new(n, nil)
+        ) : Columnar::ColumnArray
+          best_rows = Array(Int32).new(n, -1)
           partitions.each do |rows|
             @cancellation.check!
             if f = frame
               rows.each_with_index do |row_idx, pos|
                 lo, hi = frame_range_for(rows, pos, order_cols, order_by, f)
-                frame_best : String? = nil
+                frame_best = -1
                 k = lo
                 while k <= hi && k < rows.size
-                  if k >= 0 && src.valid?(rows[k])
-                    v = String.new(src.raw_bytes(rows[k]))
-                    if frame_best.nil? || (is_min ? (v < frame_best) : (v > frame_best))
-                      frame_best = v
+                  if k >= 0
+                    cand = rows[k]
+                    if src.valid?(cand)
+                      if frame_best < 0
+                        frame_best = cand
+                      else
+                        cmp = compare_raw_bytes(src.raw_bytes(cand), src.raw_bytes(frame_best))
+                        frame_best = cand if (is_min ? cmp < 0 : cmp > 0)
+                      end
                     end
                   end
                   k += 1
                 end
-                results[row_idx] = frame_best
+                best_rows[row_idx] = frame_best
               end
             elsif has_order
-              run_best : String? = nil
+              run_best = -1
               pos = 0
               m = rows.size
               while pos < m
@@ -1106,34 +1139,63 @@ module Querious
                 while k <= peer_end
                   r = rows[k]
                   if src.valid?(r)
-                    v = String.new(src.raw_bytes(r))
-                    if run_best.nil? || (is_min ? (v < run_best) : (v > run_best))
-                      run_best = v
+                    if run_best < 0
+                      run_best = r
+                    else
+                      cmp = compare_raw_bytes(src.raw_bytes(r), src.raw_bytes(run_best))
+                      run_best = r if (is_min ? cmp < 0 : cmp > 0)
                     end
                   end
                   k += 1
                 end
                 k = pos
                 while k <= peer_end
-                  results[rows[k]] = run_best
+                  best_rows[rows[k]] = run_best
                   k += 1
                 end
                 pos = peer_end + 1
               end
             else
-              part_best : String? = nil
+              part_best = -1
               rows.each do |r|
                 if src.valid?(r)
-                  v = String.new(src.raw_bytes(r))
-                  if part_best.nil? || (is_min ? (v < part_best) : (v > part_best))
-                    part_best = v
+                  if part_best < 0
+                    part_best = r
+                  else
+                    cmp = compare_raw_bytes(src.raw_bytes(r), src.raw_bytes(part_best))
+                    part_best = r if (is_min ? cmp < 0 : cmp > 0)
                   end
                 end
               end
-              rows.each { |r| results[r] = part_best }
+              rows.each { |r| best_rows[r] = part_best }
             end
           end
-          Columnar::Utf8ViewArray.from_nullable(results, pool: @pool)
+
+          if src.is_a?(Columnar::Utf8ViewArray)
+            builder = Columnar::Utf8ViewArrayBuilder.new(n, pool: @pool)
+            begin
+              n.times do |r|
+                br = best_rows[r]
+                br >= 0 ? builder.append_bytes(src.raw_bytes(br)) : builder.append_null
+              end
+              builder.finish
+            rescue ex
+              builder.release
+              raise ex
+            end
+          else
+            builder = Columnar::BinaryViewArrayBuilder.new(n, pool: @pool)
+            begin
+              n.times do |r|
+                br = best_rows[r]
+                br >= 0 ? builder.append_bytes(src.raw_bytes(br)) : builder.append_null
+              end
+              builder.finish
+            rescue ex
+              builder.release
+              raise ex
+            end
+          end
         end
 
         private def eval_window_sum(

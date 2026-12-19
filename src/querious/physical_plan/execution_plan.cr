@@ -402,6 +402,71 @@ module Querious
       self
     end
 
+    # Optional hint propagated from a dictionary-aware consumer (such as
+    # `HashAggregateExec`) down through pass-through operators so leaf scans
+    # (e.g., `VortexScanExec`, `TieredTableScanExec`) and small-build
+    # `HashJoinExec` can emit low-cardinality UTF-8 columns as zero-copy
+    # `DictionaryArray`s without altering external query output schemas.
+    def with_preserve_dictionary(enabled : Bool = true) : ExecutionPlan
+      self
+    end
+
+    # Returns `base_schema` when every column's `data_type` already matches it,
+    # or constructs a matching `Schema` (preserving field names & nullability)
+    # when any column is dictionary-encoded (`DictionaryArray`).
+    def self.schema_for_columns(
+      base_schema : Columnar::Schema,
+      cols : Array(Columnar::ColumnArray),
+    ) : Columnar::Schema
+      mismatch = false
+      cols.each_with_index do |col, i|
+        if col.data_type != base_schema[i].data_type
+          mismatch = true
+          break
+        end
+      end
+      return base_schema unless mismatch
+
+      fields = Array(Columnar::Field).new(base_schema.size) do |i|
+        f = base_schema[i]
+        col_dt = cols[i].data_type
+        if col_dt == f.data_type
+          f
+        else
+          Columnar::Field.new(f.name, col_dt, nullable: f.nullable?)
+        end
+      end
+      Columnar::Schema.new(fields)
+    end
+
+    # Variant of `schema_for_columns` for zero-copy column projection without
+    # allocating an intermediate `RecordBatch` or `Array(ColumnArray)`.
+    def self.schema_for_projected_columns(
+      base_schema : Columnar::Schema,
+      batch : Columnar::RecordBatch,
+      indices : Array(Int32),
+    ) : Columnar::Schema
+      mismatch = false
+      indices.each_with_index do |src_i, out_i|
+        if batch[src_i].data_type != base_schema[out_i].data_type
+          mismatch = true
+          break
+        end
+      end
+      return base_schema unless mismatch
+
+      fields = Array(Columnar::Field).new(base_schema.size) do |out_i|
+        f = base_schema[out_i]
+        col_dt = batch[indices[out_i]].data_type
+        if col_dt == f.data_type
+          f
+        else
+          Columnar::Field.new(f.name, col_dt, nullable: f.nullable?)
+        end
+      end
+      Columnar::Schema.new(fields)
+    end
+
     def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
       return self if children.empty?
       raise UnsupportedError.new("#{self.class} does not implement with_new_children")

@@ -19,6 +19,7 @@ module Querious
       getter join_type : JoinType
       getter schema : Columnar::Schema
       getter? build_left : Bool
+      getter? preserve_dictionary : Bool
 
       @build_mutex = Mutex.new
       @shared_builds = {} of UInt64 => SharedBuildCoordinator
@@ -31,6 +32,7 @@ module Querious
         @join_type : JoinType,
         @schema : Columnar::Schema,
         @build_left : Bool = false,
+        @preserve_dictionary : Bool = false,
       )
       end
 
@@ -51,7 +53,55 @@ module Querious
       end
 
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
-        HashJoinExec.new(children[0], children[1], @left_key_indices, @right_key_indices, @join_type, @schema, @build_left)
+        HashJoinExec.new(
+          children[0],
+          children[1],
+          @left_key_indices,
+          @right_key_indices,
+          @join_type,
+          @schema,
+          @build_left,
+          preserve_dictionary: @preserve_dictionary
+        )
+      end
+
+      def with_preserve_dictionary(enabled : Bool = true) : ExecutionPlan
+        # Only propagate preserve_dictionary to the probe child when probe join
+        # keys are non-string/non-binary/non-dictionary (so probe keys never
+        # arrive as DictionaryArray). The build child is kept plain because
+        # HashJoinExec emits small build string/binary columns as zero-copy
+        # DictionaryArrays directly.
+        probe_plan = @build_left ? @right : @left
+        probe_keys = @build_left ? @right_key_indices : @left_key_indices
+        probe_keys_safe = probe_keys.all? do |ki|
+          k = probe_plan.schema[ki].data_type.kind
+          !k.utf8_view? && !k.binary_view? && !k.dictionary?
+        end
+
+        new_left = if !@build_left && probe_keys_safe
+                     @left.with_preserve_dictionary(enabled)
+                   else
+                     @left
+                   end
+        new_right = if @build_left && probe_keys_safe
+                      @right.with_preserve_dictionary(enabled)
+                    else
+                      @right
+                    end
+
+        if @preserve_dictionary == enabled && new_left.same?(@left) && new_right.same?(@right)
+          return self
+        end
+        HashJoinExec.new(
+          new_left,
+          new_right,
+          @left_key_indices,
+          @right_key_indices,
+          @join_type,
+          @schema,
+          @build_left,
+          preserve_dictionary: enabled
+        )
       end
 
       def children : Array(ExecutionPlan)
@@ -102,7 +152,8 @@ module Querious
               context.cancellation,
               context.disk_manager,
               context.spill_memory_budget,
-              shared_build: coord
+              shared_build: coord,
+              preserve_dictionary: @preserve_dictionary
             )
             coord.register_started!
             stream
@@ -132,7 +183,8 @@ module Querious
             @build_left,
             context.cancellation,
             context.disk_manager,
-            context.spill_memory_budget
+            context.spill_memory_budget,
+            preserve_dictionary: @preserve_dictionary
           )
         end
       end
@@ -142,7 +194,8 @@ module Querious
           "#{@left.schema[li].name}@#{li} = #{@right.schema[ri].name}@#{ri}"
         end
         side = @build_left ? " build=left" : ""
-        write_line(io, indent, "HashJoinExec: type=#{@join_type}#{side} on=[#{pairs.join(" AND ")}]")
+        dict_flag = @preserve_dictionary ? " dict=preserve" : ""
+        write_line(io, indent, "HashJoinExec: type=#{@join_type}#{side}#{dict_flag} on=[#{pairs.join(" AND ")}]")
         @left.describe(io, indent + 1)
         @right.describe(io, indent + 1)
       end
@@ -253,6 +306,115 @@ module Querious
         end
       end
 
+      # L1-resident open-addressed flat hash table for single integer equi-join
+      # keys when `build.row_count <= 256` and keys are too sparse for
+      # `DenseIntJoinIndex` (e.g. hashed `resource_id : UInt32` or `metric_id : UInt64`).
+      # Uses Fibonacci multiply-shift hashing with power-of-2 capacity `<= 1024`
+      # and chains duplicate build rows in ascending build-row order via `next_row`.
+      private class SmallIntJoinIndex
+        MAX_ROWS     =                      256
+        MAX_CAPACITY =                     1024
+        FIB_MULT     = 11400714819323198485_u64
+
+        getter keys : Array(UInt64)
+        getter heads : Array(Int32)
+        getter next_row : Array(Int32)
+        getter mask : Int32
+        getter shift : Int32
+        getter? unique_keys : Bool
+
+        def initialize(
+          @keys : Array(UInt64),
+          @heads : Array(Int32),
+          @next_row : Array(Int32),
+          @mask : Int32,
+          @shift : Int32,
+          @unique_keys : Bool,
+        )
+        end
+
+        def capacity : Int32
+          @heads.size
+        end
+
+        @[AlwaysInline]
+        def find_head(k : UInt64) : Int32
+          keys_ptr = @keys.to_unsafe
+          heads_ptr = @heads.to_unsafe
+          mask = @mask
+          slot = ((k &* FIB_MULT) >> @shift).to_i32
+          loop do
+            h = heads_ptr[slot]
+            return -1 if h < 0
+            return h if keys_ptr[slot] == k
+            slot = (slot + 1) & mask
+          end
+        end
+
+        def self.try_build(col : Columnar::ColumnArray, row_count : Int32) : SmallIntJoinIndex?
+          return nil if row_count <= 0 || row_count > MAX_ROWS
+          case col
+          when Columnar::Int64Array  then try_build_typed(col, row_count)
+          when Columnar::Int32Array  then try_build_typed(col, row_count)
+          when Columnar::UInt64Array then try_build_typed(col, row_count)
+          when Columnar::UInt32Array then try_build_typed(col, row_count)
+          else                            nil
+          end
+        end
+
+        private def self.try_build_typed(col : Columnar::PrimitiveArray(T), row_count : Int32) : SmallIntJoinIndex? forall T
+          ptr = col.values_ptr
+          has_nulls = col.null_count > 0
+          non_null_count = row_count - col.null_count
+          return nil if non_null_count <= 0
+
+          # Target <= 25% load factor (<= 50% at 256 rows -> 512/1024 slots, <= 12 KiB in L1)
+          cap = 16
+          bits = 4
+          target = Math.min(MAX_CAPACITY, non_null_count * 4)
+          while cap < target && cap < MAX_CAPACITY
+            cap <<= 1
+            bits += 1
+          end
+          shift = 64 - bits
+          mask = cap - 1
+
+          keys = Array(UInt64).new(cap, 0_u64)
+          heads = Array(Int32).new(cap, -1)
+          next_row = Array(Int32).new(row_count, -1)
+          keys_ptr = keys.to_unsafe
+          heads_ptr = heads.to_unsafe
+          next_ptr = next_row.to_unsafe
+          unique = true
+
+          # Insert in reverse order so duplicate chains iterate in ascending build-row order.
+          r = row_count - 1
+          while r >= 0
+            unless has_nulls && col.null?(r)
+              k = DenseIntJoinIndex.to_u64_key(ptr[r])
+              slot = ((k &* FIB_MULT) >> shift).to_i32
+              loop do
+                h = heads_ptr[slot]
+                if h < 0
+                  keys_ptr[slot] = k
+                  heads_ptr[slot] = r
+                  break
+                elsif keys_ptr[slot] == k
+                  unique = false
+                  next_ptr[r] = h
+                  heads_ptr[slot] = r
+                  break
+                end
+                slot = (slot + 1) & mask
+              end
+            end
+            r -= 1
+          end
+
+          new(keys, heads, next_row, mask, shift, unique)
+        end
+      end
+
       # Coordinates a single-partition build side shared safely across `P > 1`
       # probe partitions. Executes `build_plan.execute(0, context)` exactly ONCE
       # under `@build_mutex`, exposes the read-only hash table & retained build
@@ -262,6 +424,7 @@ module Querious
         getter build_batch : Columnar::RecordBatch? = nil
         getter table : Columnar::FlatGroupTable? = nil
         getter dense_index : DenseIntJoinIndex? = nil
+        getter small_index : SmallIntJoinIndex? = nil
         getter build_rows_by_group = [] of Array(Int32)
         getter single_build_rows = [] of UInt32
         getter? unique_build_keys = true
@@ -467,6 +630,15 @@ module Querious
             return
           end
 
+          if @single_raw_key && (small_idx = SmallIntJoinIndex.try_build(dense[@build_keys[0]], dense.row_count))
+            meta_bytes = small_idx.capacity.to_i64 * (sizeof(UInt64) + sizeof(Int32)) + dense.row_count.to_i64 * sizeof(Int32)
+            @reservation.grow(meta_bytes) if meta_bytes > 0
+            @small_index = small_idx
+            @unique_build_keys = small_idx.unique_keys?
+            @table = nil
+            return
+          end
+
           meta_bytes = dense.row_count.to_i64 * 16_i64
           @reservation.grow(meta_bytes) if meta_bytes > 0
 
@@ -539,6 +711,7 @@ module Querious
           @table.try(&.release)
           @table = nil
           @dense_index = nil
+          @small_index = nil
           @build_rows_by_group.clear
           @single_build_rows.clear
           @unique_build_keys = true
@@ -577,6 +750,7 @@ module Querious
         @disk : DiskManager?
         @spill_budget : Int64?
         @shared_build : SharedBuildCoordinator?
+        @preserve_dictionary : Bool
         @shared_released = Atomic(Bool).new(false)
         @reservation : Columnar::MemoryReservation
         @single_raw_key : Bool = false
@@ -590,6 +764,7 @@ module Querious
         @build_batch : Columnar::RecordBatch? = nil
         @table : Columnar::FlatGroupTable? = nil
         @dense_index : DenseIntJoinIndex? = nil
+        @small_index : SmallIntJoinIndex? = nil
         @build_rows_by_group = [] of Array(Int32)
         @single_build_rows = [] of UInt32
         @unique_build_keys = true
@@ -611,6 +786,7 @@ module Querious
           @disk = nil,
           @spill_budget = nil,
           @shared_build = nil,
+          @preserve_dictionary = false,
         )
           @reservation = Columnar::MemoryReservation.new(@pool)
           if @left_keys.size == 1 && @right_keys.size == 1
@@ -645,6 +821,7 @@ module Querious
           dest_spills : Array(Array(SpillFile)),
           disk : DiskManager,
           pool : Columnar::MemoryPool,
+          expected_schema : Columnar::Schema? = nil,
         ) : Nil
           dense = raw_batch.filtered? ? Columnar::Kernels.compact(raw_batch, pool) : raw_batch.retain
           begin
@@ -664,13 +841,34 @@ module Querious
               encoded.release
             end
 
+            target_schema = expected_schema || dense.schema
             SPILL_PARTITIONS.times do |p|
               rows = buckets[p]
               next if rows.empty?
               sel = Columnar::SelectionVector.from_indices(rows, pool: pool)
               begin
-                cols = dense.columns.map { |c| Columnar::Kernels.take(c, sel, pool) }
-                part_batch = Columnar::RecordBatch.new(dense.schema, cols, rows.size, nil)
+                cols = Array(Columnar::ColumnArray).new(dense.columns.size)
+                begin
+                  dense.columns.each_with_index do |c, ci|
+                    taken = Columnar::Kernels.take(c, sel, pool)
+                    if expected_schema &&
+                       taken.is_a?(Columnar::DictionaryArray) &&
+                       !target_schema[ci].data_type.kind.dictionary? &&
+                       taken.values.is_a?(Columnar::Utf8ViewArray)
+                      begin
+                        cols << taken.decode_utf8(pool)
+                      ensure
+                        taken.release
+                      end
+                    else
+                      cols << taken
+                    end
+                  end
+                  part_batch = Columnar::RecordBatch.new(target_schema, cols, rows.size, nil)
+                rescue ex
+                  cols.each(&.release)
+                  raise ex
+                end
                 begin
                   dest_spills[p] << disk.spill_batches([part_batch], pool)
                 ensure
@@ -771,6 +969,7 @@ module Querious
               @build_batch = nil
               @table = nil
               @dense_index = nil
+              @small_index = nil
             end
             coord.finish_partition(emit_unmatched) do |bb, rm|
               emit_unmatched_right_from(bb, rm)
@@ -790,7 +989,7 @@ module Querious
               probe_stream.each_batch do |b|
                 @cancellation.check!
                 begin
-                  partition_batch_to_disk(b, pkeys, @probe_part_spills) unless b.empty?
+                  partition_batch_to_disk(b, pkeys, @probe_part_spills, probe_schema) unless b.empty?
                 ensure
                   b.release
                 end
@@ -799,6 +998,7 @@ module Querious
               @build_batch = coord.build_batch
               @table = coord.table
               @dense_index = coord.dense_index
+              @small_index = coord.small_index
               @build_rows_by_group = coord.build_rows_by_group
               @single_build_rows = coord.single_build_rows
               @unique_build_keys = coord.unique_build_keys?
@@ -850,7 +1050,7 @@ module Querious
               probe_stream.each_batch do |b|
                 @cancellation.check!
                 begin
-                  partition_batch_to_disk(b, pkeys, @probe_part_spills) unless b.empty?
+                  partition_batch_to_disk(b, pkeys, @probe_part_spills, probe_schema) unless b.empty?
                 ensure
                   b.release
                 end
@@ -887,6 +1087,15 @@ module Querious
             return
           end
 
+          if @single_raw_key && (small_idx = SmallIntJoinIndex.try_build(dense[bkeys[0]], dense.row_count))
+            meta_bytes = small_idx.capacity.to_i64 * (sizeof(UInt64) + sizeof(Int32)) + dense.row_count.to_i64 * sizeof(Int32)
+            @reservation.grow(meta_bytes) if meta_bytes > 0
+            @small_index = small_idx
+            @unique_build_keys = small_idx.unique_keys?
+            @table = nil
+            return
+          end
+
           # Reserve estimated hash table metadata overhead against MemoryPool
           meta_bytes = dense.row_count.to_i64 * 16_i64
           @reservation.grow(meta_bytes) if meta_bytes > 0
@@ -918,8 +1127,9 @@ module Querious
           raw_batch : Columnar::RecordBatch,
           key_indices : Array(Int32),
           dest_spills : Array(Array(SpillFile)),
+          expected_schema : Columnar::Schema? = nil,
         ) : Nil
-          HashJoinStream.partition_batch_to_disk(raw_batch, key_indices, dest_spills, @disk.not_nil!, @pool)
+          HashJoinStream.partition_batch_to_disk(raw_batch, key_indices, dest_spills, @disk.not_nil!, @pool, expected_schema)
         end
 
         private def next_grace_message : StreamMessage
@@ -1087,6 +1297,24 @@ module Querious
               return materialize_join_output(probe, @build_batch, probe_indices, build_indices, probe_is_identity)
             end
 
+            # L1-resident open-addressed flat hash table for sparse small integer keys (<= 256 build rows):
+            # 1 multiply-shift hash + L1 flat probe, bypassing FlatGroupTable completely!
+            if small_idx = @small_index
+              if @join_type.inner? && small_idx.unique_keys?
+                return probe_inner_unique_small(probe, probe[pkeys[0]], row_count, small_idx)
+              end
+
+              probe_indices = Array(Int32).new(row_count)
+              build_indices = Array(Int32).new(row_count)
+              probe_is_identity = probe_small_general(probe[pkeys[0]], row_count, small_idx, probe_indices, build_indices)
+              return nil if probe_indices.empty?
+              if (coord = @shared_build) && !@spilled_mode && !@build_left && (@join_type.right? || @join_type.full?)
+                coord.mark_right_matched(build_indices)
+              end
+              probe_is_identity = false unless probe_indices.size == row_count
+              return materialize_join_output(probe, @build_batch, probe_indices, build_indices, probe_is_identity)
+            end
+
             # Fast zero-GC path for INNER JOIN with unique build keys & single raw key:
             # writes directly into off-GC SelectionVector buffers (zero GC Array(Int32)#push,
             # zero nested Array derefs, uses Kernels.take without ValidityBitmapBuilder!).
@@ -1229,28 +1457,7 @@ module Querious
 
             begin
               build = @build_batch.not_nil!
-              cols = Array(Columnar::ColumnArray).new(@schema.size)
-              begin
-                if @build_left
-                  build.columns.each { |lc| cols << Columnar::Kernels.take(lc, build_sel, @pool) }
-                  if psel = probe_sel
-                    probe.columns.each { |rc| cols << Columnar::Kernels.take(rc, psel, @pool) }
-                  else
-                    probe.columns.each { |rc| cols << rc.retain }
-                  end
-                else
-                  if psel = probe_sel
-                    probe.columns.each { |lc| cols << Columnar::Kernels.take(lc, psel, @pool) }
-                  else
-                    probe.columns.each { |lc| cols << lc.retain }
-                  end
-                  build.columns.each { |rc| cols << Columnar::Kernels.take(rc, build_sel, @pool) }
-                end
-                Columnar::RecordBatch.new(@schema, cols, out_n, nil)
-              rescue ex
-                cols.each(&.release)
-                raise ex
-              end
+              materialize_inner_from_sel(probe, build, build_sel, probe_sel, out_n)
             ensure
               build_sel.release
               probe_sel.try(&.release)
@@ -1258,6 +1465,324 @@ module Querious
           rescue ex
             probe_sel_buf.release if probe_buf_owned
             build_sel_buf.release if build_buf_owned
+            raise ex
+          end
+        end
+
+        private def probe_inner_unique_small(
+          probe : Columnar::RecordBatch,
+          col : Columnar::ColumnArray,
+          row_count : Int32,
+          small_idx : SmallIntJoinIndex,
+        ) : Columnar::RecordBatch?
+          probe_sel_buf = Columnar::AlignedBuffer.allocate(row_count * sizeof(UInt32), pool: @pool, zero: false)
+          build_sel_buf = Columnar::AlignedBuffer.allocate(row_count * sizeof(UInt32), pool: @pool, zero: false)
+          probe_buf_owned = true
+          build_buf_owned = true
+          p_ptr = probe_sel_buf.as_ptr(UInt32)
+          b_ptr = build_sel_buf.as_ptr(UInt32)
+          has_nulls = col.null_count > 0
+
+          begin
+            out_n = case col
+                    when Columnar::Int64Array
+                      probe_inner_unique_small_typed(col, row_count, small_idx, p_ptr, b_ptr, has_nulls)
+                    when Columnar::Int32Array
+                      probe_inner_unique_small_typed(col, row_count, small_idx, p_ptr, b_ptr, has_nulls)
+                    when Columnar::UInt64Array
+                      probe_inner_unique_small_typed(col, row_count, small_idx, p_ptr, b_ptr, has_nulls)
+                    when Columnar::UInt32Array
+                      probe_inner_unique_small_typed(col, row_count, small_idx, p_ptr, b_ptr, has_nulls)
+                    else
+                      0
+                    end
+
+            if out_n == 0
+              probe_sel_buf.release
+              probe_buf_owned = false
+              build_sel_buf.release
+              build_buf_owned = false
+              return nil
+            end
+
+            probe_is_identity = (out_n == row_count)
+            build_sel = Columnar::SelectionVector.new(build_sel_buf, out_n)
+            build_buf_owned = false
+            probe_sel : Columnar::SelectionVector? = if probe_is_identity
+              probe_sel_buf.release
+              probe_buf_owned = false
+              nil
+            else
+              probe_buf_owned = false
+              Columnar::SelectionVector.new(probe_sel_buf, out_n)
+            end
+
+            begin
+              build = @build_batch.not_nil!
+              materialize_inner_from_sel(probe, build, build_sel, probe_sel, out_n)
+            ensure
+              build_sel.release
+              probe_sel.try(&.release)
+            end
+          rescue ex
+            probe_sel_buf.release if probe_buf_owned
+            build_sel_buf.release if build_buf_owned
+            raise ex
+          end
+        end
+
+        private def probe_inner_unique_small_typed(
+          col : Columnar::PrimitiveArray(T),
+          row_count : Int32,
+          small_idx : SmallIntJoinIndex,
+          p_ptr : Pointer(UInt32),
+          b_ptr : Pointer(UInt32),
+          has_nulls : Bool,
+        ) : Int32 forall T
+          ptr = col.values_ptr
+          keys_ptr = small_idx.keys.to_unsafe
+          heads_ptr = small_idx.heads.to_unsafe
+          mask = small_idx.mask
+          shift = small_idx.shift
+          out_n = 0
+
+          if has_nulls
+            pr = 0
+            while pr < row_count
+              unless col.null?(pr)
+                k = DenseIntJoinIndex.to_u64_key(ptr[pr])
+                slot = ((k &* SmallIntJoinIndex::FIB_MULT) >> shift).to_i32
+                loop do
+                  br = heads_ptr[slot]
+                  break if br < 0
+                  if keys_ptr[slot] == k
+                    p_ptr[out_n] = pr.to_u32
+                    b_ptr[out_n] = br.to_u32
+                    out_n += 1
+                    break
+                  end
+                  slot = (slot + 1) & mask
+                end
+              end
+              pr += 1
+            end
+          else
+            pr = 0
+            while pr < row_count
+              k = DenseIntJoinIndex.to_u64_key(ptr[pr])
+              slot = ((k &* SmallIntJoinIndex::FIB_MULT) >> shift).to_i32
+              loop do
+                br = heads_ptr[slot]
+                break if br < 0
+                if keys_ptr[slot] == k
+                  p_ptr[out_n] = pr.to_u32
+                  b_ptr[out_n] = br.to_u32
+                  out_n += 1
+                  break
+                end
+                slot = (slot + 1) & mask
+              end
+              pr += 1
+            end
+          end
+
+          out_n
+        end
+
+        private def probe_small_general(
+          col : Columnar::ColumnArray,
+          row_count : Int32,
+          small_idx : SmallIntJoinIndex,
+          probe_indices : Array(Int32),
+          build_indices : Array(Int32),
+        ) : Bool
+          has_nulls = col.null_count > 0
+          case col
+          when Columnar::Int64Array
+            probe_small_general_typed(col, row_count, small_idx, probe_indices, build_indices, has_nulls)
+          when Columnar::Int32Array
+            probe_small_general_typed(col, row_count, small_idx, probe_indices, build_indices, has_nulls)
+          when Columnar::UInt64Array
+            probe_small_general_typed(col, row_count, small_idx, probe_indices, build_indices, has_nulls)
+          when Columnar::UInt32Array
+            probe_small_general_typed(col, row_count, small_idx, probe_indices, build_indices, has_nulls)
+          else
+            false
+          end
+        end
+
+        private def probe_small_general_typed(
+          col : Columnar::PrimitiveArray(T),
+          row_count : Int32,
+          small_idx : SmallIntJoinIndex,
+          probe_indices : Array(Int32),
+          build_indices : Array(Int32),
+          has_nulls : Bool,
+        ) : Bool forall T
+          ident = true
+          is_inner = @join_type.inner?
+          is_left_or_full = !@build_left && (@join_type.left? || @join_type.full?)
+          is_left_anti = !@build_left && @join_type.left_anti?
+          ptr = col.values_ptr
+          next_ptr = small_idx.next_row.to_unsafe
+          rm = @right_matched
+
+          pr = 0
+          while pr < row_count
+            if has_nulls && col.null?(pr)
+              if is_left_or_full
+                probe_indices << pr
+                build_indices << -1
+              elsif is_left_anti
+                probe_indices << pr
+              else
+                ident = false
+              end
+              pr += 1
+              next
+            end
+
+            br = small_idx.find_head(DenseIntJoinIndex.to_u64_key(ptr[pr]))
+            if br >= 0
+              if is_inner
+                nxt = next_ptr[br]
+                if nxt < 0
+                  probe_indices << pr
+                  build_indices << br
+                else
+                  ident = false
+                  while br >= 0
+                    probe_indices << pr
+                    build_indices << br
+                    br = next_ptr[br]
+                  end
+                end
+              else
+                case @join_type
+                when .left_semi?
+                  probe_indices << pr
+                when .left_anti?
+                  ident = false
+                else
+                  ident = false if next_ptr[br] >= 0
+                  while br >= 0
+                    probe_indices << pr
+                    build_indices << br
+                    rm[br] = true if rm
+                    br = next_ptr[br]
+                  end
+                end
+              end
+            else
+              if is_left_or_full
+                probe_indices << pr
+                build_indices << -1
+              elsif is_left_anti
+                probe_indices << pr
+              else
+                ident = false
+              end
+            end
+            pr += 1
+          end
+
+          ident
+        end
+
+        private def materialize_inner_from_sel(
+          probe : Columnar::RecordBatch,
+          build : Columnar::RecordBatch,
+          build_sel : Columnar::SelectionVector,
+          probe_sel : Columnar::SelectionVector?,
+          out_n : Int32,
+        ) : Columnar::RecordBatch
+          dict_eligible = @preserve_dictionary &&
+                          build.row_count > 0 &&
+                          build.row_count <= 4096 &&
+                          out_n >= build.row_count * 4
+          cols = Array(Columnar::ColumnArray).new(@schema.size)
+          begin
+            if @build_left
+              build.columns.each do |lc|
+                cols << take_build_column_from_sel(lc, build_sel, out_n, dict_eligible)
+              end
+              if psel = probe_sel
+                probe.columns.each { |rc| cols << Columnar::Kernels.take(rc, psel, @pool) }
+              else
+                probe.columns.each { |rc| cols << rc.retain }
+              end
+            else
+              if psel = probe_sel
+                probe.columns.each { |lc| cols << Columnar::Kernels.take(lc, psel, @pool) }
+              else
+                probe.columns.each { |lc| cols << lc.retain }
+              end
+              build.columns.each do |rc|
+                cols << take_build_column_from_sel(rc, build_sel, out_n, dict_eligible)
+              end
+            end
+            out_schema = @preserve_dictionary ? ExecutionPlan.schema_for_columns(@schema, cols) : @schema
+            Columnar::RecordBatch.new(out_schema, cols, out_n, nil)
+          rescue ex
+            cols.each(&.release)
+            raise ex
+          end
+        end
+
+        # Zero-copy DictionaryArray build-side emission: shares `build_sel`'s
+        # off-GC UInt32/Int32 index buffer (all indices < 4096 fit identically
+        # in Int32) and retains `bc` directly as dictionary values without
+        # gathering `out_n` 16-byte StringViews.
+        private def take_build_column_from_sel(
+          bc : Columnar::ColumnArray,
+          build_sel : Columnar::SelectionVector,
+          out_n : Int32,
+          dict_eligible : Bool,
+        ) : Columnar::ColumnArray
+          if dict_eligible && (bc.is_a?(Columnar::Utf8ViewArray) || bc.is_a?(Columnar::BinaryViewArray))
+            return build_zero_copy_dict(bc, build_sel.indices, out_n)
+          end
+          Columnar::Kernels.take(bc, build_sel, @pool)
+        end
+
+        private def build_zero_copy_dict(
+          bc : Columnar::ColumnArray,
+          keys_buf : Columnar::AlignedBuffer,
+          out_n : Int32,
+        ) : Columnar::DictionaryArray
+          dict_keys = Columnar::Int32Array.new(keys_buf.retain, out_n, nil)
+          begin
+            out_valid : Columnar::ValidityBitmap? = nil
+            if bc.null_count > 0 && (bc_valid = bc.validity)
+              vb = Columnar::ValidityBitmapBuilder.new(out_n, pool: @pool)
+              begin
+                kptr = keys_buf.as_ptr(Int32)
+                i = 0
+                while i < out_n
+                  vb.append(bc_valid.valid?(kptr[i]))
+                  i += 1
+                end
+                out_valid = vb.finish
+              rescue ex
+                vb.release
+                raise ex
+              end
+            end
+            dict_vals = begin
+              bc.retain
+            rescue ex
+              out_valid.try(&.release)
+              raise ex
+            end
+            begin
+              Columnar::DictionaryArray.new(dict_keys, dict_vals, out_valid)
+            rescue ex
+              dict_vals.release
+              out_valid.try(&.release)
+              raise ex
+            end
+          rescue ex
+            dict_keys.release
             raise ex
           end
         end
@@ -1499,28 +2024,7 @@ module Querious
 
             begin
               build = @build_batch.not_nil!
-              cols = Array(Columnar::ColumnArray).new(@schema.size)
-              begin
-                if @build_left
-                  build.columns.each { |lc| cols << Columnar::Kernels.take(lc, build_sel, @pool) }
-                  if psel = probe_sel
-                    probe.columns.each { |rc| cols << Columnar::Kernels.take(rc, psel, @pool) }
-                  else
-                    probe.columns.each { |rc| cols << rc.retain }
-                  end
-                else
-                  if psel = probe_sel
-                    probe.columns.each { |lc| cols << Columnar::Kernels.take(lc, psel, @pool) }
-                  else
-                    probe.columns.each { |lc| cols << lc.retain }
-                  end
-                  build.columns.each { |rc| cols << Columnar::Kernels.take(rc, build_sel, @pool) }
-                end
-                Columnar::RecordBatch.new(@schema, cols, out_n, nil)
-              rescue ex
-                cols.each(&.release)
-                raise ex
-              end
+              materialize_inner_from_sel(probe, build, build_sel, probe_sel, out_n)
             ensure
               build_sel.release
               probe_sel.try(&.release)
@@ -1774,12 +2278,30 @@ module Querious
         ) : Columnar::RecordBatch
           out_len = probe_indices.size
           cols = Array(Columnar::ColumnArray).new(@schema.size)
+          shared_build_keys : Columnar::AlignedBuffer? = nil
+          can_dict_build = false
+          if @preserve_dictionary && (b = build) && b.row_count > 0 && b.row_count <= 4096 && out_len >= b.row_count * 4
+            if !(@join_type.left_semi? || @join_type.left_anti?) &&
+               (@join_type.inner? || @join_type.right? || !build_indices.includes?(-1))
+              if b.columns.any? { |c| c.is_a?(Columnar::Utf8ViewArray) || c.is_a?(Columnar::BinaryViewArray) }
+                can_dict_build = true
+                kbuf = Columnar::AlignedBuffer.allocate(out_len.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+                Columnar::AlignedLibC.memcpy(kbuf.data_ptr.as(Void*), build_indices.to_unsafe.as(Void*), (out_len.to_i64 * sizeof(Int32)).to_u64) if out_len > 0
+                shared_build_keys = kbuf
+              end
+            end
+          end
+
           begin
             if @build_left
               # Output schema order is [left (build)..., right (probe)...]
               if lb = build
                 lb.columns.each do |lc|
-                  cols << Columnar::Kernels.take_nullable(lc, build_indices, @pool)
+                  if can_dict_build && (kbuf = shared_build_keys) && (lc.is_a?(Columnar::Utf8ViewArray) || lc.is_a?(Columnar::BinaryViewArray))
+                    cols << build_zero_copy_dict(lc, kbuf, out_len)
+                  else
+                    cols << Columnar::Kernels.take_nullable(lc, build_indices, @pool)
+                  end
                 end
               else
                 @left_schema.fields.each do |lf|
@@ -1803,7 +2325,11 @@ module Querious
               unless @join_type.left_semi? || @join_type.left_anti?
                 if rb = build
                   rb.columns.each do |rc|
-                    cols << Columnar::Kernels.take_nullable(rc, build_indices, @pool)
+                    if can_dict_build && (kbuf = shared_build_keys) && (rc.is_a?(Columnar::Utf8ViewArray) || rc.is_a?(Columnar::BinaryViewArray))
+                      cols << build_zero_copy_dict(rc, kbuf, out_len)
+                    else
+                      cols << Columnar::Kernels.take_nullable(rc, build_indices, @pool)
+                    end
                   end
                 else
                   @right_schema.fields.each do |rf|
@@ -1813,10 +2339,13 @@ module Querious
               end
             end
 
-            Columnar::RecordBatch.new(@schema, cols, out_len, nil)
+            out_schema = @preserve_dictionary ? ExecutionPlan.schema_for_columns(@schema, cols) : @schema
+            Columnar::RecordBatch.new(out_schema, cols, out_len, nil)
           rescue ex
             cols.each(&.release)
             raise ex
+          ensure
+            shared_build_keys.try(&.release)
           end
         end
 
@@ -1840,6 +2369,7 @@ module Querious
           @build_batch = nil
           @table = nil
           @dense_index = nil
+          @small_index = nil
           @unique_build_keys = true
           @right_matched = nil
         end

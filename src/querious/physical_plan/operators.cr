@@ -4,6 +4,36 @@ require "../physical_expr/physical_expr"
 require "querious-columnar"
 
 module Querious
+  # Returns true iff `expr` is guaranteed to only reference non-string,
+  # non-binary, non-dictionary columns so upstream `DictionaryArray` columns
+  # cannot be passed into kernels that expect flat `Utf8ViewArray`/`BinaryViewArray`.
+  def self.expr_safe_for_dictionary?(expr : PhysicalExpr) : Bool
+    case expr
+    when PhysicalColumn
+      dt = expr.data_type.kind
+      !dt.utf8_view? && !dt.binary_view? && !dt.dictionary?
+    when PhysicalLiteral
+      true
+    when PhysicalBinary
+      expr_safe_for_dictionary?(expr.left) && expr_safe_for_dictionary?(expr.right)
+    when PhysicalNot
+      expr_safe_for_dictionary?(expr.expr)
+    when PhysicalIsNull
+      expr_safe_for_dictionary?(expr.expr)
+    when PhysicalIsBool
+      expr_safe_for_dictionary?(expr.expr)
+    when PhysicalInList
+      expr_safe_for_dictionary?(expr.expr) && expr.list.all? { |e| expr_safe_for_dictionary?(e) }
+    when PhysicalCast
+      expr_safe_for_dictionary?(expr.expr)
+    when PhysicalCase
+      expr.branches.all? { |w, t| expr_safe_for_dictionary?(w) && expr_safe_for_dictionary?(t) } &&
+        (expr.else_expr.nil? || expr_safe_for_dictionary?(expr.else_expr.not_nil!))
+    else
+      false
+    end
+  end
+
   module Physical
     # Pipelined streaming filter using late materialization (`SelectionVector`).
     # Forwards `Watermark` and `CheckpointBarrier` messages untouched.
@@ -131,6 +161,12 @@ module Querious
 
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         FilterExec.new(children[0], @predicate, @compact_threshold, @fetch)
+      end
+
+      def with_preserve_dictionary(enabled : Bool = true) : ExecutionPlan
+        return self unless Querious.expr_safe_for_dictionary?(@predicate)
+        new_input = @input.with_preserve_dictionary(enabled)
+        new_input.same?(@input) ? self : FilterExec.new(new_input, @predicate, @compact_threshold, @fetch)
       end
 
       def children : Array(ExecutionPlan)
@@ -305,6 +341,12 @@ module Querious
         ProjectionExec.new(children[0], @exprs, @schema)
       end
 
+      def with_preserve_dictionary(enabled : Bool = true) : ExecutionPlan
+        return self unless @pure_column_indices
+        new_input = @input.with_preserve_dictionary(enabled)
+        new_input.same?(@input) ? self : ProjectionExec.new(new_input, @exprs, @schema)
+      end
+
       def children : Array(ExecutionPlan)
         [@input] of ExecutionPlan
       end
@@ -342,14 +384,8 @@ module Querious
           batch = msg
           if indices = @pure_indices
             begin
-              projected = batch.project(indices)
-              return Columnar::RecordBatch.new(
-                @schema,
-                projected.columns,
-                projected.physical_row_count,
-                projected.selection,
-                projected.ops
-              )
+              out_schema = ExecutionPlan.schema_for_projected_columns(@schema, batch, indices)
+              return batch.project_with_schema(indices, out_schema)
             ensure
               batch.release
             end
