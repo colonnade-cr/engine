@@ -283,6 +283,16 @@ module Querious
       end
 
       private def rewrite(node : ExecutionPlan, target_partitions : Int32) : ExecutionPlan
+        # Small-LIMIT streaming filter/projection queries short-circuit after the
+        # first few matching batches; fanning out to N partitions with eager
+        # CoalescePartitionsExec channels wastes work scanning all partitions.
+        if node.is_a?(Physical::LimitExec) &&
+           (f = node.fetch) &&
+           (node.skip + f <= 4096_i64) &&
+           streaming_filter_scan_only?(node.input)
+          return node
+        end
+
         # Allow any leaf scan operator (MemorySourceExec or custom partitioned scan)
         # to shard itself across `target_partitions`.
         if node.children.empty?
@@ -314,6 +324,16 @@ module Querious
         end
 
         current
+      end
+
+      private def streaming_filter_scan_only?(node : ExecutionPlan) : Bool
+        return true if node.children.empty?
+        case node
+        when Physical::FilterExec, Physical::ProjectionExec, Physical::LimitExec
+          node.children.all? { |c| streaming_filter_scan_only?(c) }
+        else
+          false
+        end
       end
 
       private def split_partial_final(agg : Physical::HashAggregateExec) : ExecutionPlan

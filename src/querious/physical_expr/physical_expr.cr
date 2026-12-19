@@ -1973,8 +1973,23 @@ module Querious
     end
   end
 
-  # Physical `[NOT] LIKE` / `[NOT] ILIKE` expression with cached pattern compilation.
+  # Physical `[NOT] LIKE` / `[NOT] ILIKE` expression with cached pattern compilation
+  # and zero-allocation SIMD-friendly byte-slice fast paths for common LIKE/ILIKE patterns
+  # (`%literal%`, `literal%`, `%literal`, `literal`, `%`).
   class PhysicalLike < PhysicalExpr
+    enum FastKind
+      RegexFallback
+      MatchAll
+      Exact
+      StartsWith
+      EndsWith
+      Contains
+      ExactAsciiCI
+      StartsWithAsciiCI
+      EndsWithAsciiCI
+      ContainsAsciiCI
+    end
+
     getter expr : PhysicalExpr
     getter pattern : PhysicalExpr
     getter? case_insensitive : Bool
@@ -1983,6 +1998,8 @@ module Querious
 
     @const_pattern : String? = nil
     @const_regex : Regex? = nil
+    @fast_kind : FastKind = FastKind::RegexFallback
+    @fast_needle : Bytes = Bytes.empty
 
     def initialize(
       @expr : PhysicalExpr,
@@ -1994,7 +2011,10 @@ module Querious
       if (plit = @pattern.as?(PhysicalLiteral)) && !plit.value.null? && plit.value.value.is_a?(String)
         p = plit.value.value.as(String)
         @const_pattern = p
-        @const_regex = PhysicalLike.compile_like_regex(p, @case_insensitive, @escape)
+        @fast_kind, @fast_needle = PhysicalLike.classify_fast_pattern(p, @case_insensitive, @escape)
+        if @fast_kind.regex_fallback?
+          @const_regex = PhysicalLike.compile_like_regex(p, @case_insensitive, @escape)
+        end
       end
     end
 
@@ -2016,29 +2036,40 @@ module Querious
           words = Columnar::ValidityBitmap.words_for_bits(len)
           val_buf = Columnar::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
           val_ptr = val_buf.data_ptr
-          vb = Columnar::ValidityBitmapBuilder.new(len, pool: pool)
+          has_nulls = !str_col.validity.nil? && str_col.null_count > 0
 
-          if const_re = @const_regex
+          if @const_pattern
             begin
-              len.times do |i|
-                if str_col.null?(i)
-                  vb.append(false)
+              out_validity : Columnar::ValidityBitmap? = has_nulls ? str_col.validity.not_nil!.retain : nil
+              begin
+                if !@fast_kind.regex_fallback?
+                  eval_fast_const(str_col, len, has_nulls, val_ptr)
                 else
-                  s = String.new(str_col.raw_bytes(i))
-                  matched = !const_re.match(s).nil?
-                  matched = !matched if @negated
-                  val_ptr[i >> 3] |= (1_u8 << (i & 7)) if matched
-                  vb.append(true)
+                  const_re = @const_regex.not_nil!
+                  neg = @negated
+                  i = 0
+                  while i < len
+                    unless has_nulls && str_col.null?(i)
+                      s = String.new(str_col.raw_bytes(i))
+                      matched = const_re.matches?(s)
+                      matched = !matched if neg
+                      val_ptr[i >> 3] |= (1_u8 << (i & 7)) if matched
+                    end
+                    i += 1
+                  end
                 end
+                return Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, len), out_validity, len)
+              rescue ex
+                out_validity.try(&.release)
+                raise ex
               end
-              return Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, len), vb.finish, len)
             rescue ex
               val_buf.release
-              vb.release
               raise ex
             end
           end
 
+          vb = Columnar::ValidityBitmapBuilder.new(len, pool: pool)
           pat_raw = @pattern.evaluate(batch, pool)
           begin
             pat_dense = Querious.materialize_if_constant(pat_raw, pool)
@@ -2057,7 +2088,7 @@ module Querious
                       last_re = PhysicalLike.compile_like_regex(p, @case_insensitive, @escape)
                     end
                     s = String.new(str_col.raw_bytes(i))
-                    matched = !last_re.not_nil!.match(s).nil?
+                    matched = last_re.not_nil!.matches?(s)
                     matched = !matched if @negated
                     val_ptr[i >> 3] |= (1_u8 << (i & 7)) if matched
                     vb.append(true)
@@ -2080,6 +2111,259 @@ module Querious
         end
       ensure
         val_raw.release
+      end
+    end
+
+    private def eval_fast_const(
+      str_col : Columnar::Utf8ViewArray,
+      len : Int32,
+      has_nulls : Bool,
+      val_ptr : Pointer(UInt8),
+    ) : Nil
+      needle = @fast_needle
+      nptr = needle.to_unsafe
+      nlen = needle.size
+      neg = @negated
+
+      case @fast_kind
+      when .match_all?
+        unless neg
+          # Fill all valid bits
+          if !has_nulls
+            full_bytes = len >> 3
+            Intrinsics.memset(val_ptr.as(Void*), 0xFF_u8, full_bytes.to_u64, false) if full_bytes > 0
+            rem = len & 7
+            val_ptr[full_bytes] = ((1_u8 << rem) - 1_u8) if rem > 0
+          else
+            i = 0
+            while i < len
+              val_ptr[i >> 3] |= (1_u8 << (i & 7)) unless str_col.null?(i)
+              i += 1
+            end
+          end
+        end
+      when .exact?
+        i = 0
+        while i < len
+          unless has_nulls && str_col.null?(i)
+            raw = str_col.raw_bytes(i)
+            matched = raw.size == nlen && (nlen == 0 || LibC.memcmp(raw.to_unsafe.as(Void*), nptr.as(Void*), nlen.to_u64) == 0)
+            matched = !matched if neg
+            val_ptr[i >> 3] |= (1_u8 << (i & 7)) if matched
+          end
+          i += 1
+        end
+      when .starts_with?
+        i = 0
+        while i < len
+          unless has_nulls && str_col.null?(i)
+            raw = str_col.raw_bytes(i)
+            matched = raw.size >= nlen && (nlen == 0 || LibC.memcmp(raw.to_unsafe.as(Void*), nptr.as(Void*), nlen.to_u64) == 0)
+            matched = !matched if neg
+            val_ptr[i >> 3] |= (1_u8 << (i & 7)) if matched
+          end
+          i += 1
+        end
+      when .ends_with?
+        i = 0
+        while i < len
+          unless has_nulls && str_col.null?(i)
+            raw = str_col.raw_bytes(i)
+            matched = raw.size >= nlen && (nlen == 0 || LibC.memcmp((raw.to_unsafe + (raw.size - nlen)).as(Void*), nptr.as(Void*), nlen.to_u64) == 0)
+            matched = !matched if neg
+            val_ptr[i >> 3] |= (1_u8 << (i & 7)) if matched
+          end
+          i += 1
+        end
+      when .contains?
+        first_byte = nlen > 0 ? nptr[0].to_i32 : 0
+        tail_ptr = nptr + 1
+        tail_len = (nlen - 1).to_u64
+        i = 0
+        while i < len
+          unless has_nulls && str_col.null?(i)
+            raw = str_col.raw_bytes(i)
+            matched = if nlen == 0
+                        true
+                      elsif raw.size < nlen
+                        false
+                      elsif nlen == 1
+                        !LibC.memchr(raw.to_unsafe.as(Void*), first_byte, raw.size.to_u64).null?
+                      else
+                        PhysicalLike.contains_bytes?(raw.to_unsafe, raw.size, first_byte, tail_ptr, tail_len, nlen)
+                      end
+            matched = !matched if neg
+            val_ptr[i >> 3] |= (1_u8 << (i & 7)) if matched
+          end
+          i += 1
+        end
+      when .exact_ascii_ci?
+        i = 0
+        while i < len
+          unless has_nulls && str_col.null?(i)
+            raw = str_col.raw_bytes(i)
+            matched = raw.size == nlen && PhysicalLike.ascii_ci_eq?(raw.to_unsafe, nptr, nlen)
+            matched = !matched if neg
+            val_ptr[i >> 3] |= (1_u8 << (i & 7)) if matched
+          end
+          i += 1
+        end
+      when .starts_with_ascii_ci?
+        i = 0
+        while i < len
+          unless has_nulls && str_col.null?(i)
+            raw = str_col.raw_bytes(i)
+            matched = raw.size >= nlen && PhysicalLike.ascii_ci_eq?(raw.to_unsafe, nptr, nlen)
+            matched = !matched if neg
+            val_ptr[i >> 3] |= (1_u8 << (i & 7)) if matched
+          end
+          i += 1
+        end
+      when .ends_with_ascii_ci?
+        i = 0
+        while i < len
+          unless has_nulls && str_col.null?(i)
+            raw = str_col.raw_bytes(i)
+            matched = raw.size >= nlen && PhysicalLike.ascii_ci_eq?(raw.to_unsafe + (raw.size - nlen), nptr, nlen)
+            matched = !matched if neg
+            val_ptr[i >> 3] |= (1_u8 << (i & 7)) if matched
+          end
+          i += 1
+        end
+      when .contains_ascii_ci?
+        i = 0
+        while i < len
+          unless has_nulls && str_col.null?(i)
+            raw = str_col.raw_bytes(i)
+            matched = PhysicalLike.contains_ascii_ci?(raw.to_unsafe, raw.size, nptr, nlen)
+            matched = !matched if neg
+            val_ptr[i >> 3] |= (1_u8 << (i & 7)) if matched
+          end
+          i += 1
+        end
+      end
+    end
+
+    @[AlwaysInline]
+    protected def self.contains_bytes?(
+      hay : Pointer(UInt8),
+      hlen : Int32,
+      first_byte : Int32,
+      tail_ptr : Pointer(UInt8),
+      tail_len : UInt64,
+      nlen : Int32,
+    ) : Bool
+      limit = hlen - nlen + 1
+      pos = 0
+      while pos < limit
+        hit = LibC.memchr((hay + pos).as(Void*), first_byte, (limit - pos).to_u64)
+        return false if hit.null?
+        hit_u8 = hit.as(Pointer(UInt8))
+        return true if LibC.memcmp((hit_u8 + 1).as(Void*), tail_ptr.as(Void*), tail_len) == 0
+        pos = (hit_u8 - hay).to_i32 + 1
+      end
+      false
+    end
+
+    @[AlwaysInline]
+    protected def self.ascii_lower(b : UInt8) : UInt8
+      (b >= 65_u8 && b <= 90_u8) ? (b &+ 32_u8) : b
+    end
+
+    @[AlwaysInline]
+    protected def self.ascii_ci_eq?(hay : Pointer(UInt8), lower_needle : Pointer(UInt8), len : Int32) : Bool
+      k = 0
+      while k < len
+        return false if ascii_lower(hay[k]) != lower_needle[k]
+        k += 1
+      end
+      true
+    end
+
+    @[AlwaysInline]
+    protected def self.contains_ascii_ci?(hay : Pointer(UInt8), hlen : Int32, lower_needle : Pointer(UInt8), nlen : Int32) : Bool
+      return true if nlen == 0
+      return false if hlen < nlen
+      first = lower_needle[0]
+      limit = hlen - nlen + 1
+      i = 0
+      while i < limit
+        if ascii_lower(hay[i]) == first
+          return true if nlen == 1 || ascii_ci_eq?(hay + i + 1, lower_needle + 1, nlen - 1)
+        end
+        i += 1
+      end
+      false
+    end
+
+    def self.classify_fast_pattern(
+      pattern : String,
+      case_insensitive : Bool,
+      escape : Char? = '\\',
+    ) : {FastKind, Bytes}
+      # Parse pattern into tokens: :pct, :any_char, or literal Char
+      chars = pattern.chars
+      lead_pct = false
+      trail_pct = false
+      lit = String::Builder.new
+      has_lit = false
+      saw_trail_pct = false
+      i = 0
+      while i < chars.size
+        ch = chars[i]
+        if escape && ch == escape && i + 1 < chars.size
+          return {FastKind::RegexFallback, Bytes.empty} if saw_trail_pct
+          lit << chars[i + 1]
+          has_lit = true
+          i += 2
+        elsif ch == '_'
+          return {FastKind::RegexFallback, Bytes.empty}
+        elsif ch == '%'
+          if !has_lit
+            lead_pct = true
+          else
+            trail_pct = true
+            saw_trail_pct = true
+          end
+          i += 1
+        else
+          return {FastKind::RegexFallback, Bytes.empty} if saw_trail_pct
+          lit << ch
+          has_lit = true
+          i += 1
+        end
+      end
+
+      if !has_lit
+        return lead_pct ? {FastKind::MatchAll, Bytes.empty} : {FastKind::Exact, Bytes.empty}
+      end
+
+      needle_str = lit.to_s
+      if case_insensitive
+        return {FastKind::RegexFallback, Bytes.empty} unless needle_str.ascii_only?
+        needle_bytes = needle_str.downcase.to_slice
+        kind = if lead_pct && trail_pct
+                 FastKind::ContainsAsciiCI
+               elsif lead_pct
+                 FastKind::EndsWithAsciiCI
+               elsif trail_pct
+                 FastKind::StartsWithAsciiCI
+               else
+                 FastKind::ExactAsciiCI
+               end
+        {kind, needle_bytes}
+      else
+        needle_bytes = needle_str.to_slice
+        kind = if lead_pct && trail_pct
+                 FastKind::Contains
+               elsif lead_pct
+                 FastKind::EndsWith
+               elsif trail_pct
+                 FastKind::StartsWith
+               else
+                 FastKind::Exact
+               end
+        {kind, needle_bytes}
       end
     end
 
