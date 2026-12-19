@@ -2,6 +2,12 @@ require "../expr/logical_expr"
 require "../expr/udf"
 require "querious-columnar"
 
+{% if flag?(:darwin) || flag?(:linux) %}
+  lib LibC
+    fun memmem(haystack : Void*, haystacklen : LibC::SizeT, needle : Void*, needlelen : LibC::SizeT) : Void*
+  end
+{% end %}
+
 module Querious
   # Index-bound compiled expression evaluated directly against `RecordBatch`es.
   abstract class PhysicalExpr
@@ -2026,6 +2032,218 @@ module Querious
       @expr.nullable? || @pattern.nullable?
     end
 
+    # Early-termination selection fast path for `FilterExec` with pushed-down `LIMIT`:
+    # evaluates only until `max_matches` logical rows satisfy the LIKE/ILIKE predicate,
+    # avoiding full-batch evaluation and `BooleanArray` allocation.
+    # Returns `nil` when the predicate cannot use a constant fast-path matcher.
+    def eval_like_indices(
+      batch : Columnar::RecordBatch,
+      max_matches : Int64,
+      pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+    ) : Columnar::SelectionVector?
+      return nil unless @const_pattern && !@fast_kind.regex_fallback?
+
+      len = batch.row_count
+      if max_matches <= 0_i64 || len == 0
+        buf = Columnar::AlignedBuffer.allocate(0, pool: pool, zero: false)
+        return Columnar::SelectionVector.new(buf, 0)
+      end
+
+      cap = Math.min(len.to_i64, max_matches).to_i32
+      if @fast_kind.match_all? && @negated
+        buf = Columnar::AlignedBuffer.allocate(0, pool: pool, zero: false)
+        return Columnar::SelectionVector.new(buf, 0)
+      end
+
+      if (col_expr = @expr.as?(PhysicalColumn)) && (raw_col = batch[col_expr.index]).is_a?(Columnar::Utf8ViewArray)
+        return scan_like_indices(raw_col, len, cap, batch.selection, pool)
+      end
+
+      val_raw = @expr.evaluate(batch, pool)
+      begin
+        val_dense = Querious.materialize_if_constant(val_raw, pool)
+        begin
+          return nil unless val_dense.is_a?(Columnar::Utf8ViewArray)
+          scan_like_indices(val_dense, len, cap, nil, pool)
+        ensure
+          val_dense.release unless val_dense.same?(val_raw)
+        end
+      ensure
+        val_raw.release
+      end
+    end
+
+    private def scan_like_indices(
+      str_col : Columnar::Utf8ViewArray,
+      len : Int32,
+      cap : Int32,
+      sel : Columnar::SelectionVector?,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::SelectionVector
+      buf = Columnar::AlignedBuffer.allocate(cap.to_i64 * sizeof(UInt32), pool: pool, zero: false)
+      out_ptr = buf.as_ptr(UInt32)
+      count = 0
+
+      needle = @fast_needle
+      nptr = needle.to_unsafe
+      nlen = needle.size
+      neg = @negated
+      has_nulls = !str_col.validity.nil? && str_col.null_count > 0
+      sel_ptr = sel ? sel.indices_ptr : Pointer(UInt32).null
+      has_sel = !sel.nil?
+
+      begin
+        case @fast_kind
+        when .match_all?
+          unless neg
+            i = 0
+            while i < len
+              phys = has_sel ? sel_ptr[i].to_i32 : i
+              unless has_nulls && str_col.null?(phys)
+                out_ptr[count] = i.to_u32
+                count += 1
+                break if count >= cap
+              end
+              i += 1
+            end
+          end
+        when .exact?
+          i = 0
+          while i < len
+            phys = has_sel ? sel_ptr[i].to_i32 : i
+            unless has_nulls && str_col.null?(phys)
+              raw = str_col.raw_bytes(phys)
+              matched = raw.size == nlen && (nlen == 0 || LibC.memcmp(raw.to_unsafe.as(Void*), nptr.as(Void*), nlen.to_u64) == 0)
+              matched = !matched if neg
+              if matched
+                out_ptr[count] = i.to_u32
+                count += 1
+                break if count >= cap
+              end
+            end
+            i += 1
+          end
+        when .starts_with?
+          i = 0
+          while i < len
+            phys = has_sel ? sel_ptr[i].to_i32 : i
+            unless has_nulls && str_col.null?(phys)
+              raw = str_col.raw_bytes(phys)
+              matched = raw.size >= nlen && (nlen == 0 || LibC.memcmp(raw.to_unsafe.as(Void*), nptr.as(Void*), nlen.to_u64) == 0)
+              matched = !matched if neg
+              if matched
+                out_ptr[count] = i.to_u32
+                count += 1
+                break if count >= cap
+              end
+            end
+            i += 1
+          end
+        when .ends_with?
+          i = 0
+          while i < len
+            phys = has_sel ? sel_ptr[i].to_i32 : i
+            unless has_nulls && str_col.null?(phys)
+              raw = str_col.raw_bytes(phys)
+              matched = raw.size >= nlen && (nlen == 0 || LibC.memcmp((raw.to_unsafe + (raw.size - nlen)).as(Void*), nptr.as(Void*), nlen.to_u64) == 0)
+              matched = !matched if neg
+              if matched
+                out_ptr[count] = i.to_u32
+                count += 1
+                break if count >= cap
+              end
+            end
+            i += 1
+          end
+        when .contains?
+          i = 0
+          while i < len
+            phys = has_sel ? sel_ptr[i].to_i32 : i
+            unless has_nulls && str_col.null?(phys)
+              raw = str_col.raw_bytes(phys)
+              matched = PhysicalLike.contains_bytes?(raw.to_unsafe, raw.size, nptr, nlen)
+              matched = !matched if neg
+              if matched
+                out_ptr[count] = i.to_u32
+                count += 1
+                break if count >= cap
+              end
+            end
+            i += 1
+          end
+        when .exact_ascii_ci?
+          i = 0
+          while i < len
+            phys = has_sel ? sel_ptr[i].to_i32 : i
+            unless has_nulls && str_col.null?(phys)
+              raw = str_col.raw_bytes(phys)
+              matched = raw.size == nlen && PhysicalLike.ascii_ci_eq?(raw.to_unsafe, nptr, nlen)
+              matched = !matched if neg
+              if matched
+                out_ptr[count] = i.to_u32
+                count += 1
+                break if count >= cap
+              end
+            end
+            i += 1
+          end
+        when .starts_with_ascii_ci?
+          i = 0
+          while i < len
+            phys = has_sel ? sel_ptr[i].to_i32 : i
+            unless has_nulls && str_col.null?(phys)
+              raw = str_col.raw_bytes(phys)
+              matched = raw.size >= nlen && PhysicalLike.ascii_ci_eq?(raw.to_unsafe, nptr, nlen)
+              matched = !matched if neg
+              if matched
+                out_ptr[count] = i.to_u32
+                count += 1
+                break if count >= cap
+              end
+            end
+            i += 1
+          end
+        when .ends_with_ascii_ci?
+          i = 0
+          while i < len
+            phys = has_sel ? sel_ptr[i].to_i32 : i
+            unless has_nulls && str_col.null?(phys)
+              raw = str_col.raw_bytes(phys)
+              matched = raw.size >= nlen && PhysicalLike.ascii_ci_eq?(raw.to_unsafe + (raw.size - nlen), nptr, nlen)
+              matched = !matched if neg
+              if matched
+                out_ptr[count] = i.to_u32
+                count += 1
+                break if count >= cap
+              end
+            end
+            i += 1
+          end
+        when .contains_ascii_ci?
+          i = 0
+          while i < len
+            phys = has_sel ? sel_ptr[i].to_i32 : i
+            unless has_nulls && str_col.null?(phys)
+              raw = str_col.raw_bytes(phys)
+              matched = PhysicalLike.contains_ascii_ci?(raw.to_unsafe, raw.size, nptr, nlen)
+              matched = !matched if neg
+              if matched
+                out_ptr[count] = i.to_u32
+                count += 1
+                break if count >= cap
+              end
+            end
+            i += 1
+          end
+        end
+
+        Columnar::SelectionVector.new(buf, count)
+      rescue ex
+        buf.release
+        raise ex
+      end
+    end
+
     def evaluate(batch : Columnar::RecordBatch, pool : Columnar::MemoryPool) : Columnar::ColumnArray
       len = batch.row_count
       val_raw = @expr.evaluate(batch, pool)
@@ -2176,22 +2394,11 @@ module Querious
           i += 1
         end
       when .contains?
-        first_byte = nlen > 0 ? nptr[0].to_i32 : 0
-        tail_ptr = nptr + 1
-        tail_len = (nlen - 1).to_u64
         i = 0
         while i < len
           unless has_nulls && str_col.null?(i)
             raw = str_col.raw_bytes(i)
-            matched = if nlen == 0
-                        true
-                      elsif raw.size < nlen
-                        false
-                      elsif nlen == 1
-                        !LibC.memchr(raw.to_unsafe.as(Void*), first_byte, raw.size.to_u64).null?
-                      else
-                        PhysicalLike.contains_bytes?(raw.to_unsafe, raw.size, first_byte, tail_ptr, tail_len, nlen)
-                      end
+            matched = PhysicalLike.contains_bytes?(raw.to_unsafe, raw.size, nptr, nlen)
             matched = !matched if neg
             val_ptr[i >> 3] |= (1_u8 << (i & 7)) if matched
           end
@@ -2248,21 +2455,36 @@ module Querious
     protected def self.contains_bytes?(
       hay : Pointer(UInt8),
       hlen : Int32,
-      first_byte : Int32,
-      tail_ptr : Pointer(UInt8),
-      tail_len : UInt64,
+      nptr : Pointer(UInt8),
       nlen : Int32,
     ) : Bool
-      limit = hlen - nlen + 1
-      pos = 0
-      while pos < limit
-        hit = LibC.memchr((hay + pos).as(Void*), first_byte, (limit - pos).to_u64)
-        return false if hit.null?
-        hit_u8 = hit.as(Pointer(UInt8))
-        return true if LibC.memcmp((hit_u8 + 1).as(Void*), tail_ptr.as(Void*), tail_len) == 0
-        pos = (hit_u8 - hay).to_i32 + 1
+      return true if nlen == 0
+      return false if hlen < nlen
+      return !LibC.memchr(hay.as(Void*), nptr[0].to_i32, hlen.to_u64).null? if nlen == 1
+      if hlen == nlen
+        return hay[0] == nptr[0] && hay[nlen - 1] == nptr[nlen - 1] &&
+          (nlen <= 2 || LibC.memcmp((hay + 1).as(Void*), (nptr + 1).as(Void*), (nlen - 2).to_u64) == 0)
       end
-      false
+      {% if flag?(:darwin) || flag?(:linux) %}
+        !LibC.memmem(hay.as(Void*), LibC::SizeT.new(hlen), nptr.as(Void*), LibC::SizeT.new(nlen)).null?
+      {% else %}
+        first_byte = nptr[0].to_i32
+        last_byte = nptr[nlen - 1]
+        tail_ptr = nptr + 1
+        tail_len = (nlen - 1).to_u64
+        limit = hlen - nlen + 1
+        pos = 0
+        while pos < limit
+          hit = LibC.memchr((hay + pos).as(Void*), first_byte, (limit - pos).to_u64)
+          return false if hit.null?
+          hit_u8 = hit.as(Pointer(UInt8))
+          if hit_u8[nlen - 1] == last_byte && (nlen <= 2 || LibC.memcmp((hit_u8 + 1).as(Void*), tail_ptr.as(Void*), tail_len - 1) == 0)
+            return true
+          end
+          pos = (hit_u8 - hay).to_i32 + 1
+        end
+        false
+      {% end %}
     end
 
     @[AlwaysInline]
@@ -2285,11 +2507,15 @@ module Querious
       return true if nlen == 0
       return false if hlen < nlen
       first = lower_needle[0]
+      last = lower_needle[nlen - 1]
       limit = hlen - nlen + 1
       i = 0
       while i < limit
         if ascii_lower(hay[i]) == first
-          return true if nlen == 1 || ascii_ci_eq?(hay + i + 1, lower_needle + 1, nlen - 1)
+          return true if nlen == 1
+          if ascii_lower(hay[i + nlen - 1]) == last
+            return true if nlen == 2 || ascii_ci_eq?(hay + i + 1, lower_needle + 1, nlen - 2)
+          end
         end
         i += 1
       end

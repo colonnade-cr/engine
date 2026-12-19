@@ -22,6 +22,7 @@ require "../io/csv"
 require "../io/ipc"
 require "../sql/planner"
 require "./dataframe"
+require "./sql_param_cache"
 
 module Querious
   # Translates an optimized `LogicalPlan` into an executable `ExecutionPlan`.
@@ -319,6 +320,8 @@ module Querious
     @mutex = Mutex.new
     @sql_plan_cache_mutex = Mutex.new
     @sql_plan_cache = Hash({String, SQL::SqlDialect}, LogicalPlan).new
+    @param_plan_cache = Hash({String, SQL::SqlDialect}, SQLPlanParamCache::CachedParamPlan).new
+    @param_plan_cache_hits = Atomic(Int64).new(0_i64)
     @dialect : SQL::SqlDialect
     @config : SessionConfig
     @catalogs : Hash(String, CatalogProvider)
@@ -405,7 +408,18 @@ module Querious
     end
 
     def clear_sql_plan_cache : Nil
-      @sql_plan_cache_mutex.synchronize { @sql_plan_cache.clear }
+      @sql_plan_cache_mutex.synchronize do
+        @sql_plan_cache.clear
+        @param_plan_cache.clear
+      end
+    end
+
+    def param_plan_cache_hits : Int64
+      @param_plan_cache_hits.get
+    end
+
+    def param_plan_cache_size : Int32
+      @sql_plan_cache_mutex.synchronize { @param_plan_cache.size }
     end
 
     def config=(value : SessionConfig) : SessionConfig
@@ -760,8 +774,9 @@ module Querious
       @physical_optimizer.optimize(raw_phys, cfg)
     end
 
-    # Parses, plans, optimizes (with bounded SQL-to-optimized-`LogicalPlan` caching
-    # for pure read-only `SELECT` queries without volatile UDFs), and streams results.
+    # Parses, plans, optimizes (with two-tier bounded SQL-to-optimized-`LogicalPlan`
+    # caching: tier-1 exact SQL match, tier-2 literal-normalized parameterized rebind
+    # for simple read-only `SELECT` queries), and streams results.
     # Underlying `TableProvider`s are still snapshotted fresh on every execution.
     def execute_sql_stream(
       query : String,
@@ -770,14 +785,36 @@ module Querious
     ) : RecordBatchStream
       key = {query, dialect}
       opt_plan = @sql_plan_cache_mutex.synchronize { @sql_plan_cache[key]? }
+      normalized : SQLPlanParamCache::NormalizedQuery? = nil
+
+      unless opt_plan
+        if norm = SQLPlanParamCache.normalize(query)
+          normalized = norm
+          cached = @sql_plan_cache_mutex.synchronize { @param_plan_cache[{norm.normalized_sql, dialect}]? }
+          if cached && (rebound = SQLPlanParamCache.rebind(cached, norm.params))
+            @param_plan_cache_hits.add(1_i64)
+            opt_plan = rebound
+          end
+        end
+      end
+
       unless opt_plan
         stmt = SQL::Parser.parse(query, dialect)
         raw_plan = SQL::SqlToRel.new(self).plan_statement(stmt)
         opt_plan = optimize(raw_plan)
         if stmt.is_a?(SQL::QueryStatement)
+          tmpl = if norm = normalized
+                   SQLPlanParamCache.build_template(opt_plan, norm.params)
+                 else
+                   nil
+                 end
           @sql_plan_cache_mutex.synchronize do
             @sql_plan_cache.clear if @sql_plan_cache.size >= 256
             @sql_plan_cache[key] = opt_plan
+            if tmpl && (norm = normalized)
+              @param_plan_cache.clear if @param_plan_cache.size >= SQLPlanParamCache::MAX_ENTRIES
+              @param_plan_cache[{norm.normalized_sql, dialect}] = tmpl
+            end
           end
         end
       end

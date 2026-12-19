@@ -38,6 +38,7 @@ module Querious
         PhysicalOptimizerRules::EliminateIdentityProjection.new,
         PhysicalOptimizerRules::AggregateStatistics.new,
         PhysicalOptimizerRules::PushLimitIntoSort.new,
+        PhysicalOptimizerRules::PushLimitIntoFilter.new,
         PhysicalOptimizerRules::OptimizeJoinBuildSide.new,
         PhysicalOptimizerRules::CombinePartialFinalAggregate.new,
         PhysicalOptimizerRules::EnforceDistribution.new,
@@ -199,6 +200,63 @@ module Querious
         end
 
         current
+      end
+    end
+
+    # 1a2b. Propagates `LimitExec(skip == 0, fetch: k)` down into an underlying
+    #       `FilterExec` (directly or through 1:1 `ProjectionExec`s) so `FilterExec`
+    #       can stop scanning mid-batch as soon as `k` matching rows are found.
+    #       Keeps the enclosing `LimitExec` intact for multi-partition safety.
+    struct PushLimitIntoFilter
+      include PhysicalOptimizerRule
+
+      def name : String
+        "push_limit_into_filter"
+      end
+
+      def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
+        rewrite(plan)
+      end
+
+      private def rewrite(node : ExecutionPlan) : ExecutionPlan
+        kids = node.children
+        current = if kids.empty?
+                    node
+                  else
+                    changed = false
+                    new_kids = Array(ExecutionPlan).new(kids.size)
+                    kids.each do |c|
+                      opt_c = rewrite(c)
+                      changed = true unless opt_c.same?(c)
+                      new_kids << opt_c
+                    end
+                    changed ? node.with_new_children(new_kids) : node
+                  end
+
+        if current.is_a?(Physical::LimitExec) && current.skip == 0_i64 && (fetch = current.fetch)
+          pushed = push_into_filter(current.input, fetch)
+          return current.with_new_children([pushed]) unless pushed.same?(current.input)
+        end
+
+        current
+      end
+
+      private def push_into_filter(node : ExecutionPlan, fetch : Int64) : ExecutionPlan
+        case node
+        when Physical::FilterExec
+          eff_fetch = if existing = node.fetch
+                        Math.min(existing, fetch)
+                      else
+                        fetch
+                      end
+          return node if node.fetch == eff_fetch
+          Physical::FilterExec.new(node.input, node.predicate, node.compact_threshold, eff_fetch)
+        when Physical::ProjectionExec
+          inner = push_into_filter(node.input, fetch)
+          inner.same?(node.input) ? node : node.with_new_children([inner])
+        else
+          node
+        end
       end
     end
 

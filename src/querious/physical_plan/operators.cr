@@ -11,11 +11,13 @@ module Querious
       getter input : ExecutionPlan
       getter predicate : PhysicalExpr
       getter compact_threshold : Float64
+      getter fetch : Int64?
 
       def initialize(
         @input : ExecutionPlan,
         @predicate : PhysicalExpr,
         @compact_threshold : Float64 = 0.25,
+        @fetch : Int64? = nil,
       )
       end
 
@@ -128,7 +130,7 @@ module Querious
       end
 
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
-        FilterExec.new(children[0], @predicate, @compact_threshold)
+        FilterExec.new(children[0], @predicate, @compact_threshold, @fetch)
       end
 
       def children : Array(ExecutionPlan)
@@ -140,12 +142,14 @@ module Querious
           @input.execute(partition, context),
           @predicate,
           context.memory_pool,
-          @compact_threshold
+          @compact_threshold,
+          @fetch
         )
       end
 
       def describe(io : IO, indent : Int32 = 0) : Nil
-        write_line(io, indent, "FilterExec: #{@predicate}")
+        suffix = @fetch ? " fetch=#{@fetch}" : ""
+        write_line(io, indent, "FilterExec: #{@predicate}#{suffix}")
         @input.describe(io, indent + 1)
       end
 
@@ -154,8 +158,11 @@ module Querious
         @predicate : PhysicalExpr
         @pool : Columnar::MemoryPool
         @compact_threshold : Float64
+        @fetch : Int64?
+        @emitted = 0_i64
+        @done = false
 
-        def initialize(@input, @predicate, @pool, @compact_threshold)
+        def initialize(@input, @predicate, @pool, @compact_threshold, @fetch = nil)
         end
 
         def schema : Columnar::Schema
@@ -163,42 +170,95 @@ module Querious
         end
 
         def next_message : StreamMessage
+          return EndOfStream.new if @done
+          if (f = @fetch) && @emitted >= f
+            @done = true
+            @input.close
+            return EndOfStream.new
+          end
+
           loop do
             msg = @input.next_message
-            return msg unless msg.is_a?(Columnar::RecordBatch)
-
-            batch = msg
-            begin
-              mask_arr = @predicate.evaluate(batch, @pool)
-              begin
-                dense_mask = Querious.materialize_if_constant(mask_arr, @pool)
-                begin
-                  filtered = Columnar::Kernels.filter_batch(
-                    batch,
-                    dense_mask.as(Columnar::BooleanArray),
-                    @pool,
-                    compact_threshold: @compact_threshold
-                  )
-                ensure
-                  dense_mask.release unless dense_mask.same?(mask_arr)
-                end
-              ensure
-                mask_arr.release
-              end
-            ensure
-              batch.release
+            unless msg.is_a?(Columnar::RecordBatch)
+              @done = true if msg.is_a?(EndOfStream)
+              return msg
             end
 
-            if filtered.empty?
-              filtered.release
+            batch = msg
+            remaining = @fetch.try { |f| f - @emitted }
+            filtered : Columnar::RecordBatch? = nil
+
+            if remaining && @predicate.is_a?(PhysicalLike)
+              if sel = @predicate.as(PhysicalLike).eval_like_indices(batch, remaining, @pool)
+                begin
+                  if sel.empty?
+                    next
+                  end
+                  attached = batch.with_selection(sel, @pool)
+                  filtered = if attached.selection.try(&.selectivity(attached.physical_row_count)).try { |s| s < @compact_threshold }
+                               begin
+                                 Columnar::Kernels.compact(attached, @pool)
+                               ensure
+                                 attached.release
+                               end
+                             else
+                               attached
+                             end
+                ensure
+                  sel.release
+                  batch.release
+                end
+              end
+            end
+
+            unless filtered
+              begin
+                mask_arr = @predicate.evaluate(batch, @pool)
+                begin
+                  dense_mask = Querious.materialize_if_constant(mask_arr, @pool)
+                  begin
+                    filtered = Columnar::Kernels.filter_batch(
+                      batch,
+                      dense_mask.as(Columnar::BooleanArray),
+                      @pool,
+                      compact_threshold: @compact_threshold
+                    )
+                  ensure
+                    dense_mask.release unless dense_mask.same?(mask_arr)
+                  end
+                ensure
+                  mask_arr.release
+                end
+              ensure
+                batch.release
+              end
+            end
+
+            out_batch = filtered.not_nil!
+            if out_batch.empty?
+              out_batch.release
               next
             end
 
-            return filtered
+            if rem = remaining
+              if out_batch.row_count.to_i64 > rem
+                sliced = out_batch.slice(0, rem.to_i32)
+                out_batch.release
+                out_batch = sliced
+              end
+              @emitted += out_batch.row_count.to_i64
+              if @emitted >= @fetch.not_nil!
+                @done = true
+                @input.close
+              end
+            end
+
+            return out_batch
           end
         end
 
         def close : Nil
+          @done = true
           @input.close
         end
       end

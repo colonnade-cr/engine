@@ -204,6 +204,42 @@ module Querious
         (r != 0 && (r < 0) != (b < 0)) ? q - 1 : q
       end
 
+      # Decodes grouped keys from `FlatGroupTable`, preserving `DictionaryArray`
+      # output types when any group key column has a dictionary schema type.
+      protected def self.decode_group_keys(
+        tbl : Columnar::FlatGroupTable,
+        group_types : Array(Columnar::DataType),
+        pool : Columnar::MemoryPool,
+      ) : Array(Columnar::ColumnArray)
+        has_dict = group_types.any?(&.kind.dictionary?)
+        return tbl.decode_keys(group_types, pool) unless has_dict
+
+        raw_types = group_types.map { |dt| dt.kind.dictionary? ? dt.dict_value_type : dt }
+        decoded = tbl.decode_keys(raw_types, pool)
+        begin
+          group_types.each_with_index do |dt, i|
+            next unless dt.kind.dictionary?
+            val_col = decoded[i]
+            n = val_col.length
+            keys_buf = Columnar::AlignedBuffer.allocate(n.to_i64 * sizeof(Int32), pool: pool, zero: false)
+            keys_ptr = keys_buf.as_ptr(Int32)
+            n.times { |k| keys_ptr[k] = k }
+            keys_arr = Columnar::Int32Array.new(keys_buf, n, nil)
+            validity = begin
+              val_col.validity.try(&.retain)
+            rescue ex
+              keys_arr.release
+              raise ex
+            end
+            decoded[i] = Columnar::DictionaryArray.new(keys_arr, val_col, validity, dt)
+          end
+          decoded
+        rescue ex
+          decoded.each(&.release)
+          raise ex
+        end
+      end
+
       # ------------------------------------------------------------------
       # Bounded Hash Aggregation Stream
       # ------------------------------------------------------------------
@@ -241,6 +277,9 @@ module Querious
         @group_ids_cap : Int32 = 0
         @group_cols_scratch = [] of Columnar::ColumnArray
         @group_cols_owned = [] of Bool
+        @cached_dict_values : Columnar::ColumnArray? = nil
+        @dict_code_to_gid = [] of Int32
+        @dict_null_gid : Int32 = -1
         @finished = false
         @closed = false
 
@@ -359,7 +398,7 @@ module Querious
             cols = [] of Columnar::ColumnArray
             begin
               if tbl = @table
-                cols.concat(tbl.decode_keys(@group_types, @pool))
+                cols.concat(HashAggregateExec.decode_group_keys(tbl, @group_types, @pool))
               end
               @accumulators.each { |acc| cols.concat(acc.state(total_groups, @pool)) }
               batch = Columnar::RecordBatch.new(s_schema, cols, total_groups, nil)
@@ -461,7 +500,7 @@ module Querious
           s_schema = ensure_spill_schema
           cols = [] of Columnar::ColumnArray
           begin
-            group_cols = tbl.decode_keys(@group_types, @pool)
+            group_cols = HashAggregateExec.decode_group_keys(tbl, @group_types, @pool)
             cols.concat(group_cols)
             @accumulators.each do |acc|
               cols.concat(acc.state(total_groups, @pool))
@@ -578,7 +617,7 @@ module Querious
 
                 cols = [] of Columnar::ColumnArray
                 begin
-                  cols.concat(tbl.decode_keys(@group_types, @pool))
+                  cols.concat(HashAggregateExec.decode_group_keys(tbl, @group_types, @pool))
                   accs.each do |acc|
                     if @mode.partial?
                       cols.concat(acc.state(total_groups, @pool))
@@ -675,60 +714,67 @@ module Querious
 
           total_groups = 1
           if tbl = @table
-            group_cols = @group_cols_scratch
-            group_owned = @group_cols_owned
-            group_cols.clear
-            group_owned.clear
-            begin
-              @group_exprs.each do |ge|
-                if no_sel && ge.is_a?(PhysicalColumn)
-                  raw = batch[ge.index]
-                  if raw.is_a?(Columnar::ConstantArray)
-                    group_cols << Querious.materialize_if_constant(raw, @pool)
-                    group_owned << true
-                  else
-                    group_cols << raw
-                    group_owned << false
-                  end
-                else
-                  raw = ge.evaluate(batch, @pool)
-                  if raw.is_a?(Columnar::ConstantArray)
-                    begin
-                      group_cols << Querious.materialize_if_constant(raw, @pool)
-                    ensure
-                      raw.release
-                    end
-                  else
-                    group_cols << raw
-                  end
-                  group_owned << true
-                end
-              end
-
-              if group_cols.size == 1 && assign_single_group_ids(group_cols[0], row_count, tbl, gids_ptr)
-                # Handled via zero-allocation single-key fast path
-              elsif group_cols.size == 2 && assign_pair_group_ids(group_cols[0], group_cols[1], row_count, tbl, gids_ptr)
-                # Handled via zero-allocation two-key fast path
-              else
-                encoded = Columnar::RowEncoder.encode(group_cols, row_count, @pool)
-                begin
-                  row_count.times do |r|
-                    ptr = encoded.row_ptr(r)
-                    len = encoded.row_len(r)
-                    h = Columnar::RowEncoder.hash_bytes(ptr, len)
-                    gid, _ = tbl.find_or_insert(ptr, len, h)
-                    gids_ptr[r] = gid
-                  end
-                ensure
-                  encoded.release
-                end
-              end
-            ensure
-              group_cols.each_with_index do |c, ci|
-                c.release if group_owned[ci]
-              end
+            if @group_exprs.size == 1 &&
+               (ge0 = @group_exprs[0]).is_a?(PhysicalColumn) &&
+               (raw_dict = batch[ge0.index]).is_a?(Columnar::DictionaryArray) &&
+               assign_single_dict_groups(raw_dict, row_count, tbl, gids_ptr, batch.selection)
+              # Handled via dictionary-preserving direct code -> group_id fast path
+            else
+              group_cols = @group_cols_scratch
+              group_owned = @group_cols_owned
               group_cols.clear
               group_owned.clear
+              begin
+                @group_exprs.each do |ge|
+                  if no_sel && ge.is_a?(PhysicalColumn)
+                    raw = batch[ge.index]
+                    if raw.is_a?(Columnar::ConstantArray)
+                      group_cols << Querious.materialize_if_constant(raw, @pool)
+                      group_owned << true
+                    else
+                      group_cols << raw
+                      group_owned << false
+                    end
+                  else
+                    raw = ge.evaluate(batch, @pool)
+                    if raw.is_a?(Columnar::ConstantArray)
+                      begin
+                        group_cols << Querious.materialize_if_constant(raw, @pool)
+                      ensure
+                        raw.release
+                      end
+                    else
+                      group_cols << raw
+                    end
+                    group_owned << true
+                  end
+                end
+
+                if group_cols.size == 1 && assign_single_group_ids(group_cols[0], row_count, tbl, gids_ptr)
+                  # Handled via zero-allocation single-key fast path
+                elsif group_cols.size == 2 && assign_pair_group_ids(group_cols[0], group_cols[1], row_count, tbl, gids_ptr)
+                  # Handled via zero-allocation two-key fast path
+                else
+                  encoded = Columnar::RowEncoder.encode(group_cols, row_count, @pool)
+                  begin
+                    row_count.times do |r|
+                      ptr = encoded.row_ptr(r)
+                      len = encoded.row_len(r)
+                      h = Columnar::RowEncoder.hash_bytes(ptr, len)
+                      gid, _ = tbl.find_or_insert(ptr, len, h)
+                      gids_ptr[r] = gid
+                    end
+                  ensure
+                    encoded.release
+                  end
+                end
+              ensure
+                group_cols.each_with_index do |c, ci|
+                  c.release if group_owned[ci]
+                end
+                group_cols.clear
+                group_owned.clear
+              end
             end
             total_groups = tbl.group_count
             check_max_groups!(total_groups)
@@ -893,6 +939,8 @@ module Querious
           gids_ptr : Pointer(Int32),
         ) : Bool
           case col
+          when Columnar::DictionaryArray
+            assign_single_dict_groups(col, row_count, tbl, gids_ptr, nil)
           when Columnar::Utf8ViewArray
             assign_single_utf8_groups(col, row_count, tbl, gids_ptr)
             true
@@ -911,6 +959,180 @@ module Querious
           else
             false
           end
+        end
+
+        private def same_dictionary?(cached : Columnar::ColumnArray?, incoming : Columnar::ColumnArray) : Bool
+          return false unless cached
+          return true if cached.same?(incoming)
+          return false unless cached.length == incoming.length && cached.null_count == incoming.null_count
+          case cached
+          when Columnar::Utf8ViewArray
+            incoming.is_a?(Columnar::Utf8ViewArray) && cached.views_ptr == incoming.views_ptr
+          when Columnar::Int64Array
+            incoming.is_a?(Columnar::Int64Array) && cached.values_ptr == incoming.values_ptr
+          when Columnar::UInt64Array
+            incoming.is_a?(Columnar::UInt64Array) && cached.values_ptr == incoming.values_ptr
+          when Columnar::Int32Array
+            incoming.is_a?(Columnar::Int32Array) && cached.values_ptr == incoming.values_ptr
+          when Columnar::UInt32Array
+            incoming.is_a?(Columnar::UInt32Array) && cached.values_ptr == incoming.values_ptr
+          else
+            false
+          end
+        end
+
+        # Dictionary-preserving single-key aggregation: maps each `Int32` dictionary code
+        # directly to a `FlatGroupTable` group_id via an L1-resident `Array(Int32)` lookup
+        # table, inserting into `tbl` at most once per unique dictionary entry.
+        private def assign_single_dict_groups(
+          dict : Columnar::DictionaryArray,
+          row_count : Int32,
+          tbl : Columnar::FlatGroupTable,
+          gids_ptr : Pointer(Int32),
+          sel : Columnar::SelectionVector? = nil,
+        ) : Bool
+          vals = dict.values
+          unless vals.is_a?(Columnar::Utf8ViewArray) ||
+                 vals.is_a?(Columnar::Int64Array) ||
+                 vals.is_a?(Columnar::UInt64Array) ||
+                 vals.is_a?(Columnar::Int32Array) ||
+                 vals.is_a?(Columnar::UInt32Array)
+            return false
+          end
+
+          dict_size = dict.dictionary_size
+          return false if dict_size > 65_536 && dict_size > row_count * 4
+
+          unless same_dictionary?(@cached_dict_values, vals)
+            @cached_dict_values.try(&.release)
+            @cached_dict_values = dict_size <= 65_536 ? vals.retain : nil
+            if @dict_code_to_gid.size < dict_size
+              @dict_code_to_gid = Array(Int32).new(dict_size, -1)
+            elsif dict_size > 0
+              Intrinsics.memset(@dict_code_to_gid.to_unsafe.as(Void*), 0xFF_u8, (dict_size.to_i64 * sizeof(Int32)).to_u64, false)
+            end
+          end
+
+          c2g = @dict_code_to_gid.to_unsafe
+          keys_ptr = dict.keys.values_ptr
+          has_nulls = dict.null_count > 0
+          dict_size_u = dict_size.to_u32
+
+          if sel
+            sel_ptr = sel.indices_ptr
+            if has_nulls
+              r = 0
+              while r < row_count
+                phys = sel_ptr[r].to_i32
+                if dict.null?(phys)
+                  gid = @dict_null_gid
+                  gid = resolve_dict_null(tbl) if gid < 0
+                  gids_ptr[r] = gid
+                else
+                  code = keys_ptr[phys]
+                  raise IndexOutOfBoundsError.new("Dictionary code #{code} out of range 0...#{dict_size}") if code.to_u32! >= dict_size_u
+                  gid = c2g[code]
+                  gid = resolve_dict_code(vals, code, tbl, c2g) if gid < 0
+                  gids_ptr[r] = gid
+                end
+                r += 1
+              end
+            else
+              r = 0
+              while r < row_count
+                phys = sel_ptr[r].to_i32
+                code = keys_ptr[phys]
+                raise IndexOutOfBoundsError.new("Dictionary code #{code} out of range 0...#{dict_size}") if code.to_u32! >= dict_size_u
+                gid = c2g[code]
+                gid = resolve_dict_code(vals, code, tbl, c2g) if gid < 0
+                gids_ptr[r] = gid
+                r += 1
+              end
+            end
+          elsif has_nulls
+            r = 0
+            while r < row_count
+              if dict.null?(r)
+                gid = @dict_null_gid
+                gid = resolve_dict_null(tbl) if gid < 0
+                gids_ptr[r] = gid
+              else
+                code = keys_ptr[r]
+                raise IndexOutOfBoundsError.new("Dictionary code #{code} out of range 0...#{dict_size}") if code.to_u32! >= dict_size_u
+                gid = c2g[code]
+                gid = resolve_dict_code(vals, code, tbl, c2g) if gid < 0
+                gids_ptr[r] = gid
+              end
+              r += 1
+            end
+          else
+            r = 0
+            while r < row_count
+              code = keys_ptr[r]
+              raise IndexOutOfBoundsError.new("Dictionary code #{code} out of range 0...#{dict_size}") if code.to_u32! >= dict_size_u
+              gid = c2g[code]
+              gid = resolve_dict_code(vals, code, tbl, c2g) if gid < 0
+              gids_ptr[r] = gid
+              r += 1
+            end
+          end
+
+          true
+        end
+
+        @[NoInline]
+        private def resolve_dict_null(tbl : Columnar::FlatGroupTable) : Int32
+          null_byte = 0_u8
+          null_hash = Columnar::RowEncoder.hash_bytes(pointerof(null_byte), 1)
+          gid, _ = tbl.find_or_insert(pointerof(null_byte), 1, null_hash)
+          @dict_null_gid = gid
+          gid
+        end
+
+        @[NoInline]
+        private def resolve_dict_code(
+          vals : Columnar::ColumnArray,
+          code : Int32,
+          tbl : Columnar::FlatGroupTable,
+          c2g : Pointer(Int32),
+        ) : Int32
+          if vals.null?(code)
+            gid = @dict_null_gid
+            gid = resolve_dict_null(tbl) if gid < 0
+            c2g[code] = gid
+            return gid
+          end
+
+          gid = case vals
+                when Columnar::Utf8ViewArray
+                  raw = vals.raw_bytes(code)
+                  h = Columnar::RowEncoder.hash_utf8_key(raw.to_unsafe, raw.size)
+                  g, _ = tbl.find_or_insert_utf8(raw.to_unsafe, raw.size, h)
+                  g
+                when Columnar::Int64Array
+                  insert_dict_prim_key(vals.raw_value(code), tbl)
+                when Columnar::UInt64Array
+                  insert_dict_prim_key(vals.raw_value(code), tbl)
+                when Columnar::Int32Array
+                  insert_dict_prim_key(vals.raw_value(code), tbl)
+                when Columnar::UInt32Array
+                  insert_dict_prim_key(vals.raw_value(code), tbl)
+                else
+                  raise UnsupportedError.new("Unsupported dictionary value type #{vals.class}")
+                end
+          c2g[code] = gid
+          gid
+        end
+
+        private def insert_dict_prim_key(val : T, tbl : Columnar::FlatGroupTable) : Int32 forall T
+          stack = uninitialized StaticArray(UInt8, 16)
+          sptr = stack.to_unsafe
+          key_len = 1 + sizeof(T)
+          sptr[0] = 1_u8
+          (sptr + 1).as(Pointer(T)).value = val
+          h = Columnar::RowEncoder.hash_bytes(sptr, key_len)
+          gid, _ = tbl.find_or_insert(sptr, key_len, h)
+          gid
         end
 
         private def assign_single_prim_groups(
@@ -1199,7 +1421,7 @@ module Querious
             cols = [] of Columnar::ColumnArray
             begin
               if tbl = @table
-                cols.concat(tbl.decode_keys(@group_types, @pool))
+                cols.concat(HashAggregateExec.decode_group_keys(tbl, @group_types, @pool))
               end
               @accumulators.each do |acc|
                 if @mode.partial?
@@ -1228,6 +1450,10 @@ module Querious
           @group_ids_buf.try(&.release)
           @group_ids_buf = nil
           @group_ids_cap = 0
+          @cached_dict_values.try(&.release)
+          @cached_dict_values = nil
+          @dict_code_to_gid.clear
+          @dict_null_gid = -1
         end
       end
 
@@ -1624,7 +1850,7 @@ module Querious
                 cols << filled_ts_array(state.window_start, groups)
                 cols << filled_ts_array(state.window_end, groups)
                 if tbl = state.table
-                  cols.concat(tbl.decode_keys(@group_types, @pool))
+                  cols.concat(HashAggregateExec.decode_group_keys(tbl, @group_types, @pool))
                 end
                 state.accumulators.each do |acc|
                   cols << acc.evaluate(groups, @pool)

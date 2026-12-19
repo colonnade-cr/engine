@@ -147,6 +147,112 @@ module Querious
         @right.describe(io, indent + 1)
       end
 
+      # Direct-indexed O(1) join table for single integer equi-join keys whose
+      # build-side value span `(max_key - min_key) <= 65_536`.
+      # Replaces hashing + open-addressed probing with a single bounds check and
+      # direct array load (`head[key - min_key]`), chaining duplicate build rows
+      # through `next_row` in ascending build-row order.
+      private class DenseIntJoinIndex
+        MAX_SPAN = 65_536_u64
+
+        getter min_key : UInt64
+        getter span : UInt64
+        getter head : Array(Int32)
+        getter next_row : Array(Int32)
+        getter? unique_keys : Bool
+
+        def initialize(
+          @min_key : UInt64,
+          @span : UInt64,
+          @head : Array(Int32),
+          @next_row : Array(Int32),
+          @unique_keys : Bool,
+        )
+        end
+
+        @[AlwaysInline]
+        def self.to_u64_key(v : Int64) : UInt64
+          v.to_u64!
+        end
+
+        @[AlwaysInline]
+        def self.to_u64_key(v : Int32) : UInt64
+          v.to_i64.to_u64!
+        end
+
+        @[AlwaysInline]
+        def self.to_u64_key(v : UInt64) : UInt64
+          v
+        end
+
+        @[AlwaysInline]
+        def self.to_u64_key(v : UInt32) : UInt64
+          v.to_u64
+        end
+
+        def self.try_build(col : Columnar::ColumnArray, row_count : Int32) : DenseIntJoinIndex?
+          return nil if row_count <= 0
+          case col
+          when Columnar::Int64Array  then try_build_typed(col, row_count)
+          when Columnar::Int32Array  then try_build_typed(col, row_count)
+          when Columnar::UInt64Array then try_build_typed(col, row_count)
+          when Columnar::UInt32Array then try_build_typed(col, row_count)
+          else                            nil
+          end
+        end
+
+        private def self.try_build_typed(col : Columnar::PrimitiveArray(T), row_count : Int32) : DenseIntJoinIndex? forall T
+          ptr = col.values_ptr
+          has_nulls = col.null_count > 0
+          has_any = false
+          min_v = uninitialized T
+          max_v = uninitialized T
+
+          r = 0
+          while r < row_count
+            unless has_nulls && col.null?(r)
+              v = ptr[r]
+              if has_any
+                min_v = v if v < min_v
+                max_v = v if v > max_v
+              else
+                min_v = v
+                max_v = v
+                has_any = true
+              end
+            end
+            r += 1
+          end
+          return nil unless has_any
+
+          min_u = to_u64_key(min_v)
+          max_u = to_u64_key(max_v)
+          span = max_u &- min_u
+          return nil if span > MAX_SPAN
+
+          head = Array(Int32).new((span + 1).to_i32, -1)
+          next_row = Array(Int32).new(row_count, -1)
+          head_ptr = head.to_unsafe
+          next_ptr = next_row.to_unsafe
+          unique = true
+
+          # Insert in reverse order so linked chains iterate build rows in ascending order.
+          r = row_count - 1
+          while r >= 0
+            unless has_nulls && col.null?(r)
+              slot = (to_u64_key(ptr[r]) &- min_u).to_i32
+              prev = head_ptr[slot]
+              unique = false if prev >= 0
+              next_ptr[r] = prev
+              head_ptr[slot] = r
+            end
+            r -= 1
+          end
+
+          new(min_u, span, head, next_row, unique)
+        end
+      end
+
       # Coordinates a single-partition build side shared safely across `P > 1`
       # probe partitions. Executes `build_plan.execute(0, context)` exactly ONCE
       # under `@build_mutex`, exposes the read-only hash table & retained build
@@ -155,6 +261,7 @@ module Querious
       private class SharedBuildCoordinator
         getter build_batch : Columnar::RecordBatch? = nil
         getter table : Columnar::FlatGroupTable? = nil
+        getter dense_index : DenseIntJoinIndex? = nil
         getter build_rows_by_group = [] of Array(Int32)
         getter single_build_rows = [] of UInt32
         getter? unique_build_keys = true
@@ -347,14 +454,24 @@ module Querious
 
         private def build_index_from_batch!(dense : Columnar::RecordBatch) : Nil
           @build_batch = dense
+          if !@build_left && (@join_type.right? || @join_type.full?)
+            @right_matched = Array(Bool).new(dense.row_count, false)
+          end
+
+          if @single_raw_key && (dense_idx = DenseIntJoinIndex.try_build(dense[@build_keys[0]], dense.row_count))
+            meta_bytes = ((dense_idx.span + 1).to_i64 + dense.row_count.to_i64) * sizeof(Int32)
+            @reservation.grow(meta_bytes) if meta_bytes > 0
+            @dense_index = dense_idx
+            @unique_build_keys = dense_idx.unique_keys?
+            @table = nil
+            return
+          end
+
           meta_bytes = dense.row_count.to_i64 * 16_i64
           @reservation.grow(meta_bytes) if meta_bytes > 0
 
           tbl = Columnar::FlatGroupTable.new(Math.max(64, dense.row_count * 2), pool: @pool)
           @table = tbl
-          if !@build_left && (@join_type.right? || @join_type.full?)
-            @right_matched = Array(Bool).new(dense.row_count, false)
-          end
 
           if @single_raw_key
             build_single_raw(dense[@build_keys[0]], dense.row_count, tbl)
@@ -421,6 +538,7 @@ module Querious
           @build_batch = nil
           @table.try(&.release)
           @table = nil
+          @dense_index = nil
           @build_rows_by_group.clear
           @single_build_rows.clear
           @unique_build_keys = true
@@ -471,6 +589,7 @@ module Querious
         @closed = Atomic(Bool).new(false)
         @build_batch : Columnar::RecordBatch? = nil
         @table : Columnar::FlatGroupTable? = nil
+        @dense_index : DenseIntJoinIndex? = nil
         @build_rows_by_group = [] of Array(Int32)
         @single_build_rows = [] of UInt32
         @unique_build_keys = true
@@ -651,6 +770,7 @@ module Querious
             unless @spilled_mode
               @build_batch = nil
               @table = nil
+              @dense_index = nil
             end
             coord.finish_partition(emit_unmatched) do |bb, rm|
               emit_unmatched_right_from(bb, rm)
@@ -678,6 +798,7 @@ module Querious
             else
               @build_batch = coord.build_batch
               @table = coord.table
+              @dense_index = coord.dense_index
               @build_rows_by_group = coord.build_rows_by_group
               @single_build_rows = coord.single_build_rows
               @unique_build_keys = coord.unique_build_keys?
@@ -753,15 +874,25 @@ module Querious
         private def build_index_from_batch!(dense : Columnar::RecordBatch) : Nil
           bkeys = build_keys
           @build_batch = dense
+          if !@build_left && (@join_type.right? || @join_type.full?)
+            @right_matched = Array(Bool).new(dense.row_count, false)
+          end
+
+          if @single_raw_key && (dense_idx = DenseIntJoinIndex.try_build(dense[bkeys[0]], dense.row_count))
+            meta_bytes = ((dense_idx.span + 1).to_i64 + dense.row_count.to_i64) * sizeof(Int32)
+            @reservation.grow(meta_bytes) if meta_bytes > 0
+            @dense_index = dense_idx
+            @unique_build_keys = dense_idx.unique_keys?
+            @table = nil
+            return
+          end
+
           # Reserve estimated hash table metadata overhead against MemoryPool
           meta_bytes = dense.row_count.to_i64 * 16_i64
           @reservation.grow(meta_bytes) if meta_bytes > 0
 
           tbl = Columnar::FlatGroupTable.new(Math.max(64, dense.row_count * 2), pool: @pool)
           @table = tbl
-          if !@build_left && (@join_type.right? || @join_type.full?)
-            @right_matched = Array(Bool).new(dense.row_count, false)
-          end
 
           if @single_raw_key
             build_single_raw(dense[bkeys[0]], dense.row_count, tbl)
@@ -938,6 +1069,24 @@ module Querious
             row_count = probe.row_count
             pkeys = probe_keys
 
+            # Direct-indexed O(1) fast path for dense integer keys (span <= 65_536):
+            # zero hashing, zero FlatGroupTable probing!
+            if dense_idx = @dense_index
+              if @join_type.inner? && dense_idx.unique_keys?
+                return probe_inner_unique_dense(probe, probe[pkeys[0]], row_count, dense_idx)
+              end
+
+              probe_indices = Array(Int32).new(row_count)
+              build_indices = Array(Int32).new(row_count)
+              probe_is_identity = probe_dense_general(probe[pkeys[0]], row_count, dense_idx, probe_indices, build_indices)
+              return nil if probe_indices.empty?
+              if (coord = @shared_build) && !@spilled_mode && !@build_left && (@join_type.right? || @join_type.full?)
+                coord.mark_right_matched(build_indices)
+              end
+              probe_is_identity = false unless probe_indices.size == row_count
+              return materialize_join_output(probe, @build_batch, probe_indices, build_indices, probe_is_identity)
+            end
+
             # Fast zero-GC path for INNER JOIN with unique build keys & single raw key:
             # writes directly into off-GC SelectionVector buffers (zero GC Array(Int32)#push,
             # zero nested Array derefs, uses Kernels.take without ValidityBitmapBuilder!).
@@ -1028,6 +1177,242 @@ module Querious
           ensure
             probe.release
           end
+        end
+
+        private def probe_inner_unique_dense(
+          probe : Columnar::RecordBatch,
+          col : Columnar::ColumnArray,
+          row_count : Int32,
+          dense_idx : DenseIntJoinIndex,
+        ) : Columnar::RecordBatch?
+          probe_sel_buf = Columnar::AlignedBuffer.allocate(row_count * sizeof(UInt32), pool: @pool, zero: false)
+          build_sel_buf = Columnar::AlignedBuffer.allocate(row_count * sizeof(UInt32), pool: @pool, zero: false)
+          probe_buf_owned = true
+          build_buf_owned = true
+          p_ptr = probe_sel_buf.as_ptr(UInt32)
+          b_ptr = build_sel_buf.as_ptr(UInt32)
+          has_nulls = col.null_count > 0
+
+          begin
+            out_n = case col
+                    when Columnar::Int64Array
+                      probe_inner_unique_dense_typed(col, row_count, dense_idx, p_ptr, b_ptr, has_nulls)
+                    when Columnar::Int32Array
+                      probe_inner_unique_dense_typed(col, row_count, dense_idx, p_ptr, b_ptr, has_nulls)
+                    when Columnar::UInt64Array
+                      probe_inner_unique_dense_typed(col, row_count, dense_idx, p_ptr, b_ptr, has_nulls)
+                    when Columnar::UInt32Array
+                      probe_inner_unique_dense_typed(col, row_count, dense_idx, p_ptr, b_ptr, has_nulls)
+                    else
+                      0
+                    end
+
+            if out_n == 0
+              probe_sel_buf.release
+              probe_buf_owned = false
+              build_sel_buf.release
+              build_buf_owned = false
+              return nil
+            end
+
+            probe_is_identity = (out_n == row_count)
+            build_sel = Columnar::SelectionVector.new(build_sel_buf, out_n)
+            build_buf_owned = false
+            probe_sel : Columnar::SelectionVector? = if probe_is_identity
+              probe_sel_buf.release
+              probe_buf_owned = false
+              nil
+            else
+              probe_buf_owned = false
+              Columnar::SelectionVector.new(probe_sel_buf, out_n)
+            end
+
+            begin
+              build = @build_batch.not_nil!
+              cols = Array(Columnar::ColumnArray).new(@schema.size)
+              begin
+                if @build_left
+                  build.columns.each { |lc| cols << Columnar::Kernels.take(lc, build_sel, @pool) }
+                  if psel = probe_sel
+                    probe.columns.each { |rc| cols << Columnar::Kernels.take(rc, psel, @pool) }
+                  else
+                    probe.columns.each { |rc| cols << rc.retain }
+                  end
+                else
+                  if psel = probe_sel
+                    probe.columns.each { |lc| cols << Columnar::Kernels.take(lc, psel, @pool) }
+                  else
+                    probe.columns.each { |lc| cols << lc.retain }
+                  end
+                  build.columns.each { |rc| cols << Columnar::Kernels.take(rc, build_sel, @pool) }
+                end
+                Columnar::RecordBatch.new(@schema, cols, out_n, nil)
+              rescue ex
+                cols.each(&.release)
+                raise ex
+              end
+            ensure
+              build_sel.release
+              probe_sel.try(&.release)
+            end
+          rescue ex
+            probe_sel_buf.release if probe_buf_owned
+            build_sel_buf.release if build_buf_owned
+            raise ex
+          end
+        end
+
+        private def probe_inner_unique_dense_typed(
+          col : Columnar::PrimitiveArray(T),
+          row_count : Int32,
+          dense_idx : DenseIntJoinIndex,
+          p_ptr : Pointer(UInt32),
+          b_ptr : Pointer(UInt32),
+          has_nulls : Bool,
+        ) : Int32 forall T
+          ptr = col.values_ptr
+          head_ptr = dense_idx.head.to_unsafe
+          min_k = dense_idx.min_key
+          span_u = dense_idx.span
+          out_n = 0
+
+          if has_nulls
+            pr = 0
+            while pr < row_count
+              unless col.null?(pr)
+                u = DenseIntJoinIndex.to_u64_key(ptr[pr]) &- min_k
+                if u <= span_u
+                  br = head_ptr[u]
+                  if br >= 0
+                    p_ptr[out_n] = pr.to_u32
+                    b_ptr[out_n] = br.to_u32
+                    out_n += 1
+                  end
+                end
+              end
+              pr += 1
+            end
+          else
+            pr = 0
+            while pr < row_count
+              u = DenseIntJoinIndex.to_u64_key(ptr[pr]) &- min_k
+              if u <= span_u
+                br = head_ptr[u]
+                if br >= 0
+                  p_ptr[out_n] = pr.to_u32
+                  b_ptr[out_n] = br.to_u32
+                  out_n += 1
+                end
+              end
+              pr += 1
+            end
+          end
+
+          out_n
+        end
+
+        private def probe_dense_general(
+          col : Columnar::ColumnArray,
+          row_count : Int32,
+          dense_idx : DenseIntJoinIndex,
+          probe_indices : Array(Int32),
+          build_indices : Array(Int32),
+        ) : Bool
+          has_nulls = col.null_count > 0
+          case col
+          when Columnar::Int64Array
+            probe_dense_general_typed(col, row_count, dense_idx, probe_indices, build_indices, has_nulls)
+          when Columnar::Int32Array
+            probe_dense_general_typed(col, row_count, dense_idx, probe_indices, build_indices, has_nulls)
+          when Columnar::UInt64Array
+            probe_dense_general_typed(col, row_count, dense_idx, probe_indices, build_indices, has_nulls)
+          when Columnar::UInt32Array
+            probe_dense_general_typed(col, row_count, dense_idx, probe_indices, build_indices, has_nulls)
+          else
+            false
+          end
+        end
+
+        private def probe_dense_general_typed(
+          col : Columnar::PrimitiveArray(T),
+          row_count : Int32,
+          dense_idx : DenseIntJoinIndex,
+          probe_indices : Array(Int32),
+          build_indices : Array(Int32),
+          has_nulls : Bool,
+        ) : Bool forall T
+          ident = true
+          is_inner = @join_type.inner?
+          is_left_or_full = !@build_left && (@join_type.left? || @join_type.full?)
+          is_left_anti = !@build_left && @join_type.left_anti?
+          ptr = col.values_ptr
+          head_ptr = dense_idx.head.to_unsafe
+          next_ptr = dense_idx.next_row.to_unsafe
+          min_k = dense_idx.min_key
+          span_u = dense_idx.span
+          rm = @right_matched
+
+          pr = 0
+          while pr < row_count
+            if has_nulls && col.null?(pr)
+              if is_left_or_full
+                probe_indices << pr
+                build_indices << -1
+              elsif is_left_anti
+                probe_indices << pr
+              else
+                ident = false
+              end
+              pr += 1
+              next
+            end
+
+            u = DenseIntJoinIndex.to_u64_key(ptr[pr]) &- min_k
+            br = u <= span_u ? head_ptr[u] : -1
+            if br >= 0
+              if is_inner
+                nxt = next_ptr[br]
+                if nxt < 0
+                  probe_indices << pr
+                  build_indices << br
+                else
+                  ident = false
+                  while br >= 0
+                    probe_indices << pr
+                    build_indices << br
+                    br = next_ptr[br]
+                  end
+                end
+              else
+                case @join_type
+                when .left_semi?
+                  probe_indices << pr
+                when .left_anti?
+                  ident = false
+                else
+                  ident = false if next_ptr[br] >= 0
+                  while br >= 0
+                    probe_indices << pr
+                    build_indices << br
+                    rm[br] = true if rm
+                    br = next_ptr[br]
+                  end
+                end
+              end
+            else
+              if is_left_or_full
+                probe_indices << pr
+                build_indices << -1
+              elsif is_left_anti
+                probe_indices << pr
+              else
+                ident = false
+              end
+            end
+            pr += 1
+          end
+
+          ident
         end
 
         private def probe_inner_unique_fast(
@@ -1454,6 +1839,7 @@ module Querious
           end
           @build_batch = nil
           @table = nil
+          @dense_index = nil
           @unique_build_keys = true
           @right_matched = nil
         end
