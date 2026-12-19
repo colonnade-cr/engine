@@ -5523,4 +5523,144 @@ module Querious
       end
     end
   end
+
+  # Collects all `PhysicalColumn#index` references in `expr` into `out_set`.
+  # Returns `false` if an unknown/custom `PhysicalExpr` subtype is encountered
+  # so callers can conservatively skip column index rewrites.
+  def self.collect_column_indices(expr : PhysicalExpr, out_set : Set(Int32)) : Bool
+    case expr
+    when PhysicalColumn
+      out_set << expr.index
+      true
+    when PhysicalLiteral
+      true
+    when PhysicalNot
+      collect_column_indices(expr.expr, out_set)
+    when PhysicalCast
+      collect_column_indices(expr.expr, out_set)
+    when PhysicalBinary
+      collect_column_indices(expr.left, out_set) && collect_column_indices(expr.right, out_set)
+    when PhysicalScalarUdf
+      expr.args.all? { |a| collect_column_indices(a, out_set) }
+    when PhysicalIsNull
+      collect_column_indices(expr.expr, out_set)
+    when PhysicalCase
+      expr.branches.all? { |w, t| collect_column_indices(w, out_set) && collect_column_indices(t, out_set) } &&
+        (expr.else_expr.nil? || collect_column_indices(expr.else_expr.not_nil!, out_set))
+    when PhysicalLike
+      collect_column_indices(expr.expr, out_set) && collect_column_indices(expr.pattern, out_set)
+    when PhysicalInList
+      collect_column_indices(expr.expr, out_set) && expr.list.all? { |item| collect_column_indices(item, out_set) }
+    when PhysicalExtendedBinary
+      collect_column_indices(expr.left, out_set) && collect_column_indices(expr.right, out_set)
+    when PhysicalIsBool
+      collect_column_indices(expr.expr, out_set)
+    when PhysicalArrayLiteral
+      expr.elements.all? { |el| collect_column_indices(el, out_set) }
+    when PhysicalSubscript
+      collect_column_indices(expr.expr, out_set) && collect_column_indices(expr.index, out_set)
+    when PhysicalGetField
+      collect_column_indices(expr.expr, out_set)
+    else
+      false
+    end
+  end
+
+  # Rewrites every `PhysicalColumn#index` in `expr` using `mapping`.
+  # Returns `nil` if any node is an unknown `PhysicalExpr` subtype or any
+  # referenced column index is missing from `mapping`.
+  def self.remap_column_indices(expr : PhysicalExpr, mapping : Hash(Int32, Int32)) : PhysicalExpr?
+    case expr
+    when PhysicalColumn
+      new_idx = mapping[expr.index]?
+      return nil unless new_idx
+      PhysicalColumn.new(expr.name, new_idx, expr.data_type, expr.nullable?)
+    when PhysicalLiteral
+      expr
+    when PhysicalNot
+      inner = remap_column_indices(expr.expr, mapping)
+      inner ? PhysicalNot.new(inner) : nil
+    when PhysicalCast
+      inner = remap_column_indices(expr.expr, mapping)
+      inner ? PhysicalCast.new(inner, expr.data_type, expr.strict?) : nil
+    when PhysicalBinary
+      l = remap_column_indices(expr.left, mapping)
+      return nil unless l
+      r = remap_column_indices(expr.right, mapping)
+      return nil unless r
+      PhysicalBinary.new(l, expr.op, r, expr.data_type, expr.nullable?)
+    when PhysicalScalarUdf
+      new_args = Array(PhysicalExpr).new(expr.args.size)
+      expr.args.each do |a|
+        ra = remap_column_indices(a, mapping)
+        return nil unless ra
+        new_args << ra
+      end
+      PhysicalScalarUdf.new(expr.udf, new_args, expr.data_type, expr.nullable?)
+    when PhysicalIsNull
+      inner = remap_column_indices(expr.expr, mapping)
+      inner ? PhysicalIsNull.new(inner, expr.negated?) : nil
+    when PhysicalCase
+      new_branches = Array({PhysicalExpr, PhysicalExpr}).new(expr.branches.size)
+      expr.branches.each do |w, t|
+        rw = remap_column_indices(w, mapping)
+        return nil unless rw
+        rt = remap_column_indices(t, mapping)
+        return nil unless rt
+        new_branches << {rw, rt}
+      end
+      new_else = if ee = expr.else_expr
+                   re = remap_column_indices(ee, mapping)
+                   return nil unless re
+                   re
+                 else
+                   nil
+                 end
+      PhysicalCase.new(new_branches, new_else, expr.data_type, expr.nullable?)
+    when PhysicalLike
+      e = remap_column_indices(expr.expr, mapping)
+      return nil unless e
+      p = remap_column_indices(expr.pattern, mapping)
+      return nil unless p
+      PhysicalLike.new(e, p, expr.case_insensitive?, expr.negated?, expr.escape)
+    when PhysicalInList
+      e = remap_column_indices(expr.expr, mapping)
+      return nil unless e
+      new_list = Array(PhysicalExpr).new(expr.list.size)
+      expr.list.each do |item|
+        ri = remap_column_indices(item, mapping)
+        return nil unless ri
+        new_list << ri
+      end
+      PhysicalInList.new(e, new_list, expr.negated?, expr.nullable?)
+    when PhysicalExtendedBinary
+      l = remap_column_indices(expr.left, mapping)
+      return nil unless l
+      r = remap_column_indices(expr.right, mapping)
+      return nil unless r
+      PhysicalExtendedBinary.new(l, expr.op, r, expr.data_type, expr.nullable?)
+    when PhysicalIsBool
+      inner = remap_column_indices(expr.expr, mapping)
+      inner ? PhysicalIsBool.new(inner, expr.expected?, expr.negated?) : nil
+    when PhysicalArrayLiteral
+      new_elems = Array(PhysicalExpr).new(expr.elements.size)
+      expr.elements.each do |el|
+        re = remap_column_indices(el, mapping)
+        return nil unless re
+        new_elems << re
+      end
+      PhysicalArrayLiteral.new(new_elems, expr.data_type)
+    when PhysicalSubscript
+      e = remap_column_indices(expr.expr, mapping)
+      return nil unless e
+      idx = remap_column_indices(expr.index, mapping)
+      return nil unless idx
+      PhysicalSubscript.new(e, idx, expr.data_type)
+    when PhysicalGetField
+      e = remap_column_indices(expr.expr, mapping)
+      e ? PhysicalGetField.new(e, expr.field_name, expr.field_index, expr.data_type) : nil
+    else
+      nil
+    end
+  end
 end

@@ -17,9 +17,11 @@ module Querious
       getter left_key_indices : Array(Int32)
       getter right_key_indices : Array(Int32)
       getter join_type : JoinType
+      getter full_schema : Columnar::Schema
       getter schema : Columnar::Schema
       getter? build_left : Bool
       getter? preserve_dictionary : Bool
+      getter output_projection : Array(Int32)?
 
       @build_mutex = Mutex.new
       @shared_builds = {} of UInt64 => SharedBuildCoordinator
@@ -30,10 +32,23 @@ module Querious
         @left_key_indices : Array(Int32),
         @right_key_indices : Array(Int32),
         @join_type : JoinType,
-        @schema : Columnar::Schema,
+        @full_schema : Columnar::Schema,
         @build_left : Bool = false,
         @preserve_dictionary : Bool = false,
+        @output_projection : Array(Int32)? = nil,
       )
+        if proj = @output_projection
+          max_idx = (@join_type.left_semi? || @join_type.left_anti?) ? @left.schema.size : (@left.schema.size + @right.schema.size)
+          limit = Math.min(max_idx, @full_schema.size)
+          proj.each do |idx|
+            if idx < 0 || idx >= limit
+              raise ArgumentError.new("HashJoinExec output_projection index #{idx} out of range 0...#{limit}")
+            end
+          end
+          @schema = @full_schema.project(proj)
+        else
+          @schema = @full_schema
+        end
       end
 
       def boundedness : Boundedness
@@ -59,9 +74,10 @@ module Querious
           @left_key_indices,
           @right_key_indices,
           @join_type,
-          @schema,
+          @full_schema,
           @build_left,
-          preserve_dictionary: @preserve_dictionary
+          preserve_dictionary: @preserve_dictionary,
+          output_projection: @output_projection
         )
       end
 
@@ -98,9 +114,10 @@ module Querious
           @left_key_indices,
           @right_key_indices,
           @join_type,
-          @schema,
+          @full_schema,
           @build_left,
-          preserve_dictionary: enabled
+          preserve_dictionary: enabled,
+          output_projection: @output_projection
         )
       end
 
@@ -153,7 +170,8 @@ module Querious
               context.disk_manager,
               context.spill_memory_budget,
               shared_build: coord,
-              preserve_dictionary: @preserve_dictionary
+              preserve_dictionary: @preserve_dictionary,
+              output_projection: @output_projection
             )
             coord.register_started!
             stream
@@ -184,7 +202,8 @@ module Querious
             context.cancellation,
             context.disk_manager,
             context.spill_memory_budget,
-            preserve_dictionary: @preserve_dictionary
+            preserve_dictionary: @preserve_dictionary,
+            output_projection: @output_projection
           )
         end
       end
@@ -195,7 +214,12 @@ module Querious
         end
         side = @build_left ? " build=left" : ""
         dict_flag = @preserve_dictionary ? " dict=preserve" : ""
-        write_line(io, indent, "HashJoinExec: type=#{@join_type}#{side}#{dict_flag} on=[#{pairs.join(" AND ")}]")
+        proj_flag = if proj = @output_projection
+                      " proj=[#{proj.join(", ")}]"
+                    else
+                      ""
+                    end
+        write_line(io, indent, "HashJoinExec: type=#{@join_type}#{side}#{dict_flag}#{proj_flag} on=[#{pairs.join(" AND ")}]")
         @left.describe(io, indent + 1)
         @right.describe(io, indent + 1)
       end
@@ -751,6 +775,10 @@ module Querious
         @spill_budget : Int64?
         @shared_build : SharedBuildCoordinator?
         @preserve_dictionary : Bool
+        @output_projection : Array(Int32)?
+        @out_is_build : Array(Bool)
+        @out_col_idx : Array(Int32)
+        @has_projected_build_cols : Bool
         @shared_released = Atomic(Bool).new(false)
         @reservation : Columnar::MemoryReservation
         @single_raw_key : Bool = false
@@ -787,6 +815,7 @@ module Querious
           @spill_budget = nil,
           @shared_build = nil,
           @preserve_dictionary = false,
+          @output_projection = nil,
         )
           @reservation = Columnar::MemoryReservation.new(@pool)
           if @left_keys.size == 1 && @right_keys.size == 1
@@ -794,6 +823,36 @@ module Querious
             rt = @right_schema[@right_keys[0]].data_type
             @single_raw_key = (lt.kind == rt.kind) && HashJoinStream.raw_key_supported?(lt)
           end
+
+          left_width = @left_schema.size
+          if proj = @output_projection
+            @out_is_build = Array(Bool).new(proj.size)
+            @out_col_idx = Array(Int32).new(proj.size)
+            proj.each do |out_idx|
+              if out_idx < left_width
+                @out_is_build << @build_left
+                @out_col_idx << out_idx
+              else
+                @out_is_build << !@build_left
+                @out_col_idx << (out_idx - left_width)
+              end
+            end
+          else
+            total = (@join_type.left_semi? || @join_type.left_anti?) ? left_width : (left_width + @right_schema.size)
+            @out_is_build = Array(Bool).new(total)
+            @out_col_idx = Array(Int32).new(total)
+            left_width.times do |li|
+              @out_is_build << @build_left
+              @out_col_idx << li
+            end
+            unless @join_type.left_semi? || @join_type.left_anti?
+              @right_schema.size.times do |ri|
+                @out_is_build << !@build_left
+                @out_col_idx << ri
+              end
+            end
+          end
+          @has_projected_build_cols = @out_is_build.any?
         end
 
         def self.raw_key_supported?(dt : Columnar::DataType) : Bool
@@ -1697,29 +1756,24 @@ module Querious
           out_n : Int32,
         ) : Columnar::RecordBatch
           dict_eligible = @preserve_dictionary &&
+                          @has_projected_build_cols &&
                           build.row_count > 0 &&
                           build.row_count <= 4096 &&
                           out_n >= build.row_count * 4
-          cols = Array(Columnar::ColumnArray).new(@schema.size)
+          out_n_cols = @out_is_build.size
+          cols = Array(Columnar::ColumnArray).new(out_n_cols)
           begin
-            if @build_left
-              build.columns.each do |lc|
-                cols << take_build_column_from_sel(lc, build_sel, out_n, dict_eligible)
-              end
-              if psel = probe_sel
-                probe.columns.each { |rc| cols << Columnar::Kernels.take(rc, psel, @pool) }
+            i = 0
+            while i < out_n_cols
+              ci = @out_col_idx.unsafe_fetch(i)
+              if @out_is_build.unsafe_fetch(i)
+                cols << take_build_column_from_sel(build.columns.unsafe_fetch(ci), build_sel, out_n, dict_eligible)
+              elsif psel = probe_sel
+                cols << Columnar::Kernels.take(probe.columns.unsafe_fetch(ci), psel, @pool)
               else
-                probe.columns.each { |rc| cols << rc.retain }
+                cols << probe.columns.unsafe_fetch(ci).retain
               end
-            else
-              if psel = probe_sel
-                probe.columns.each { |lc| cols << Columnar::Kernels.take(lc, psel, @pool) }
-              else
-                probe.columns.each { |lc| cols << lc.retain }
-              end
-              build.columns.each do |rc|
-                cols << take_build_column_from_sel(rc, build_sel, out_n, dict_eligible)
-              end
+              i += 1
             end
             out_schema = @preserve_dictionary ? ExecutionPlan.schema_for_columns(@schema, cols) : @schema
             Columnar::RecordBatch.new(out_schema, cols, out_n, nil)
@@ -2253,14 +2307,18 @@ module Querious
           end
           return if right_indices.empty?
 
-          cols = Array(Columnar::ColumnArray).new(@schema.size)
+          out_n_cols = @out_is_build.size
+          cols = Array(Columnar::ColumnArray).new(out_n_cols)
           begin
-            left_width = @left_schema.size
-            left_width.times do |li|
-              cols << null_array_for(@left_schema[li].data_type, right_indices.size)
-            end
-            build.columns.each do |rc|
-              cols << Columnar::Kernels.take_nullable(rc, right_indices, @pool)
+            i = 0
+            while i < out_n_cols
+              ci = @out_col_idx.unsafe_fetch(i)
+              if @out_is_build.unsafe_fetch(i)
+                cols << Columnar::Kernels.take_nullable(build.columns.unsafe_fetch(ci), right_indices, @pool)
+              else
+                cols << null_array_for(@left_schema[ci].data_type, right_indices.size)
+              end
+              i += 1
             end
             @ready << Columnar::RecordBatch.new(@schema, cols, right_indices.size, nil)
           rescue ex
@@ -2277,13 +2335,26 @@ module Querious
           probe_is_identity : Bool,
         ) : Columnar::RecordBatch
           out_len = probe_indices.size
-          cols = Array(Columnar::ColumnArray).new(@schema.size)
+          out_n_cols = @out_is_build.size
+          cols = Array(Columnar::ColumnArray).new(out_n_cols)
           shared_build_keys : Columnar::AlignedBuffer? = nil
           can_dict_build = false
-          if @preserve_dictionary && (b = build) && b.row_count > 0 && b.row_count <= 4096 && out_len >= b.row_count * 4
+          if @preserve_dictionary && @has_projected_build_cols && (b = build) && b.row_count > 0 && b.row_count <= 4096 && out_len >= b.row_count * 4
             if !(@join_type.left_semi? || @join_type.left_anti?) &&
                (@join_type.inner? || @join_type.right? || !build_indices.includes?(-1))
-              if b.columns.any? { |c| c.is_a?(Columnar::Utf8ViewArray) || c.is_a?(Columnar::BinaryViewArray) }
+              has_dict_col = false
+              i = 0
+              while i < out_n_cols
+                if @out_is_build.unsafe_fetch(i)
+                  c = b.columns.unsafe_fetch(@out_col_idx.unsafe_fetch(i))
+                  if c.is_a?(Columnar::Utf8ViewArray) || c.is_a?(Columnar::BinaryViewArray)
+                    has_dict_col = true
+                    break
+                  end
+                end
+                i += 1
+              end
+              if has_dict_col
                 can_dict_build = true
                 kbuf = Columnar::AlignedBuffer.allocate(out_len.to_i64 * sizeof(Int32), pool: @pool, zero: false)
                 Columnar::AlignedLibC.memcpy(kbuf.data_ptr.as(Void*), build_indices.to_unsafe.as(Void*), (out_len.to_i64 * sizeof(Int32)).to_u64) if out_len > 0
@@ -2293,50 +2364,29 @@ module Querious
           end
 
           begin
-            if @build_left
-              # Output schema order is [left (build)..., right (probe)...]
-              if lb = build
-                lb.columns.each do |lc|
-                  if can_dict_build && (kbuf = shared_build_keys) && (lc.is_a?(Columnar::Utf8ViewArray) || lc.is_a?(Columnar::BinaryViewArray))
-                    cols << build_zero_copy_dict(lc, kbuf, out_len)
+            i = 0
+            while i < out_n_cols
+              ci = @out_col_idx.unsafe_fetch(i)
+              if @out_is_build.unsafe_fetch(i)
+                if b = build
+                  bc = b.columns.unsafe_fetch(ci)
+                  if can_dict_build && (kbuf = shared_build_keys) && (bc.is_a?(Columnar::Utf8ViewArray) || bc.is_a?(Columnar::BinaryViewArray))
+                    cols << build_zero_copy_dict(bc, kbuf, out_len)
                   else
-                    cols << Columnar::Kernels.take_nullable(lc, build_indices, @pool)
-                  end
-                end
-              else
-                @left_schema.fields.each do |lf|
-                  cols << null_array_for(lf.data_type, out_len)
-                end
-              end
-
-              if probe_is_identity
-                probe.columns.each { |rc| cols << rc.retain }
-              else
-                probe.columns.each { |rc| cols << Columnar::Kernels.take_nullable(rc, probe_indices, @pool) }
-              end
-            else
-              # Output schema order is [left (probe)..., right (build)...]
-              if probe_is_identity
-                probe.columns.each { |lc| cols << lc.retain }
-              else
-                probe.columns.each { |lc| cols << Columnar::Kernels.take_nullable(lc, probe_indices, @pool) }
-              end
-
-              unless @join_type.left_semi? || @join_type.left_anti?
-                if rb = build
-                  rb.columns.each do |rc|
-                    if can_dict_build && (kbuf = shared_build_keys) && (rc.is_a?(Columnar::Utf8ViewArray) || rc.is_a?(Columnar::BinaryViewArray))
-                      cols << build_zero_copy_dict(rc, kbuf, out_len)
-                    else
-                      cols << Columnar::Kernels.take_nullable(rc, build_indices, @pool)
-                    end
+                    cols << Columnar::Kernels.take_nullable(bc, build_indices, @pool)
                   end
                 else
-                  @right_schema.fields.each do |rf|
-                    cols << null_array_for(rf.data_type, out_len)
-                  end
+                  cols << null_array_for(build_schema[ci].data_type, out_len)
+                end
+              else
+                pc = probe.columns.unsafe_fetch(ci)
+                if probe_is_identity
+                  cols << pc.retain
+                else
+                  cols << Columnar::Kernels.take_nullable(pc, probe_indices, @pool)
                 end
               end
+              i += 1
             end
 
             out_schema = @preserve_dictionary ? ExecutionPlan.schema_for_columns(@schema, cols) : @schema

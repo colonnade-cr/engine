@@ -40,6 +40,7 @@ module Querious
         PhysicalOptimizerRules::PushLimitIntoSort.new,
         PhysicalOptimizerRules::PushLimitIntoFilter.new,
         PhysicalOptimizerRules::OptimizeJoinBuildSide.new,
+        PhysicalOptimizerRules::PushProjectionIntoJoin.new,
         PhysicalOptimizerRules::CombinePartialFinalAggregate.new,
         PhysicalOptimizerRules::EnforceDistribution.new,
         PhysicalOptimizerRules::EnforceSorting.new,
@@ -302,9 +303,10 @@ module Querious
               current.left_key_indices,
               current.right_key_indices,
               current.join_type,
-              current.schema,
+              current.full_schema,
               build_left: true,
               preserve_dictionary: current.preserve_dictionary?,
+              output_projection: current.output_projection,
             )
           end
         end
@@ -322,6 +324,231 @@ module Querious
           end
         end
         plan.estimated_row_count
+      end
+    end
+
+    # 1a4. Pushes column projections from `ProjectionExec` and `HashAggregateExec`
+    #      directly into an underlying `HashJoinExec#output_projection` so dropped
+    #      join-key and unused payload columns are never gathered, retained, or
+    #      dict-wrapped per batch.
+    struct PushProjectionIntoJoin
+      include PhysicalOptimizerRule
+
+      def name : String
+        "push_projection_into_join"
+      end
+
+      def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
+        rewrite(plan)
+      end
+
+      private def rewrite(node : ExecutionPlan) : ExecutionPlan
+        kids = node.children
+        current = if kids.empty?
+                    node
+                  else
+                    changed = false
+                    new_kids = Array(ExecutionPlan).new(kids.size)
+                    kids.each do |c|
+                      opt_c = rewrite(c)
+                      changed = true unless opt_c.same?(c)
+                      new_kids << opt_c
+                    end
+                    changed ? node.with_new_children(new_kids) : node
+                  end
+
+        if current.is_a?(Physical::ProjectionExec) && current.input.is_a?(Physical::HashJoinExec)
+          return push_projection(current, current.input.as(Physical::HashJoinExec))
+        elsif current.is_a?(Physical::HashAggregateExec) && current.input.is_a?(Physical::HashJoinExec)
+          return push_aggregate(current, current.input.as(Physical::HashJoinExec))
+        end
+
+        current
+      end
+
+      private def push_projection(
+        proj : Physical::ProjectionExec,
+        join : Physical::HashJoinExec,
+      ) : ExecutionPlan
+        ref_set = Set(Int32).new
+        proj.exprs.each do |e|
+          return proj unless Querious.collect_column_indices(e, ref_set)
+        end
+
+        if ref_set.empty?
+          return proj if join.schema.size <= 1
+          new_join = project_join(join, [minimal_join_column(join)])
+          return proj.with_new_children([new_join])
+        end
+
+        return proj unless ref_set.size < join.schema.size
+
+        if (pure = proj.pure_column_indices) &&
+           pure.size == ref_set.size &&
+           join.schema.project(pure) == proj.schema
+          return project_join(join, pure)
+        end
+
+        sorted_refs = ref_set.to_a.sort!
+        mapping = Hash(Int32, Int32).new(initial_capacity: sorted_refs.size)
+        sorted_refs.each_with_index { |old_idx, new_idx| mapping[old_idx] = new_idx }
+
+        new_exprs = Array(PhysicalExpr).new(proj.exprs.size)
+        proj.exprs.each do |e|
+          remapped = Querious.remap_column_indices(e, mapping)
+          return proj unless remapped
+          new_exprs << remapped
+        end
+
+        new_join = project_join(join, sorted_refs)
+        Physical::ProjectionExec.new(new_join, new_exprs, proj.schema)
+      end
+
+      private def push_aggregate(
+        agg : Physical::HashAggregateExec,
+        join : Physical::HashJoinExec,
+      ) : ExecutionPlan
+        return agg if agg.mode.final?
+
+        ref_set = Set(Int32).new
+        agg.group_exprs.each do |ge|
+          return agg unless Querious.collect_column_indices(ge, ref_set)
+        end
+        agg.aggr_specs.each do |spec|
+          if ae = spec.arg_expr
+            return agg unless Querious.collect_column_indices(ae, ref_set)
+          end
+          if se = spec.second_arg_expr
+            return agg unless Querious.collect_column_indices(se, ref_set)
+          end
+          if fe = spec.filter_expr
+            return agg unless Querious.collect_column_indices(fe, ref_set)
+          end
+          spec.order_by.each do |oe, _, _|
+            return agg unless Querious.collect_column_indices(oe, ref_set)
+          end
+        end
+        if agg.window
+          t_idx = agg.time_col_index
+          return agg unless t_idx
+          ref_set << t_idx
+        end
+
+        if ref_set.empty?
+          return agg if join.schema.size <= 1
+          new_join = project_join(join, [minimal_join_column(join)])
+          return agg.with_new_children([new_join])
+        end
+
+        return agg unless ref_set.size < join.schema.size
+
+        sorted_refs = ref_set.to_a.sort!
+        mapping = Hash(Int32, Int32).new(initial_capacity: sorted_refs.size)
+        sorted_refs.each_with_index { |old_idx, new_idx| mapping[old_idx] = new_idx }
+
+        new_join = project_join(join, sorted_refs)
+        if w = agg.window
+          t_idx = agg.time_col_index.not_nil!
+          return agg unless new_join.schema.index_of?(w.time_column) == mapping[t_idx]?
+        end
+
+        new_groups = Array(PhysicalExpr).new(agg.group_exprs.size)
+        agg.group_exprs.each do |ge|
+          remapped = Querious.remap_column_indices(ge, mapping)
+          return agg unless remapped
+          new_groups << remapped
+        end
+
+        new_specs = Array(Physical::PhysicalAggregateSpec).new(agg.aggr_specs.size)
+        agg.aggr_specs.each do |spec|
+          new_arg = if ae = spec.arg_expr
+                      remapped = Querious.remap_column_indices(ae, mapping)
+                      return agg unless remapped
+                      remapped
+                    else
+                      nil
+                    end
+          new_sec = if se = spec.second_arg_expr
+                      remapped = Querious.remap_column_indices(se, mapping)
+                      return agg unless remapped
+                      remapped
+                    else
+                      nil
+                    end
+          new_filter = if fe = spec.filter_expr
+                         remapped = Querious.remap_column_indices(fe, mapping)
+                         return agg unless remapped
+                         remapped
+                       else
+                         nil
+                       end
+          new_order = Array({PhysicalExpr, Bool, Bool}).new(spec.order_by.size)
+          spec.order_by.each do |oe, asc, nf|
+            remapped = Querious.remap_column_indices(oe, mapping)
+            return agg unless remapped
+            new_order << {remapped, asc, nf}
+          end
+          new_specs << Physical::PhysicalAggregateSpec.new(
+            spec.func,
+            new_arg,
+            spec.output_name,
+            arg_type: spec.arg_type,
+            state_indices: spec.state_indices,
+            quantile: spec.quantile,
+            delimiter: spec.delimiter,
+            second_arg_expr: new_sec,
+            second_arg_type: spec.second_arg_type,
+            filter_expr: new_filter,
+            order_by: new_order,
+            udaf: spec.udaf,
+          )
+        end
+
+        Physical::HashAggregateExec.new(
+          new_join,
+          new_groups,
+          new_specs,
+          agg.schema,
+          agg.window,
+          agg.mode,
+          agg.emit_mode,
+          agg.operator_id,
+        )
+      end
+
+      private def project_join(join : Physical::HashJoinExec, indices : Array(Int32)) : Physical::HashJoinExec
+        composed = if existing = join.output_projection
+                     indices.map { |i| existing[i] }
+                   else
+                     indices
+                   end
+        Physical::HashJoinExec.new(
+          join.left,
+          join.right,
+          join.left_key_indices,
+          join.right_key_indices,
+          join.join_type,
+          join.full_schema,
+          build_left: join.build_left?,
+          preserve_dictionary: join.preserve_dictionary?,
+          output_projection: composed,
+        )
+      end
+
+      private def minimal_join_column(join : Physical::HashJoinExec) : Int32
+        left_width = join.left.schema.size
+        if existing = join.output_projection
+          existing.each_with_index do |orig, i|
+            is_probe = join.build_left? ? orig >= left_width : orig < left_width
+            return i if is_probe
+          end
+          return 0
+        end
+        if join.build_left? && join.right.schema.size > 0 && !(join.join_type.left_semi? || join.join_type.left_anti?)
+          left_width
+        else
+          0
+        end
       end
     end
 

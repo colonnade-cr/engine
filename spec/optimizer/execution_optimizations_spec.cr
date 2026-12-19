@@ -2086,4 +2086,538 @@ describe "Execution Optimizations" do
       end
     end
   end
+
+  describe "11. Join Output Projection Pushdown (HashJoinExec#output_projection)" do
+    it "pushes aggregate projection into HashJoinExec alongside dict=preserve and matches unprojected join exactly (single & multi-partition)" do
+      with_checked_pool do |pool|
+        spans_schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("resource_id", Querious::Columnar::DataType.uint32, nullable: false),
+          Querious::Columnar::Field.new("duration_ns", Querious::Columnar::DataType.int64, nullable: false),
+          Querious::Columnar::Field.new("status_code", Querious::Columnar::DataType.int32, nullable: false),
+          Querious::Columnar::Field.new("extra_payload", Querious::Columnar::DataType.utf8_view, nullable: true),
+        ])
+        res_schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("resource_id", Querious::Columnar::DataType.uint32, nullable: false),
+          Querious::Columnar::Field.new("service_name", Querious::Columnar::DataType.utf8_view, nullable: false),
+          Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
+        ])
+
+        services = ["api-gateway", "auth-service", "billing-worker", "checkout-svc", "search-engine"]
+        res_rids = Array(UInt32).new(services.size) { |i| (0x1000_0000_u32 + i.to_u32 * 0x0100_0001_u32) }
+        res_regions = Array(String).new(services.size) { |i| "us-east-#{i}" }
+        res_batch = Querious::Columnar::RecordBatch.new(
+          res_schema,
+          [
+            Querious::Columnar::UInt32Array.from_values(res_rids, pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_values(services, pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_values(res_regions, pool: pool),
+          ] of Querious::Columnar::ColumnArray
+        )
+
+        # Build 4 span batches (200 rows total) so dict-preservation (out_n >= build.row_count * 4) and multi-partition both exercise
+        span_batches = Array(Querious::Columnar::RecordBatch).new(4) do |bidx|
+          n = 50
+          rids = Array(UInt32).new(n) { |r| res_rids[(bidx * 7 + r) % services.size] }
+          durs = Array(Int64).new(n) { |r| ((bidx * n + r + 1) * 100).to_i64 }
+          codes = Array(Int32).new(n) { |r| r % 5 == 0 ? 2 : 0 }
+          payloads = Array(String?).new(n) { |r| r % 3 == 0 ? nil : "unused_payload_#{bidx}_#{r}" }
+          Querious::Columnar::RecordBatch.new(
+            spans_schema,
+            [
+              Querious::Columnar::UInt32Array.from_values(rids, pool: pool),
+              Querious::Columnar::Int64Array.from_values(durs, pool: pool),
+              Querious::Columnar::Int32Array.from_values(codes, pool: pool),
+              Querious::Columnar::Utf8ViewArray.from_nullable(payloads, pool: pool),
+            ] of Querious::Columnar::ColumnArray
+          )
+        end
+
+        sql = "SELECT r.service_name, COUNT(*), AVG(s.duration_ns) FROM spans s JOIN resources r ON s.resource_id = r.resource_id GROUP BY r.service_name"
+
+        [1, 4].each do |parts|
+          env = Querious::RuntimeEnv.new(memory_pool: pool)
+          session = Querious::Session.new(
+            config: Querious::SessionConfig.new(target_partitions: parts),
+            runtime_env: env
+          )
+          st = session.register_batches("spans", spans_schema, span_batches.map(&.retain))
+          rt = session.register_batches("resources", res_schema, [res_batch.retain])
+          begin
+            opt_plan = session.create_physical_plan(session.sql(sql))
+            plan_text = opt_plan.explain
+            plan_text.should contain("HashJoinExec:")
+            plan_text.should contain("dict=preserve")
+            plan_text.should contain("proj=[")
+
+            # Run optimized plan
+            opt_rows = {} of String => {Int64, Float64}
+            bs = session.execute_sql_stream(sql).collect_batches
+            begin
+              bs.each do |b|
+                sc = b[0].as(Querious::Columnar::Utf8ViewArray)
+                cc = b[1].as(Querious::Columnar::Int64Array)
+                ac = b[2].as(Querious::Columnar::Float64Array)
+                b.row_count.times do |r|
+                  opt_rows[String.new(sc.raw_bytes(r))] = {cc.raw_value(r), ac.raw_value(r)}
+                end
+              end
+            ensure
+              bs.each(&.release)
+            end
+
+            # Compare against unprojected join (rules without PushProjectionIntoJoin)
+            rules_no_proj = Querious::PhysicalOptimizer.default.rules.reject(&.is_a?(Querious::PhysicalOptimizerRules::PushProjectionIntoJoin))
+            no_proj_opt = Querious::PhysicalOptimizer.new(rules_no_proj)
+            logical = session.optimize(session.sql(sql))
+            raw_phys = Querious::PhysicalPlanner.new.create_physical_plan(logical, env, session.config)
+            unproj_plan = no_proj_opt.optimize(raw_phys, Querious::PhysicalOptimizerConfig.new(target_partitions: parts))
+            unproj_plan.explain.should_not contain("proj=[")
+            if unproj_plan.output_partitions > 1
+              unproj_plan = Querious::Physical::CoalescePartitionsExec.new(unproj_plan)
+            end
+
+            ref_rows = {} of String => {Int64, Float64}
+            ctx = Querious::TaskContext.new(env)
+            rbs = unproj_plan.execute(0, ctx).collect_batches
+            begin
+              rbs.each do |b|
+                sc = b[0].as(Querious::Columnar::Utf8ViewArray)
+                cc = b[1].as(Querious::Columnar::Int64Array)
+                ac = b[2].as(Querious::Columnar::Float64Array)
+                b.row_count.times do |r|
+                  ref_rows[String.new(sc.raw_bytes(r))] = {cc.raw_value(r), ac.raw_value(r)}
+                end
+              end
+            ensure
+              rbs.each(&.release)
+            end
+
+            opt_rows.size.should eq(services.size)
+            opt_rows.should eq(ref_rows)
+
+            # Also verify COUNT(*) (0 referenced columns) and FILTER (WHERE ...) on aggregate
+            cnt_sql = "SELECT COUNT(*) FROM spans s JOIN resources r ON s.resource_id = r.resource_id"
+            session.create_physical_plan(session.sql(cnt_sql)).explain.should contain("proj=[")
+            cnt_bs = session.execute_sql_stream(cnt_sql).collect_batches
+            begin
+              total = 0_i64
+              cnt_bs.each do |b|
+                c = b[0].as(Querious::Columnar::Int64Array)
+                b.row_count.times { |r| total += c.raw_value(r) }
+              end
+              total.should eq(200_i64)
+            ensure
+              cnt_bs.each(&.release)
+            end
+
+            flt_sql = "SELECT r.service_name, COUNT(*) FILTER (WHERE s.status_code = 2) FROM spans s JOIN resources r ON s.resource_id = r.resource_id GROUP BY r.service_name"
+            session.create_physical_plan(session.sql(flt_sql)).explain.should contain("proj=[")
+            flt_bs = session.execute_sql_stream(flt_sql).collect_batches
+            begin
+              err_sum = 0_i64
+              flt_bs.each do |b|
+                c = b[1].as(Querious::Columnar::Int64Array)
+                b.row_count.times { |r| err_sum += c.raw_value(r) }
+              end
+              err_sum.should eq(40_i64) # 10 per batch * 4 batches
+            ensure
+              flt_bs.each(&.release)
+            end
+
+            # Flipped join order (smaller resources on LEFT) -> triggers build=left + dict=preserve + proj=[...]
+            flipped_sql = "SELECT r.service_name, COUNT(*), AVG(s.duration_ns) FROM resources r JOIN spans s ON r.resource_id = s.resource_id GROUP BY r.service_name"
+            flipped_explain = session.create_physical_plan(session.sql(flipped_sql)).explain
+            flipped_explain.should contain("HashJoinExec:")
+            flipped_explain.should contain("build=left")
+            flipped_explain.should contain("dict=preserve")
+            flipped_explain.should contain("proj=[")
+            flip_rows = {} of String => {Int64, Float64}
+            fbs = session.execute_sql_stream(flipped_sql).collect_batches
+            begin
+              fbs.each do |b|
+                sc = b[0].as(Querious::Columnar::Utf8ViewArray)
+                cc = b[1].as(Querious::Columnar::Int64Array)
+                ac = b[2].as(Querious::Columnar::Float64Array)
+                b.row_count.times do |r|
+                  flip_rows[String.new(sc.raw_bytes(r))] = {cc.raw_value(r), ac.raw_value(r)}
+                end
+              end
+            ensure
+              fbs.each(&.release)
+            end
+            flip_rows.should eq(ref_rows)
+          ensure
+            st.release
+            rt.release
+          end
+        end
+
+        res_batch.release
+        span_batches.each(&.release)
+      end
+    end
+
+    it "elides pure ProjectionExec over HashJoinExec and remaps computed expressions (e.g. s.duration_ns * 2)" do
+      with_checked_pool do |pool|
+        l_schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("resource_id", Querious::Columnar::DataType.int64, nullable: false),
+          Querious::Columnar::Field.new("duration_ns", Querious::Columnar::DataType.int64, nullable: false),
+          Querious::Columnar::Field.new("drop_l", Querious::Columnar::DataType.utf8_view, nullable: false),
+        ])
+        r_schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("resource_id", Querious::Columnar::DataType.int64, nullable: false),
+          Querious::Columnar::Field.new("service_name", Querious::Columnar::DataType.utf8_view, nullable: false),
+          Querious::Columnar::Field.new("drop_r", Querious::Columnar::DataType.utf8_view, nullable: false),
+        ])
+
+        l_batch = Querious::Columnar::RecordBatch.new(
+          l_schema,
+          [
+            Querious::Columnar::Int64Array.from_values([1_i64, 2_i64, 1_i64, 3_i64], pool: pool),
+            Querious::Columnar::Int64Array.from_values([10_i64, 25_i64, 40_i64, 99_i64], pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_values(["dl0", "dl1", "dl2", "dl3"], pool: pool),
+          ] of Querious::Columnar::ColumnArray
+        )
+        r_batch = Querious::Columnar::RecordBatch.new(
+          r_schema,
+          [
+            Querious::Columnar::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_values(["svc-a", "svc-b"], pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_values(["dr0", "dr1"], pool: pool),
+          ] of Querious::Columnar::ColumnArray
+        )
+
+        env = Querious::RuntimeEnv.new(memory_pool: pool)
+        session = Querious::Session.new(runtime_env: env)
+        st = session.register_batches("spans", l_schema, [l_batch])
+        rt = session.register_batches("resources", r_schema, [r_batch])
+        begin
+          # 1. Pure column projection directly over HashJoinExec -> elides ProjectionExec completely!
+          pure_sql = "SELECT r.service_name, s.duration_ns FROM spans s JOIN resources r ON s.resource_id = r.resource_id"
+          pure_plan = session.create_physical_plan(session.sql(pure_sql))
+          pure_explain = pure_plan.explain
+          pure_explain.should contain("HashJoinExec:")
+          pure_explain.should contain("proj=[")
+          pure_explain.should_not contain("ProjectionExec:")
+
+          bs = session.execute_sql_stream(pure_sql).collect_batches
+          begin
+            rows = [] of {String, Int64}
+            bs.each do |b|
+              sc = b[0].as(Querious::Columnar::Utf8ViewArray)
+              dc = b[1].as(Querious::Columnar::Int64Array)
+              b.row_count.times { |r| rows << {String.new(sc.raw_bytes(r)), dc.raw_value(r)} }
+            end
+            rows.sort!.should eq([{"svc-a", 10_i64}, {"svc-a", 40_i64}, {"svc-b", 25_i64}])
+          ensure
+            bs.each(&.release)
+          end
+
+          # 2. Computed expression over HashJoinExec -> pushes compact subset into HashJoinExec and remaps ProjectionExec
+          expr_sql = "SELECT r.service_name, s.duration_ns * 2 AS doubled FROM spans s JOIN resources r ON s.resource_id = r.resource_id"
+          expr_plan = session.create_physical_plan(session.sql(expr_sql))
+          expr_explain = expr_plan.explain
+          expr_explain.should contain("ProjectionExec:")
+          expr_explain.should contain("HashJoinExec:")
+          expr_explain.should contain("proj=[")
+
+          ebs = session.execute_sql_stream(expr_sql).collect_batches
+          begin
+            rows = [] of {String, Int64}
+            ebs.each do |b|
+              sc = b[0].as(Querious::Columnar::Utf8ViewArray)
+              dc = b[1].as(Querious::Columnar::Int64Array)
+              b.row_count.times { |r| rows << {String.new(sc.raw_bytes(r)), dc.raw_value(r)} }
+            end
+            rows.sort!.should eq([{"svc-a", 20_i64}, {"svc-a", 80_i64}, {"svc-b", 50_i64}])
+          ensure
+            ebs.each(&.release)
+          end
+        ensure
+          st.release
+          rt.release
+        end
+      end
+    end
+
+    it "supports output_projection across Inner/Left/Right/Full/LeftSemi/LeftAnti with nulls, build_left true/false, and Grace spill with zero leaks" do
+      with_checked_pool do |pool|
+        l_schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: true),
+          Querious::Columnar::Field.new("lv", Querious::Columnar::DataType.int64, nullable: false),
+          Querious::Columnar::Field.new("lstr", Querious::Columnar::DataType.utf8_view, nullable: true),
+        ])
+        r_schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: true),
+          Querious::Columnar::Field.new("rv", Querious::Columnar::DataType.int64, nullable: false),
+          Querious::Columnar::Field.new("rstr", Querious::Columnar::DataType.utf8_view, nullable: true),
+        ])
+
+        l_batch = Querious::Columnar::RecordBatch.new(
+          l_schema,
+          [
+            Querious::Columnar::Int64Array.from_nullable([1_i64, 2_i64, nil, 4_i64], pool: pool),
+            Querious::Columnar::Int64Array.from_values([10_i64, 20_i64, 30_i64, 40_i64], pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_nullable(["l1", "l2", nil, "l4"], pool: pool),
+          ] of Querious::Columnar::ColumnArray
+        )
+        r_batch = Querious::Columnar::RecordBatch.new(
+          r_schema,
+          [
+            Querious::Columnar::Int64Array.from_nullable([1_i64, 2_i64, 2_i64, 5_i64, nil], pool: pool),
+            Querious::Columnar::Int64Array.from_values([100_i64, 200_i64, 201_i64, 500_i64, 600_i64], pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_nullable(["r1", "r2a", nil, "r5", "rnull"], pool: pool),
+          ] of Querious::Columnar::ColumnArray
+        )
+        empty_r_batch = Querious::Columnar::RecordBatch.new(
+          r_schema,
+          [
+            Querious::Columnar::Int64Array.from_nullable([] of Int64?, pool: pool),
+            Querious::Columnar::Int64Array.from_values([] of Int64, pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_nullable([] of String?, pool: pool),
+          ] of Querious::Columnar::ColumnArray
+        )
+
+        full_schema_for = ->(jt : Querious::JoinType) do
+          l_null = jt.right? || jt.full?
+          r_null = jt.left? || jt.full?
+          fields = l_schema.fields.map { |f| l_null ? f.with_nullable(true) : f }
+          unless jt.left_semi? || jt.left_anti?
+            r_schema.fields.each_with_index do |f, i|
+              name = i == 0 ? "k_right" : f.name
+              fields << Querious::Columnar::Field.new(name, f.data_type, nullable: r_null || f.nullable?)
+            end
+          end
+          Querious::Columnar::Schema.new(fields)
+        end
+
+        collect_i64_str = ->(batches : Array(Querious::Columnar::RecordBatch)) do
+          rows = [] of {Int64?, String?, Int64?}
+          batches.each do |b|
+            c0 = b[0].as(Querious::Columnar::Int64Array)
+            c1 = b[1].as(Querious::Columnar::Utf8ViewArray)
+            c2 = b[2].as(Querious::Columnar::Int64Array)
+            b.row_count.times { |r| rows << {c0[r], c1[r], c2[r]} }
+          end
+          rows.sort_by! { |x| {x[0] || Int64::MIN, x[1] || "", x[2] || Int64::MIN} }
+        end
+
+        env = Querious::RuntimeEnv.new(memory_pool: pool)
+
+        begin
+          # Project reordered subset [4 (rv), 5 (rstr), 1 (lv)] — dropping both keys (0, 3) and lstr (2)
+          proj = [4, 5, 1]
+
+          # 1. Inner join with BOTH build_left = false AND build_left = true (plus unique dense & non-unique)
+          [false, true].each do |bl|
+            fschema = full_schema_for.call(Querious::JoinType::Inner)
+            j = Querious::Physical::HashJoinExec.new(
+              Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+              Querious::Physical::MemorySourceExec.new(r_schema, [r_batch]),
+              [0], [0], Querious::JoinType::Inner, fschema,
+              build_left: bl, output_projection: proj
+            )
+            j.schema.column_names.should eq(["rv", "rstr", "lv"])
+            bs = j.execute(0, Querious::TaskContext.new(env)).collect_batches
+            begin
+              collect_i64_str.call(bs).should eq([
+                {100_i64, "r1", 10_i64},
+                {200_i64, "r2a", 20_i64},
+                {201_i64, nil, 20_i64},
+              ])
+            ensure
+              bs.each(&.release)
+            end
+          end
+
+          # 2. Inner join with unique build keys (fast SelectionVector path) for build_left = false AND build_left = true
+          uniq_r = Querious::Columnar::RecordBatch.new(
+            r_schema,
+            [
+              Querious::Columnar::Int64Array.from_nullable([1_i64, 2_i64, 5_i64], pool: pool),
+              Querious::Columnar::Int64Array.from_values([100_i64, 200_i64, 500_i64], pool: pool),
+              Querious::Columnar::Utf8ViewArray.from_nullable(["r1", "r2a", "r5"], pool: pool),
+            ] of Querious::Columnar::ColumnArray
+          )
+          begin
+            [false, true].each do |bl|
+              fschema = full_schema_for.call(Querious::JoinType::Inner)
+              j = Querious::Physical::HashJoinExec.new(
+                Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+                Querious::Physical::MemorySourceExec.new(r_schema, [uniq_r]),
+                [0], [0], Querious::JoinType::Inner, fschema,
+                build_left: bl, output_projection: proj
+              )
+              bs = j.execute(0, Querious::TaskContext.new(env)).collect_batches
+              begin
+                collect_i64_str.call(bs).should eq([
+                  {100_i64, "r1", 10_i64},
+                  {200_i64, "r2a", 20_i64},
+                ])
+              ensure
+                bs.each(&.release)
+              end
+            end
+          ensure
+            uniq_r.release
+          end
+
+          # 3. Left join (with non-empty right AND with empty right build side)
+          left_fschema = full_schema_for.call(Querious::JoinType::Left)
+          jl = Querious::Physical::HashJoinExec.new(
+            Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+            Querious::Physical::MemorySourceExec.new(r_schema, [r_batch]),
+            [0], [0], Querious::JoinType::Left, left_fschema,
+            output_projection: proj
+          )
+          bs = jl.execute(0, Querious::TaskContext.new(env)).collect_batches
+          begin
+            collect_i64_str.call(bs).should eq([
+              {nil, nil, 30_i64},
+              {nil, nil, 40_i64},
+              {100_i64, "r1", 10_i64},
+              {200_i64, "r2a", 20_i64},
+              {201_i64, nil, 20_i64},
+            ])
+          ensure
+            bs.each(&.release)
+          end
+
+          jl_empty = Querious::Physical::HashJoinExec.new(
+            Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+            Querious::Physical::MemorySourceExec.new(r_schema, [empty_r_batch]),
+            [0], [0], Querious::JoinType::Left, left_fschema,
+            output_projection: proj
+          )
+          bs = jl_empty.execute(0, Querious::TaskContext.new(env)).collect_batches
+          begin
+            collect_i64_str.call(bs).should eq([
+              {nil, nil, 10_i64},
+              {nil, nil, 20_i64},
+              {nil, nil, 30_i64},
+              {nil, nil, 40_i64},
+            ])
+          ensure
+            bs.each(&.release)
+          end
+
+          # 4. Right join (emits unmatched right rows with projected schema & null left cols)
+          right_fschema = full_schema_for.call(Querious::JoinType::Right)
+          jr = Querious::Physical::HashJoinExec.new(
+            Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+            Querious::Physical::MemorySourceExec.new(r_schema, [r_batch]),
+            [0], [0], Querious::JoinType::Right, right_fschema,
+            output_projection: proj
+          )
+          bs = jr.execute(0, Querious::TaskContext.new(env)).collect_batches
+          begin
+            collect_i64_str.call(bs).should eq([
+              {100_i64, "r1", 10_i64},
+              {200_i64, "r2a", 20_i64},
+              {201_i64, nil, 20_i64},
+              {500_i64, "r5", nil},
+              {600_i64, "rnull", nil},
+            ])
+          ensure
+            bs.each(&.release)
+          end
+
+          # 5. Full outer join (both unmatched left AND unmatched right with projected schema)
+          full_fschema = full_schema_for.call(Querious::JoinType::Full)
+          jf = Querious::Physical::HashJoinExec.new(
+            Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+            Querious::Physical::MemorySourceExec.new(r_schema, [r_batch]),
+            [0], [0], Querious::JoinType::Full, full_fschema,
+            output_projection: proj
+          )
+          bs = jf.execute(0, Querious::TaskContext.new(env)).collect_batches
+          begin
+            collect_i64_str.call(bs).should eq([
+              {nil, nil, 30_i64},
+              {nil, nil, 40_i64},
+              {100_i64, "r1", 10_i64},
+              {200_i64, "r2a", 20_i64},
+              {201_i64, nil, 20_i64},
+              {500_i64, "r5", nil},
+              {600_i64, "rnull", nil},
+            ])
+          ensure
+            bs.each(&.release)
+          end
+
+          # 6. LeftSemi & LeftAnti with output_projection=[2] (only lstr, dropping k and lv)
+          semi_j = Querious::Physical::HashJoinExec.new(
+            Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+            Querious::Physical::MemorySourceExec.new(r_schema, [r_batch]),
+            [0], [0], Querious::JoinType::LeftSemi, full_schema_for.call(Querious::JoinType::LeftSemi),
+            output_projection: [2]
+          )
+          semi_j.schema.column_names.should eq(["lstr"])
+          bs = semi_j.execute(0, Querious::TaskContext.new(env)).collect_batches
+          begin
+            vals = [] of String?
+            bs.each do |b|
+              c = b[0].as(Querious::Columnar::Utf8ViewArray)
+              b.row_count.times { |r| vals << c[r] }
+            end
+            vals.should eq(["l1", "l2"])
+          ensure
+            bs.each(&.release)
+          end
+
+          anti_j = Querious::Physical::HashJoinExec.new(
+            Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+            Querious::Physical::MemorySourceExec.new(r_schema, [r_batch]),
+            [0], [0], Querious::JoinType::LeftAnti, full_schema_for.call(Querious::JoinType::LeftAnti),
+            output_projection: [2]
+          )
+          anti_j.schema.column_names.should eq(["lstr"])
+          bs = anti_j.execute(0, Querious::TaskContext.new(env)).collect_batches
+          begin
+            vals = [] of String?
+            bs.each do |b|
+              c = b[0].as(Querious::Columnar::Utf8ViewArray)
+              b.row_count.times { |r| vals << c[r] }
+            end
+            vals.should eq([nil, "l4"])
+          ensure
+            bs.each(&.release)
+          end
+
+          # 7. Grace hash spill with output_projection on Full join
+          disk = Querious::DiskManager.new
+          begin
+            spill_env = Querious::RuntimeEnv.new(memory_pool: pool, disk_manager: disk, spill_memory_budget: 1_i64)
+            j_spill = Querious::Physical::HashJoinExec.new(
+              Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+              Querious::Physical::MemorySourceExec.new(r_schema, [r_batch]),
+              [0], [0], Querious::JoinType::Full, full_fschema,
+              output_projection: proj
+            )
+            bs = j_spill.execute(0, Querious::TaskContext.new(spill_env)).collect_batches
+            begin
+              collect_i64_str.call(bs).should eq([
+                {nil, nil, 30_i64},
+                {nil, nil, 40_i64},
+                {100_i64, "r1", 10_i64},
+                {200_i64, "r2a", 20_i64},
+                {201_i64, nil, 20_i64},
+                {500_i64, "r5", nil},
+                {600_i64, "rnull", nil},
+              ])
+            ensure
+              bs.each(&.release)
+            end
+            disk.spilled_bytes.should be > 0_i64
+          ensure
+            disk.cleanup
+          end
+        ensure
+          l_batch.release
+          r_batch.release
+          empty_r_batch.release
+        end
+      end
+    end
+  end
 end
