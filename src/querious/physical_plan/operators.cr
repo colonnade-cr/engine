@@ -224,12 +224,18 @@ module Querious
             remaining = @fetch.try { |f| f - @emitted }
             filtered : Columnar::RecordBatch? = nil
 
-            if remaining && @predicate.is_a?(PhysicalLike)
-              if sel = @predicate.as(PhysicalLike).eval_like_indices(batch, remaining, @pool)
-                begin
-                  if sel.empty?
-                    next
-                  end
+            max_matches = remaining.try do |r|
+              r >= batch.row_count.to_i64 ? nil : Math.max(0_i64, r).to_i32
+            end
+
+            if sel = @predicate.eval_filter_indices(batch, max_matches, @pool)
+              begin
+                if sel.empty?
+                  next
+                end
+                if sel.length == batch.row_count
+                  filtered = batch.retain
+                else
                   attached = batch.with_selection(sel, @pool)
                   filtered = if attached.selection.try(&.selectivity(attached.physical_row_count)).try { |s| s < @compact_threshold }
                                begin
@@ -240,10 +246,10 @@ module Querious
                              else
                                attached
                              end
-                ensure
-                  sel.release
-                  batch.release
                 end
+              ensure
+                sel.release
+                batch.release
               end
             end
 

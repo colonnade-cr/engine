@@ -1388,4 +1388,702 @@ describe "Execution Optimizations" do
       end
     end
   end
+
+  describe "9. Single-UInt64 (len, prefix4) Utf8View/BinaryView Fast Equality & IN Lists" do
+    it "handles Utf8View = / != across empty, inline <=12B, exact 12B, outline >12B, same-prefix collisions, nulls, >64 rows, and SelectionVector with zero leaks" do
+      with_checked_pool do |pool|
+        # 135 rows = 2 full 64-bit words + 7 trailing rows
+        n = 135
+        vals = Array(String?).new(n) do |i|
+          case i
+          when   0 then nil
+          when   1 then ""
+          when   2 then "a"
+          when   3 then "ab"
+          when   4 then "abc"
+          when   5 then "abcd"
+          when   6 then "123456789012"                     # exact 12B inline
+          when   7 then "123456789013"                     # exact 12B inline, same prefix
+          when   8 then "1234567890123"                    # 13B outline, same prefix
+          when   9 then "trace_aaaa_1"                     # 12B inline
+          when  10 then "trace_aaaa_2"                     # 12B inline, same prefix
+          when  11 then "trace_aaaa_long_1"                # 17B outline
+          when  12 then "trace_aaaa_long_2"                # 17B outline, same 4B prefix diff last byte
+          when  13 then "trace_aaaa_1_same_tail"           # 22B outline
+          when  14 then "trace_aaaa_2_same_tail"           # 22B outline, same prefix AND same last byte!
+          when  63 then "deadbeef0123456789abcdef01234567" # 32B trace_id at word boundary
+          when  64 then "deadbeef0123456789abcdef01234568" # 32B same prefix diff last
+          when  65 then nil
+          when 127 then ""
+          when 128 then "123456789012"
+          when 130 then "deadbeef0123456789abcdef01234567"
+          when 134 then "trace_aaaa_1_same_tail"
+          else
+            (i % 19 == 0) ? nil : "row_val_#{i}"
+          end
+        end
+        ids = Array(Int64).new(n) { |i| i.to_i64 }
+
+        schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
+          Querious::Columnar::Field.new("s", Querious::Columnar::DataType.utf8_view, nullable: true),
+        ])
+        batch = Querious::Columnar::RecordBatch.new(
+          schema,
+          [
+            Querious::Columnar::Int64Array.from_values(ids, pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_nullable(vals, pool: pool),
+          ] of Querious::Columnar::ColumnArray
+        )
+        # Also test a pre-selected batch skipping every 3rd row
+        sel_indices = Array(UInt32).new
+        n.times { |i| sel_indices << i.to_u32 unless i % 3 == 2 }
+        sel_batch = Querious::Columnar::RecordBatch.new(
+          schema,
+          [batch[0].retain, batch[1].retain] of Querious::Columnar::ColumnArray,
+          n,
+          Querious::Columnar::SelectionVector.from_indices(sel_indices, pool: pool)
+        )
+
+        # All-inline column (empty data_buffers) to exercise outline-against-all-inline O(1) path
+        inline_vals = Array(String?).new(70) { |i| i % 11 == 0 ? nil : "short_#{i}" }
+        inline_batch = Querious::Columnar::RecordBatch.new(
+          schema,
+          [
+            Querious::Columnar::Int64Array.from_values(Array(Int64).new(70, &.to_i64), pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_nullable(inline_vals, pool: pool),
+          ] of Querious::Columnar::ColumnArray
+        )
+
+        begin
+          col_expr = Querious::PhysicalColumn.new("s", 1, Querious::Columnar::DataType.utf8_view, true)
+          env = Querious::RuntimeEnv.new(memory_pool: pool)
+
+          targets = [
+            "",
+            "a",
+            "abcd",
+            "123456789012",
+            "1234567890123",
+            "trace_aaaa_1",
+            "trace_aaaa_long_1",
+            "trace_aaaa_1_same_tail",
+            "deadbeef0123456789abcdef01234567",
+            "nonexistent_outline_string_123456",
+          ]
+
+          targets.each do |target|
+            lit = Querious::PhysicalLiteral.new(Querious::ScalarValue.from(target))
+            [Querious::BinaryOp::Eq, Querious::BinaryOp::Neq].each do |op|
+              [false, true].each do |flipped|
+                pred = flipped ? Querious::PhysicalBinary.new(lit, op, col_expr, Querious::Columnar::DataType.boolean, true) : Querious::PhysicalBinary.new(col_expr, op, lit, Querious::Columnar::DataType.boolean, true)
+
+                # 1. Verify evaluate() BooleanArray (3VL + nulls + trailing bits)
+                res_arr = pred.evaluate(batch, pool).as(Querious::Columnar::BooleanArray)
+                begin
+                  expected_bools = vals.map do |v|
+                    if v.nil?
+                      nil
+                    else
+                      op.eq? ? (v == target) : (v != target)
+                    end
+                  end
+                  res_arr.to_a.should eq(expected_bools)
+                  res_arr.true_count.should eq(expected_bools.count { |b| b == true })
+                ensure
+                  res_arr.release
+                end
+
+                # 2. Verify FilterExec (fused eval_filter_indices) on dense batch
+                expected_ids = [] of Int64
+                vals.each_with_index do |v, idx|
+                  next if v.nil?
+                  if (op.eq? ? (v == target) : (v != target))
+                    expected_ids << idx.to_i64
+                  end
+                end
+
+                f = Querious::Physical::FilterExec.new(Querious::Physical::MemorySourceExec.new(schema, [batch]), pred)
+                fbs = f.execute(0, Querious::TaskContext.new(env)).collect_batches
+                begin
+                  actual_ids = [] of Int64
+                  fbs.each do |b|
+                    c = b[0].as(Querious::Columnar::Int64Array)
+                    if bsel = b.selection
+                      bsel.length.times { |k| actual_ids << c.raw_value(bsel[k].to_i32) }
+                    else
+                      b.row_count.times { |r| actual_ids << c.raw_value(r) }
+                    end
+                  end
+                  actual_ids.should eq(expected_ids)
+                ensure
+                  fbs.each(&.release)
+                end
+
+                # 3. Verify FilterExec on pre-selected batch + fetch LIMIT 2
+                expected_sel_ids = [] of Int64
+                sel_indices.each do |phys|
+                  v = vals[phys.to_i32]
+                  next if v.nil?
+                  if (op.eq? ? (v == target) : (v != target))
+                    expected_sel_ids << phys.to_i64
+                  end
+                end
+
+                f_sel = Querious::Physical::FilterExec.new(Querious::Physical::MemorySourceExec.new(schema, [sel_batch]), pred, fetch: 2_i64)
+                sbs = f_sel.execute(0, Querious::TaskContext.new(env)).collect_batches
+                begin
+                  actual_sel_ids = [] of Int64
+                  sbs.each do |b|
+                    c = b[0].as(Querious::Columnar::Int64Array)
+                    if bsel = b.selection
+                      bsel.length.times { |k| actual_sel_ids << c.raw_value(bsel[k].to_i32) }
+                    else
+                      b.row_count.times { |r| actual_sel_ids << c.raw_value(r) }
+                    end
+                  end
+                  actual_sel_ids.should eq(expected_sel_ids.first(2))
+                ensure
+                  sbs.each(&.release)
+                end
+              end
+            end
+          end
+
+          # Outline literal against all-inline column (empty data_buffers)
+          outline_lit = Querious::PhysicalLiteral.new(Querious::ScalarValue.from("long_outline_literal_not_in_inline_col"))
+          [Querious::BinaryOp::Eq, Querious::BinaryOp::Neq].each do |op|
+            pred = Querious::PhysicalBinary.new(col_expr, op, outline_lit, Querious::Columnar::DataType.boolean, true)
+            arr = pred.evaluate(inline_batch, pool).as(Querious::Columnar::BooleanArray)
+            begin
+              expected = inline_vals.map { |v| v.nil? ? nil : op.neq? }
+              arr.to_a.should eq(expected)
+            ensure
+              arr.release
+            end
+
+            f = Querious::Physical::FilterExec.new(Querious::Physical::MemorySourceExec.new(schema, [inline_batch]), pred, fetch: 5_i64)
+            bs = f.execute(0, Querious::TaskContext.new(env)).collect_batches
+            begin
+              actual = [] of Int64
+              bs.each do |b|
+                c = b[0].as(Querious::Columnar::Int64Array)
+                if bsel = b.selection
+                  bsel.length.times { |k| actual << c.raw_value(bsel[k].to_i32) }
+                else
+                  b.row_count.times { |r| actual << c.raw_value(r) }
+                end
+              end
+              expected_ids = op.eq? ? ([] of Int64) : (0...70).reject { |i| i % 11 == 0 }.first(5).map(&.to_i64)
+              actual.should eq(expected_ids)
+            ensure
+              bs.each(&.release)
+            end
+          end
+        ensure
+          batch.release
+          sel_batch.release
+          inline_batch.release
+        end
+      end
+    end
+
+    it "handles BinaryView = / != / IN / NOT IN and Utf8View small/large/nullable IN lists with zero leaks" do
+      with_checked_pool do |pool|
+        # BinaryViewArray with empty, inline <=12B, exact 12B, outline >12B, same-prefix collision, and nulls
+        b_vals : Array(Bytes?) = [
+          nil,
+          Bytes.empty,
+          Bytes[0x01, 0x02],
+          Bytes[0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4, 5, 6, 7, 8],         # 12B inline
+          Bytes[0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4, 5, 6, 7, 9],         # 12B inline diff last
+          Bytes[0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],  # 14B outline
+          Bytes[0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11],  # 14B outline diff last
+          Bytes[0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4, 5, 6, 7, 99, 9, 10], # 14B outline same prefix + same last
+          nil,
+        ]
+        # Repeat to > 64 rows (72 rows)
+        full_b_vals = Array(Bytes?).new(72) { |i| b_vals[i % b_vals.size] }
+        b_schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
+          Querious::Columnar::Field.new("bin", Querious::Columnar::DataType.binary_view, nullable: true),
+        ])
+        b_batch = Querious::Columnar::RecordBatch.new(
+          b_schema,
+          [
+            Querious::Columnar::Int64Array.from_values(Array(Int64).new(72, &.to_i64), pool: pool),
+            Querious::Columnar::BinaryViewArray.from_nullable(full_b_vals, pool: pool),
+          ] of Querious::Columnar::ColumnArray
+        )
+
+        # Utf8ViewArray for IN list tests (small <=4 inline, mixed <=16, large >16 with prefix collisions, and NULL in list)
+        s_vals = Array(String?).new(75) do |i|
+          case i % 15
+          when 0 then nil
+          when 1 then ""
+          when 2 then "auth"
+          when 3 then "pay"
+          when 4 then "123456789012"
+          when 5 then "trace_aaaa_outline_01"
+          when 6 then "trace_aaaa_outline_02"
+          when 7 then "trace_aaaa_outline_99"
+          when 8 then "other_short"
+          else        "trace_aaaa_outline_#{sprintf("%02d", i % 25)}"
+          end
+        end
+        s_schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
+          Querious::Columnar::Field.new("s", Querious::Columnar::DataType.utf8_view, nullable: true),
+        ])
+        s_batch = Querious::Columnar::RecordBatch.new(
+          s_schema,
+          [
+            Querious::Columnar::Int64Array.from_values(Array(Int64).new(75, &.to_i64), pool: pool),
+            Querious::Columnar::Utf8ViewArray.from_nullable(s_vals, pool: pool),
+          ] of Querious::Columnar::ColumnArray
+        )
+
+        begin
+          env = Querious::RuntimeEnv.new(memory_pool: pool)
+          b_col = Querious::PhysicalColumn.new("bin", 1, Querious::Columnar::DataType.binary_view, true)
+
+          # BinaryView = / !=
+          [Bytes.empty, b_vals[3].not_nil!, b_vals[5].not_nil!].each do |target|
+            lit = Querious::PhysicalLiteral.new(Querious::ScalarValue.from(target))
+            [Querious::BinaryOp::Eq, Querious::BinaryOp::Neq].each do |op|
+              pred = Querious::PhysicalBinary.new(b_col, op, lit, Querious::Columnar::DataType.boolean, true)
+              res = pred.evaluate(b_batch, pool).as(Querious::Columnar::BooleanArray)
+              begin
+                res.to_a.should eq(full_b_vals.map { |v| v.nil? ? nil : (op.eq? ? (v == target) : (v != target)) })
+              ensure
+                res.release
+              end
+
+              f = Querious::Physical::FilterExec.new(Querious::Physical::MemorySourceExec.new(b_schema, [b_batch]), pred)
+              fbs = f.execute(0, Querious::TaskContext.new(env)).collect_batches
+              begin
+                got = [] of Int64
+                fbs.each do |b|
+                  c = b[0].as(Querious::Columnar::Int64Array)
+                  if bsel = b.selection
+                    bsel.length.times { |k| got << c.raw_value(bsel[k].to_i32) }
+                  else
+                    b.row_count.times { |r| got << c.raw_value(r) }
+                  end
+                end
+                exp = [] of Int64
+                full_b_vals.each_with_index { |v, i| exp << i.to_i64 if !v.nil? && (op.eq? ? (v == target) : (v != target)) }
+                got.should eq(exp)
+              ensure
+                fbs.each(&.release)
+              end
+            end
+          end
+
+          # BinaryView IN / NOT IN
+          b_list = [
+            Querious::PhysicalLiteral.new(Querious::ScalarValue.from(Bytes.empty)).as(Querious::PhysicalExpr),
+            Querious::PhysicalLiteral.new(Querious::ScalarValue.from(b_vals[3].not_nil!)).as(Querious::PhysicalExpr),
+            Querious::PhysicalLiteral.new(Querious::ScalarValue.from(b_vals[5].not_nil!)).as(Querious::PhysicalExpr),
+          ]
+          b_target_set = [Bytes.empty, b_vals[3].not_nil!, b_vals[5].not_nil!]
+          [false, true].each do |neg|
+            in_expr = Querious::PhysicalInList.new(b_col, b_list, negated: neg, nullable: true)
+            arr = in_expr.evaluate(b_batch, pool).as(Querious::Columnar::BooleanArray)
+            begin
+              arr.to_a.should eq(full_b_vals.map { |v| v.nil? ? nil : (neg ? !b_target_set.includes?(v) : b_target_set.includes?(v)) })
+            ensure
+              arr.release
+            end
+          end
+
+          # Utf8View IN / NOT IN: (a) small <= 4 inline, (b) large > 16 with prefix collisions, (c) list containing NULL
+          s_col = Querious::PhysicalColumn.new("s", 1, Querious::Columnar::DataType.utf8_view, true)
+          small_inline_lits = ["", "auth", "123456789012"]
+          large_lits = Array(String).new(22) { |k| "trace_aaaa_outline_#{sprintf("%02d", k)}" } + ["auth", ""]
+
+          [
+            {small_inline_lits, false},
+            {large_lits, false},
+            {small_inline_lits, true}, # list includes NULL!
+          ].each do |lits, with_null|
+            exprs = lits.map { |s| Querious::PhysicalLiteral.new(Querious::ScalarValue.from(s)).as(Querious::PhysicalExpr) }
+            exprs << Querious::PhysicalLiteral.new(Querious::ScalarValue.null(Querious::Columnar::DataType.utf8_view)) if with_null
+            lset = lits.to_set
+
+            [false, true].each do |neg|
+              in_expr = Querious::PhysicalInList.new(s_col, exprs, negated: neg, nullable: true)
+
+              # Check evaluate() exact SQL 3VL
+              arr = in_expr.evaluate(s_batch, pool).as(Querious::Columnar::BooleanArray)
+              begin
+                expected_bools = s_vals.map do |v|
+                  if v.nil?
+                    nil
+                  elsif lset.includes?(v)
+                    !neg
+                  elsif with_null
+                    nil
+                  else
+                    neg
+                  end
+                end
+                arr.to_a.should eq(expected_bools)
+              ensure
+                arr.release
+              end
+
+              # Check FilterExec (fused eval_filter_indices)
+              f = Querious::Physical::FilterExec.new(Querious::Physical::MemorySourceExec.new(s_schema, [s_batch]), in_expr)
+              fbs = f.execute(0, Querious::TaskContext.new(env)).collect_batches
+              begin
+                got = [] of Int64
+                fbs.each do |b|
+                  c = b[0].as(Querious::Columnar::Int64Array)
+                  if bsel = b.selection
+                    bsel.length.times { |k| got << c.raw_value(bsel[k].to_i32) }
+                  else
+                    b.row_count.times { |r| got << c.raw_value(r) }
+                  end
+                end
+                exp = [] of Int64
+                s_vals.each_with_index do |v, i|
+                  next if v.nil?
+                  if lset.includes?(v)
+                    exp << i.to_i64 unless neg
+                  elsif !with_null && neg
+                    exp << i.to_i64
+                  end
+                end
+                got.should eq(exp)
+              ensure
+                fbs.each(&.release)
+              end
+            end
+          end
+        ensure
+          b_batch.release
+          s_batch.release
+        end
+      end
+    end
+  end
+
+  describe "10. 64-Row Packed Bitmask Numeric/Timestamp Comparisons & Fused FilterExec" do
+    it "evaluates =, !=, <, <=, >, >= across Int32, Int64, UInt32, UInt64, Float32, Float64 (NaN, -0.0), Timestamp, >64 rows + tail, nulls, and column-vs-column with zero leaks" do
+      with_checked_pool do |pool|
+        n = 137 # 2 * 64 + 9 trailing rows
+        rng = Random.new(99)
+        ops = [
+          Querious::BinaryOp::Eq,
+          Querious::BinaryOp::Neq,
+          Querious::BinaryOp::Lt,
+          Querious::BinaryOp::Lte,
+          Querious::BinaryOp::Gt,
+          Querious::BinaryOp::Gte,
+        ]
+        env = Querious::RuntimeEnv.new(memory_pool: pool)
+
+        # Helper to verify evaluate() + FilterExec (dense + pre-selected) for any typed column
+        verify_num = ->(dt : Querious::Columnar::DataType, col : Querious::Columnar::ColumnArray, sv : Querious::ScalarValue, expected_fn : Proc(Querious::BinaryOp, Array(Bool?))) do
+          schema = Querious::Columnar::Schema.new([
+            Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
+            Querious::Columnar::Field.new("v", dt, nullable: true),
+          ])
+          batch = Querious::Columnar::RecordBatch.new(
+            schema,
+            [
+              Querious::Columnar::Int64Array.from_values(Array(Int64).new(n, &.to_i64), pool: pool),
+              col.retain,
+            ] of Querious::Columnar::ColumnArray
+          )
+          sel_idx = Array(UInt32).new
+          n.times { |i| sel_idx << i.to_u32 if i.even? }
+          sel_batch = Querious::Columnar::RecordBatch.new(
+            schema,
+            [batch[0].retain, batch[1].retain] of Querious::Columnar::ColumnArray,
+            n,
+            Querious::Columnar::SelectionVector.from_indices(sel_idx, pool: pool)
+          )
+          begin
+            col_expr = Querious::PhysicalColumn.new("v", 1, dt, true)
+            lit_expr = Querious::PhysicalLiteral.new(sv)
+            ops.each do |op|
+              expected = expected_fn.call(op)
+              pred = Querious::PhysicalBinary.new(col_expr, op, lit_expr, Querious::Columnar::DataType.boolean, true)
+              res = pred.evaluate(batch, pool).as(Querious::Columnar::BooleanArray)
+              begin
+                res.to_a.should eq(expected)
+                res.true_count.should eq(expected.count { |b| b == true })
+              ensure
+                res.release
+              end
+
+              # FilterExec on dense batch
+              f = Querious::Physical::FilterExec.new(Querious::Physical::MemorySourceExec.new(schema, [batch]), pred)
+              fbs = f.execute(0, Querious::TaskContext.new(env)).collect_batches
+              begin
+                got = [] of Int64
+                fbs.each do |b|
+                  c = b[0].as(Querious::Columnar::Int64Array)
+                  if bsel = b.selection
+                    bsel.length.times { |k| got << c.raw_value(bsel[k].to_i32) }
+                  else
+                    b.row_count.times { |r| got << c.raw_value(r) }
+                  end
+                end
+                exp_ids = [] of Int64
+                expected.each_with_index { |b, idx| exp_ids << idx.to_i64 if b == true }
+                got.should eq(exp_ids)
+              ensure
+                fbs.each(&.release)
+              end
+
+              # FilterExec on pre-selected batch with fetch LIMIT 3
+              fs = Querious::Physical::FilterExec.new(Querious::Physical::MemorySourceExec.new(schema, [sel_batch]), pred, fetch: 3_i64)
+              sbs = fs.execute(0, Querious::TaskContext.new(env)).collect_batches
+              begin
+                got_s = [] of Int64
+                sbs.each do |b|
+                  c = b[0].as(Querious::Columnar::Int64Array)
+                  if bsel = b.selection
+                    bsel.length.times { |k| got_s << c.raw_value(bsel[k].to_i32) }
+                  else
+                    b.row_count.times { |r| got_s << c.raw_value(r) }
+                  end
+                end
+                exp_s = sel_idx.select { |p| expected[p.to_i32] == true }.first(3).map(&.to_i64)
+                got_s.should eq(exp_s)
+              ensure
+                sbs.each(&.release)
+              end
+            end
+          ensure
+            batch.release
+            sel_batch.release
+          end
+        end
+
+        cmp_scalar = ->(a : Int32 | Int64 | UInt32 | UInt64 | Float32 | Float64, b : Int32 | Int64 | UInt32 | UInt64 | Float32 | Float64, op : Querious::BinaryOp) do
+          case op
+          when .eq?  then a == b
+          when .neq? then a != b
+          when .lt?  then a < b
+          when .lte? then a <= b
+          when .gt?  then a > b
+          else            a >= b
+          end
+        end
+
+        # 1. Int32
+        i32_vals = Array(Int32?).new(n) { |i| i % 13 == 0 ? nil : (i == 63 ? 50 : (i == 64 ? 50 : rng.rand(-100..100))) }
+        i32_col = Querious::Columnar::Int32Array.from_nullable(i32_vals, pool: pool)
+        begin
+          verify_num.call(Querious::Columnar::DataType.int32, i32_col, Querious::ScalarValue.from(50_i32), ->(op : Querious::BinaryOp) {
+            i32_vals.map { |v| v.nil? ? nil : cmp_scalar.call(v, 50_i32, op) }
+          })
+        ensure
+          i32_col.release
+        end
+
+        # 2. Int64 + Timestamp(Nanosecond)
+        base_ts = 1_700_000_000_000_000_000_i64
+        ts_vals = Array(Int64?).new(n) { |i| i % 17 == 0 ? nil : base_ts + (i - 64).to_i64 * 1_000_i64 }
+        ts_dt = Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond)
+        ts_col = Querious::Columnar::Int64Array.from_nullable(ts_vals, pool: pool, data_type: ts_dt)
+        begin
+          verify_num.call(ts_dt, ts_col, Querious::ScalarValue.new(ts_dt, base_ts), ->(op : Querious::BinaryOp) {
+            ts_vals.map { |v| v.nil? ? nil : cmp_scalar.call(v, base_ts, op) }
+          })
+        ensure
+          ts_col.release
+        end
+
+        # 3. UInt32 & UInt64 (including high bit > Int64::MAX)
+        u32_vals = Array(UInt32?).new(n) { |i| i % 19 == 0 ? nil : (i == 1 ? UInt32::MAX : (i.to_u32 * 1_000_000_u32)) }
+        u32_col = Querious::Columnar::UInt32Array.from_nullable(u32_vals, pool: pool)
+        u64_vals = Array(UInt64?).new(n) { |i| i % 23 == 0 ? nil : (i == 2 ? UInt64::MAX : (i.to_u64 * 100_000_000_000_u64)) }
+        u64_col = Querious::Columnar::UInt64Array.from_nullable(u64_vals, pool: pool)
+        begin
+          verify_num.call(Querious::Columnar::DataType.uint32, u32_col, Querious::ScalarValue.from(64_000_000_u32), ->(op : Querious::BinaryOp) {
+            u32_vals.map { |v| v.nil? ? nil : cmp_scalar.call(v, 64_000_000_u32, op) }
+          })
+          verify_num.call(Querious::Columnar::DataType.uint64, u64_col, Querious::ScalarValue.from(6_400_000_000_000_u64), ->(op : Querious::BinaryOp) {
+            u64_vals.map { |v| v.nil? ? nil : cmp_scalar.call(v, 6_400_000_000_000_u64, op) }
+          })
+        ensure
+          u32_col.release
+          u64_col.release
+        end
+
+        # 4. Float64 & Float32 with NaN, -NaN, -0.0, +0.0, -Inf, +Inf, nulls
+        f64_vals = Array(Float64?).new(n) do |i|
+          case i
+          when   0 then nil
+          when   1 then Float64::NAN
+          when   2 then -Float64::NAN
+          when   3 then -0.0
+          when   4 then 0.0
+          when   5 then -Float64::INFINITY
+          when   6 then Float64::INFINITY
+          when  63 then Float64::NAN
+          when  64 then -0.0
+          when 127 then nil
+          when 136 then 0.0
+          else          (i - 68).to_f64 * 0.5
+          end
+        end
+        f64_col = Querious::Columnar::Float64Array.from_nullable(f64_vals, pool: pool)
+        f32_vals = f64_vals.map { |v| v.try(&.to_f32) }
+        f32_col = Querious::Columnar::Float32Array.from_nullable(f32_vals, pool: pool)
+        begin
+          # Against 0.0 (checks -0.0 == 0.0 and NaN != 0.0, NaN < 0.0 == false, etc.)
+          verify_num.call(Querious::Columnar::DataType.float64, f64_col, Querious::ScalarValue.from(0.0_f64), ->(op : Querious::BinaryOp) {
+            f64_vals.map { |v| v.nil? ? nil : cmp_scalar.call(v, 0.0_f64, op) }
+          })
+          verify_num.call(Querious::Columnar::DataType.float32, f32_col, Querious::ScalarValue.from(0.0_f32), ->(op : Querious::BinaryOp) {
+            f32_vals.map { |v| v.nil? ? nil : cmp_scalar.call(v, 0.0_f32, op) }
+          })
+          # Against NaN literal (NaN == NaN is false, NaN != NaN is true)
+          verify_num.call(Querious::Columnar::DataType.float64, f64_col, Querious::ScalarValue.from(Float64::NAN), ->(op : Querious::BinaryOp) {
+            f64_vals.map { |v| v.nil? ? nil : cmp_scalar.call(v, Float64::NAN, op) }
+          })
+        ensure
+          f64_col.release
+          f32_col.release
+        end
+
+        # 5. Column-vs-column primitive comparison (with nulls on left and right)
+        pair_schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("a", Querious::Columnar::DataType.int64, nullable: true),
+          Querious::Columnar::Field.new("b", Querious::Columnar::DataType.int64, nullable: true),
+        ])
+        a_vals = Array(Int64?).new(n) { |i| i % 11 == 0 ? nil : i.to_i64 }
+        b_vals = Array(Int64?).new(n) { |i| i % 13 == 0 ? nil : (n - i).to_i64 }
+        pair_batch = Querious::Columnar::RecordBatch.new(
+          pair_schema,
+          [
+            Querious::Columnar::Int64Array.from_nullable(a_vals, pool: pool),
+            Querious::Columnar::Int64Array.from_nullable(b_vals, pool: pool),
+          ] of Querious::Columnar::ColumnArray
+        )
+        begin
+          ca = Querious::PhysicalColumn.new("a", 0, Querious::Columnar::DataType.int64, true)
+          cb = Querious::PhysicalColumn.new("b", 1, Querious::Columnar::DataType.int64, true)
+          ops.each do |op|
+            pred = Querious::PhysicalBinary.new(ca, op, cb, Querious::Columnar::DataType.boolean, true)
+            res = pred.evaluate(pair_batch, pool).as(Querious::Columnar::BooleanArray)
+            begin
+              expected = a_vals.zip(b_vals).map { |av, bv| (av.nil? || bv.nil?) ? nil : cmp_scalar.call(av, bv, op) }
+              res.to_a.should eq(expected)
+            ensure
+              res.release
+            end
+          end
+        ensure
+          pair_batch.release
+        end
+      end
+    end
+
+    it "fuses FilterExec AND conjuncts (same-column range, cross-column, nested AND, AND + non-fused) and stops upstream early on LIMIT with zero leaks" do
+      with_checked_pool do |pool|
+        ts_dt = Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond)
+        schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
+          Querious::Columnar::Field.new("svc", Querious::Columnar::DataType.utf8_view, nullable: true),
+          Querious::Columnar::Field.new("dur", Querious::Columnar::DataType.int64, nullable: true),
+          Querious::Columnar::Field.new("ts", ts_dt, nullable: true),
+        ])
+
+        # 5 batches x 150 rows each -> verify LIMIT stops pulling after batch 1!
+        batches_in = Array(Querious::Columnar::RecordBatch).new(5) do |bidx|
+          ids = Array(Int64).new(150) { |r| (bidx * 150 + r).to_i64 }
+          svcs = Array(String?).new(150) do |r|
+            if r % 23 == 0
+              nil
+            elsif r % 3 == 0
+              "auth-svc"
+            else
+              "other-long-service-name-#{r}"
+            end
+          end
+          durs = Array(Int64?).new(150) { |r| r % 19 == 0 ? nil : (r * 10).to_i64 }
+          tss = Array(Int64?).new(150) { |r| r % 29 == 0 ? nil : (1000 + bidx * 150 + r).to_i64 }
+          Querious::Columnar::RecordBatch.new(
+            schema,
+            [
+              Querious::Columnar::Int64Array.from_values(ids, pool: pool),
+              Querious::Columnar::Utf8ViewArray.from_nullable(svcs, pool: pool),
+              Querious::Columnar::Int64Array.from_nullable(durs, pool: pool),
+              Querious::Columnar::Int64Array.from_nullable(tss, pool: pool, data_type: ts_dt),
+            ] of Querious::Columnar::ColumnArray
+          )
+        end
+
+        begin
+          env = Querious::RuntimeEnv.new(memory_pool: pool)
+          col_svc = Querious::PhysicalColumn.new("svc", 1, Querious::Columnar::DataType.utf8_view, true)
+          col_dur = Querious::PhysicalColumn.new("dur", 2, Querious::Columnar::DataType.int64, true)
+          col_ts = Querious::PhysicalColumn.new("ts", 3, ts_dt, true)
+
+          collect_ids = ->(plan : Querious::ExecutionPlan) do
+            bs = plan.execute(0, Querious::TaskContext.new(env)).collect_batches
+            res = [] of Int64
+            begin
+              bs.each do |b|
+                c = b[0].as(Querious::Columnar::Int64Array)
+                if bsel = b.selection
+                  bsel.length.times { |k| res << c.raw_value(bsel[k].to_i32) }
+                else
+                  b.row_count.times { |r| res << c.raw_value(r) }
+                end
+              end
+            ensure
+              bs.each(&.release)
+            end
+            res
+          end
+
+          # 1. Same-column Timestamp range `ts >= 1020 AND ts < 1060` with fetch=5 -> pulls only 1 batch!
+          p_range = Querious::PhysicalBinary.new(
+            Querious::PhysicalBinary.new(col_ts, Querious::BinaryOp::Gte, Querious::PhysicalLiteral.new(Querious::ScalarValue.new(ts_dt, 1020_i64)), Querious::Columnar::DataType.boolean, true),
+            Querious::BinaryOp::And,
+            Querious::PhysicalBinary.new(col_ts, Querious::BinaryOp::Lt, Querious::PhysicalLiteral.new(Querious::ScalarValue.new(ts_dt, 1060_i64)), Querious::Columnar::DataType.boolean, true),
+            Querious::Columnar::DataType.boolean, true
+          )
+          src1 = BatchCountingSourceExec.new(schema, batches_in)
+          f1 = Querious::Physical::FilterExec.new(src1, p_range, fetch: 5_i64)
+          expected_r1 = (20...60).reject { |r| r % 29 == 0 }.first(5).map(&.to_i64)
+          collect_ids.call(f1).should eq(expected_r1)
+          src1.batches_pulled.should eq(1)
+
+          # 2. Cross-column `svc = 'auth-svc' AND dur >= 300` with fetch=7 -> pulls only 1 batch!
+          p_svc = Querious::PhysicalBinary.new(col_svc, Querious::BinaryOp::Eq, Querious::PhysicalLiteral.new(Querious::ScalarValue.from("auth-svc")), Querious::Columnar::DataType.boolean, true)
+          p_dur = Querious::PhysicalBinary.new(col_dur, Querious::BinaryOp::Gte, Querious::PhysicalLiteral.new(Querious::ScalarValue.from(300_i64)), Querious::Columnar::DataType.boolean, true)
+          p_cross = Querious::PhysicalBinary.new(p_svc, Querious::BinaryOp::And, p_dur, Querious::Columnar::DataType.boolean, true)
+          src2 = BatchCountingSourceExec.new(schema, batches_in)
+          f2 = Querious::Physical::FilterExec.new(src2, p_cross, fetch: 7_i64)
+          expected_r2 = (0...150).select { |r| r % 23 != 0 && r % 3 == 0 && r % 19 != 0 && r * 10 >= 300 }.first(7).map(&.to_i64)
+          collect_ids.call(f2).should eq(expected_r2)
+          src2.batches_pulled.should eq(1)
+
+          # 3. Nested AND + non-fused arithmetic predicate: `(svc = 'auth-svc' AND dur >= 300) AND (dur + 50 < 1000)`
+          dur_plus = Querious::PhysicalBinary.new(col_dur, Querious::BinaryOp::Add, Querious::PhysicalLiteral.new(Querious::ScalarValue.from(50_i64)), Querious::Columnar::DataType.int64, true)
+          p_non_fused = Querious::PhysicalBinary.new(dur_plus, Querious::BinaryOp::Lt, Querious::PhysicalLiteral.new(Querious::ScalarValue.from(1000_i64)), Querious::Columnar::DataType.boolean, true)
+          p_nested = Querious::PhysicalBinary.new(p_cross, Querious::BinaryOp::And, p_non_fused, Querious::Columnar::DataType.boolean, true)
+          f3 = Querious::Physical::FilterExec.new(Querious::Physical::MemorySourceExec.new(schema, [batches_in[0]]), p_nested)
+          expected_r3 = (0...150).select { |r| r % 23 != 0 && r % 3 == 0 && r % 19 != 0 && r * 10 >= 300 && (r * 10 + 50) < 1000 }.map(&.to_i64)
+          collect_ids.call(f3).should eq(expected_r3)
+
+          # 4. Comparison against SQL NULL literal must return 0 rows
+          p_null = Querious::PhysicalBinary.new(col_dur, Querious::BinaryOp::Neq, Querious::PhysicalLiteral.new(Querious::ScalarValue.null(Querious::Columnar::DataType.int64)), Querious::Columnar::DataType.boolean, true)
+          f4 = Querious::Physical::FilterExec.new(Querious::Physical::MemorySourceExec.new(schema, [batches_in[0]]), p_null)
+          collect_ids.call(f4).should eq([] of Int64)
+        ensure
+          batches_in.each(&.release)
+        end
+      end
+    end
+  end
 end

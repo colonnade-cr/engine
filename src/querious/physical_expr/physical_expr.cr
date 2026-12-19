@@ -18,6 +18,19 @@ module Querious
     # `batch.row_count` (logical rows). Caller owns the returned array and must
     # `#release` it.
     abstract def evaluate(batch : Columnar::RecordBatch, pool : Columnar::MemoryPool) : Columnar::ColumnArray
+
+    # Fused filter evaluation producing matching logical row indices directly
+    # (skipping intermediate `BooleanArray` allocation and supporting early
+    # termination when `max_matches` is provided).
+    # Returns `nil` when this expression does not have a fused index fast path.
+    def eval_filter_indices(
+      batch : Columnar::RecordBatch,
+      max_matches : Int32? = nil,
+      pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+    ) : Columnar::SelectionVector?
+      nil
+    end
+
     abstract def to_s(io : IO) : Nil
   end
 
@@ -1009,12 +1022,195 @@ module Querious
     end
   end
 
+  # Precomputed 16-byte Arrow `StringView` match signature for single-`UInt64`
+  # `(length, prefix4)` fast rejection and 2-`UInt64` inline equality.
+  struct ViewEqTarget
+    getter header : UInt64
+    getter tail : UInt64
+    getter bytes : Bytes
+    getter? inline : Bool
+
+    def initialize(@bytes : Bytes)
+      len = @bytes.size
+      @inline = len <= Columnar::StringView::INLINE_MAX_LEN
+      @header = 0_u64
+      @tail = 0_u64
+      {% unless flag?(:big_endian) %}
+        if @inline
+          sv = Columnar::StringView.make_inline(@bytes.to_unsafe, len)
+          p = pointerof(sv).as(Pointer(UInt64))
+          @header = p[0]
+          @tail = p[1]
+        else
+          sv = Columnar::StringView.make_outline(@bytes.to_unsafe, len, 0, 0)
+          p = pointerof(sv).as(Pointer(UInt64))
+          @header = p[0]
+        end
+      {% end %}
+    end
+  end
+
+  # Zero-allocation membership matcher for `Utf8ViewArray` / `BinaryViewArray`
+  # against a constant `IN (...)` literal list using packed `(length, prefix4)`
+  # headers and inline 16-byte view comparison.
+  class ViewInSet
+    SMALL_THRESHOLD = 16
+
+    getter headers : Array(UInt64)
+    getter tails : Array(UInt64)
+    getter bytes_list : Array(Bytes)
+    getter? all_inline : Bool
+    getter? small : Bool
+    getter header_map : Hash(UInt64, Int32)?
+    getter collisions : Array(Array(Int32))
+
+    def initialize(literals : Array(Bytes))
+      @headers = Array(UInt64).new
+      @tails = Array(UInt64).new
+      @bytes_list = Array(Bytes).new
+      @collisions = Array(Array(Int32)).new
+      @all_inline = true
+      seen = Set(Bytes).new
+
+      literals.each do |b|
+        next unless seen.add?(b)
+        t = ViewEqTarget.new(b)
+        @headers << t.header
+        @tails << t.tail
+        @bytes_list << b
+        @all_inline = false unless t.inline?
+      end
+
+      @small = @headers.size <= SMALL_THRESHOLD
+      if !@small
+        {% unless flag?(:big_endian) %}
+          map = Hash(UInt64, Int32).new(@headers.size)
+          @headers.each_with_index do |h, idx|
+            if existing = map[h]?
+              if existing >= 0
+                bucket_idx = @collisions.size
+                @collisions << [existing, idx]
+                map[h] = -(bucket_idx + 1)
+              else
+                @collisions[-(existing + 1)] << idx
+              end
+            else
+              map[h] = idx
+            end
+          end
+          @header_map = map
+        {% else %}
+          @header_map = nil
+        {% end %}
+      else
+        @header_map = nil
+      end
+    end
+
+    def empty? : Bool
+      @bytes_list.empty?
+    end
+
+    @[AlwaysInline]
+    def includes_at?(col : Columnar::Utf8ViewArray | Columnar::BinaryViewArray, phys : Int32) : Bool
+      return false if @bytes_list.empty?
+      {% unless flag?(:big_endian) %}
+        u64_ptr = col.views_ptr.as(Pointer(UInt64))
+        base = phys << 1
+        hdr = u64_ptr[base]
+
+        if @small
+          n = @headers.size
+          h_ptr = @headers.to_unsafe
+          t_ptr = @tails.to_unsafe
+          if @all_inline
+            tail = u64_ptr[base | 1]
+            k = 0
+            while k < n
+              return true if hdr == h_ptr[k] && tail == t_ptr[k]
+              k += 1
+            end
+            false
+          else
+            b_ptr = @bytes_list.to_unsafe
+            k = 0
+            while k < n
+              if hdr == h_ptr[k]
+                b = b_ptr[k]
+                if b.size <= Columnar::StringView::INLINE_MAX_LEN
+                  return true if u64_ptr[base | 1] == t_ptr[k]
+                else
+                  return true if outline_tail_matches?(col, phys, b)
+                end
+              end
+              k += 1
+            end
+            false
+          end
+        else
+          map = @header_map.not_nil!
+          idx = map.fetch(hdr, Int32::MIN)
+          return false if idx == Int32::MIN
+          t_ptr = @tails.to_unsafe
+          b_ptr = @bytes_list.to_unsafe
+          if idx >= 0
+            b = b_ptr[idx]
+            if b.size <= Columnar::StringView::INLINE_MAX_LEN
+              u64_ptr[base | 1] == t_ptr[idx]
+            else
+              outline_tail_matches?(col, phys, b)
+            end
+          else
+            bucket = @collisions[-(idx + 1)]
+            k = 0
+            bn = bucket.size
+            tail = u64_ptr[base | 1]
+            while k < bn
+              ci = bucket[k]
+              b = b_ptr[ci]
+              if b.size <= Columnar::StringView::INLINE_MAX_LEN
+                return true if tail == t_ptr[ci]
+              else
+                return true if outline_tail_matches?(col, phys, b)
+              end
+              k += 1
+            end
+            false
+          end
+        end
+      {% else %}
+        @bytes_list.each do |b|
+          return true if col.equals_bytes?(phys, b)
+        end
+        false
+      {% end %}
+    end
+
+    @[AlwaysInline]
+    private def outline_tail_matches?(
+      col : Columnar::Utf8ViewArray | Columnar::BinaryViewArray,
+      phys : Int32,
+      target : Bytes,
+    ) : Bool
+      return false if col.data_buffers.empty?
+      v = col.views_ptr[phys]
+      rem_len = target.size - 4
+      src = col.data_buffers.to_unsafe[v.buffer_index].data_ptr + v.buffer_offset + 4
+      tptr = target.to_unsafe + 4
+      src[rem_len - 1] == tptr[rem_len - 1] &&
+        LibC.memcmp(src.as(Void*), tptr.as(Void*), (rem_len - 1).to_u64) == 0
+    end
+  end
+
   class PhysicalBinary < PhysicalExpr
     getter left : PhysicalExpr
     getter op : BinaryOp
     getter right : PhysicalExpr
     getter data_type : Columnar::DataType
     getter? nullable : Bool
+
+    @right_view_target : ViewEqTarget? = nil
+    @left_view_target : ViewEqTarget? = nil
 
     def initialize(
       @left : PhysicalExpr,
@@ -1023,12 +1219,26 @@ module Querious
       @data_type : Columnar::DataType,
       @nullable : Bool,
     )
+      if @op.eq? || @op.neq?
+        if (rlit = @right.as?(PhysicalLiteral)) && !rlit.value.null?
+          case rv = rlit.value.value
+          when String then @right_view_target = ViewEqTarget.new(rv.to_slice)
+          when Bytes  then @right_view_target = ViewEqTarget.new(rv)
+          end
+        end
+        if (llit = @left.as?(PhysicalLiteral)) && !llit.value.null?
+          case lv = llit.value.value
+          when String then @left_view_target = ViewEqTarget.new(lv.to_slice)
+          when Bytes  then @left_view_target = ViewEqTarget.new(lv)
+          end
+        end
+      end
     end
 
     def evaluate(batch : Columnar::RecordBatch, pool : Columnar::MemoryPool) : Columnar::ColumnArray
       # Scalar fast path: avoids broadcasting right-hand literal into an N-row buffer.
       if (rlit = @right.as?(PhysicalLiteral)) && !rlit.value.null?
-        if result = eval_array_scalar(@left, rlit.value, @op, batch, pool)
+        if result = eval_array_scalar(@left, rlit.value, @op, batch, pool, @right_view_target)
           return result
         end
       end
@@ -1036,7 +1246,7 @@ module Querious
       # Flipped scalar fast path for commutative / reversible ops.
       if (llit = @left.as?(PhysicalLiteral)) && !llit.value.null?
         if flipped = flip_op(@op)
-          if result = eval_array_scalar(@right, llit.value, flipped, batch, pool)
+          if result = eval_array_scalar(@right, llit.value, flipped, batch, pool, @left_view_target)
             return result
           end
         end
@@ -1065,6 +1275,44 @@ module Querious
       end
     end
 
+    # Fused filter evaluation producing matching logical row indices directly
+    # without allocating intermediate `BooleanArray`s, honoring `max_matches`
+    # early termination for pushed-down `LIMIT`s.
+    def eval_filter_indices(
+      batch : Columnar::RecordBatch,
+      max_matches : Int32? = nil,
+      pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+    ) : Columnar::SelectionVector?
+      len = batch.row_count
+      if len == 0 || (max_matches && max_matches <= 0)
+        if @op.and? || @op.comparison?
+          return Columnar::SelectionVector.new(Columnar::AlignedBuffer.allocate(0, pool: pool, zero: false), 0)
+        end
+        return nil
+      end
+
+      cap = max_matches ? Math.min(len, max_matches) : len
+
+      if @op.and?
+        return eval_and_filter_indices(batch, max_matches, len, cap, pool)
+      end
+
+      return nil unless @op.comparison?
+
+      # Column op Literal (or flipped Literal op Column)
+      if (lcol = @left.as?(PhysicalColumn)) && (rlit = @right.as?(PhysicalLiteral))
+        return eval_col_lit_filter_indices(batch, lcol.index, rlit.value, @op, @right_view_target, len, cap, pool)
+      elsif (rcol = @right.as?(PhysicalColumn)) && (llit = @left.as?(PhysicalLiteral))
+        if flipped = flip_op(@op)
+          return eval_col_lit_filter_indices(batch, rcol.index, llit.value, flipped, @left_view_target, len, cap, pool)
+        end
+      elsif (lcol = @left.as?(PhysicalColumn)) && (rcol = @right.as?(PhysicalColumn))
+        return eval_col_col_filter_indices(batch, lcol.index, rcol.index, @op, len, cap, pool)
+      end
+
+      nil
+    end
+
     def to_s(io : IO) : Nil
       io << '(' << @left << ' ' << @op.symbol << ' ' << @right << ')'
     end
@@ -1086,6 +1334,7 @@ module Querious
       op : BinaryOp,
       batch : Columnar::RecordBatch,
       pool : Columnar::MemoryPool,
+      view_target : ViewEqTarget? = nil,
     ) : Columnar::ColumnArray?
       return nil if op.logical? || op.div?
 
@@ -1137,11 +1386,21 @@ module Querious
         when Columnar::Utf8ViewArray
           sv = scalar.value.as?(String)
           return nil unless sv && op.comparison?
-          Columnar::Kernels.compare_utf8_scalar(arr, sv, to_cmp_op(op), pool)
+          if op.eq? || op.neq?
+            target = view_target || ViewEqTarget.new(sv.to_slice)
+            compare_view_eq_scalar(arr, target, op.neq?, pool)
+          else
+            Columnar::Kernels.compare_utf8_scalar(arr, sv, to_cmp_op(op), pool)
+          end
         when Columnar::BinaryViewArray
           sv = scalar.value.as?(Bytes)
           return nil unless sv && op.comparison?
-          Columnar::Kernels.compare_binary_scalar(arr, sv, to_cmp_op(op), pool)
+          if op.eq? || op.neq?
+            target = view_target || ViewEqTarget.new(sv)
+            compare_view_eq_scalar(arr, target, op.neq?, pool)
+          else
+            Columnar::Kernels.compare_binary_scalar(arr, sv, to_cmp_op(op), pool)
+          end
         when Columnar::BooleanArray
           sv = scalar.value.as?(Bool)
           return nil unless !sv.nil? && op.comparison?
@@ -1169,7 +1428,7 @@ module Querious
       when .sub? then Columnar::Kernels.sub_scalar(arr, sv, pool)
       when .mul? then Columnar::Kernels.mul_scalar(arr, sv, pool)
       when .eq?, .neq?, .lt?, .lte?, .gt?, .gte?
-        Columnar::Kernels.compare_scalar(arr, sv, to_cmp_op(op), pool)
+        compare_prim_scalar_packed(arr, sv, op, pool)
       else
         nil
       end
@@ -1255,10 +1514,18 @@ module Querious
         Columnar::Kernels.compare(l, r.as(Columnar::BooleanArray), to_cmp_op(op), pool)
       when Columnar::Utf8ViewArray
         raise UnsupportedError.new("Binary op #{op} not supported for Utf8View") unless op.comparison?
-        Columnar::Kernels.compare(l, r.as(Columnar::Utf8ViewArray), to_cmp_op(op), pool)
+        if op.eq? || op.neq?
+          compare_view_pair_eq(l, r.as(Columnar::Utf8ViewArray), op.neq?, pool)
+        else
+          Columnar::Kernels.compare(l, r.as(Columnar::Utf8ViewArray), to_cmp_op(op), pool)
+        end
       when Columnar::BinaryViewArray
         raise UnsupportedError.new("Binary op #{op} not supported for BinaryView") unless op.comparison?
-        Columnar::Kernels.compare(l, r.as(Columnar::BinaryViewArray), to_cmp_op(op), pool)
+        if op.eq? || op.neq?
+          compare_view_pair_eq(l, r.as(Columnar::BinaryViewArray), op.neq?, pool)
+        else
+          Columnar::Kernels.compare(l, r.as(Columnar::BinaryViewArray), to_cmp_op(op), pool)
+        end
       when Columnar::Decimal128Array
         eval_decimal128_pair(l, r.as(Columnar::Decimal128Array), op, pool)
       when Columnar::IntervalArray
@@ -1449,10 +1716,1298 @@ module Querious
       when .mul? then Columnar::Kernels.mul(l, r, pool)
       when .div? then Columnar::Kernels.div(l, r, pool)
       when .eq?, .neq?, .lt?, .lte?, .gt?, .gte?
-        Columnar::Kernels.compare(l, r, to_cmp_op(op), pool)
+        compare_prim_pair_packed(l, r, op, pool)
       else
         raise UnsupportedError.new("Unsupported binary op #{op}")
       end
+    end
+
+    # Branchless 64-row packed `UInt64` bitmask comparison (8-way unrolled per byte)
+    # directly into a `BooleanArray`'s `AlignedBuffer`.
+    private macro pack_64_cmp_scalar(len, out_words, ptr, scalar, cmp_op)
+      %full = {{len}} >> 6
+      %rem = {{len}} & 63
+      %w = 0
+      while %w < %full
+        %base = %w << 6
+        %word = 0_u64
+        %b = 0
+        while %b < 64
+          %i = %base + %b
+          %byte = (({{ptr}}[%i] {{cmp_op.id}} {{scalar}}) ? 1_u64 : 0_u64) |
+                  ((({{ptr}}[%i + 1] {{cmp_op.id}} {{scalar}}) ? 1_u64 : 0_u64) << 1) |
+                  ((({{ptr}}[%i + 2] {{cmp_op.id}} {{scalar}}) ? 1_u64 : 0_u64) << 2) |
+                  ((({{ptr}}[%i + 3] {{cmp_op.id}} {{scalar}}) ? 1_u64 : 0_u64) << 3) |
+                  ((({{ptr}}[%i + 4] {{cmp_op.id}} {{scalar}}) ? 1_u64 : 0_u64) << 4) |
+                  ((({{ptr}}[%i + 5] {{cmp_op.id}} {{scalar}}) ? 1_u64 : 0_u64) << 5) |
+                  ((({{ptr}}[%i + 6] {{cmp_op.id}} {{scalar}}) ? 1_u64 : 0_u64) << 6) |
+                  ((({{ptr}}[%i + 7] {{cmp_op.id}} {{scalar}}) ? 1_u64 : 0_u64) << 7)
+          %word |= (%byte << %b)
+          %b += 8
+        end
+        {{out_words}}[%w] = %word
+        %w += 1
+      end
+      if %rem > 0
+        %base = %full << 6
+        %word = 0_u64
+        %b = 0
+        while %b < %rem
+          %word |= (({{ptr}}[%base + %b] {{cmp_op.id}} {{scalar}}) ? (1_u64 << %b) : 0_u64)
+          %b += 1
+        end
+        {{out_words}}[%full] = %word
+      end
+    end
+
+    private macro pack_64_cmp_pair(len, out_words, l_ptr, r_ptr, cmp_op)
+      %full = {{len}} >> 6
+      %rem = {{len}} & 63
+      %w = 0
+      while %w < %full
+        %base = %w << 6
+        %word = 0_u64
+        %b = 0
+        while %b < 64
+          %i = %base + %b
+          %byte = (({{l_ptr}}[%i] {{cmp_op.id}} {{r_ptr}}[%i]) ? 1_u64 : 0_u64) |
+                  ((({{l_ptr}}[%i + 1] {{cmp_op.id}} {{r_ptr}}[%i + 1]) ? 1_u64 : 0_u64) << 1) |
+                  ((({{l_ptr}}[%i + 2] {{cmp_op.id}} {{r_ptr}}[%i + 2]) ? 1_u64 : 0_u64) << 2) |
+                  ((({{l_ptr}}[%i + 3] {{cmp_op.id}} {{r_ptr}}[%i + 3]) ? 1_u64 : 0_u64) << 3) |
+                  ((({{l_ptr}}[%i + 4] {{cmp_op.id}} {{r_ptr}}[%i + 4]) ? 1_u64 : 0_u64) << 4) |
+                  ((({{l_ptr}}[%i + 5] {{cmp_op.id}} {{r_ptr}}[%i + 5]) ? 1_u64 : 0_u64) << 5) |
+                  ((({{l_ptr}}[%i + 6] {{cmp_op.id}} {{r_ptr}}[%i + 6]) ? 1_u64 : 0_u64) << 6) |
+                  ((({{l_ptr}}[%i + 7] {{cmp_op.id}} {{r_ptr}}[%i + 7]) ? 1_u64 : 0_u64) << 7)
+          %word |= (%byte << %b)
+          %b += 8
+        end
+        {{out_words}}[%w] = %word
+        %w += 1
+      end
+      if %rem > 0
+        %base = %full << 6
+        %word = 0_u64
+        %b = 0
+        while %b < %rem
+          %word |= (({{l_ptr}}[%base + %b] {{cmp_op.id}} {{r_ptr}}[%base + %b]) ? (1_u64 << %b) : 0_u64)
+          %b += 1
+        end
+        {{out_words}}[%full] = %word
+      end
+    end
+
+    private def compare_prim_scalar_packed(
+      arr : Columnar::PrimitiveArray(T),
+      scalar : T,
+      op : BinaryOp,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::BooleanArray forall T
+      len = arr.length
+      words = Columnar::ValidityBitmap.words_for_bits(len)
+      val_buf = Columnar::AlignedBuffer.allocate(words.to_i64 * 8, pool: pool, zero: false)
+      out_words = val_buf.as_ptr(UInt64)
+      ptr = arr.values_ptr
+
+      case op
+      when .eq?  then pack_64_cmp_scalar(len, out_words, ptr, scalar, :==)
+      when .neq? then pack_64_cmp_scalar(len, out_words, ptr, scalar, :!=)
+      when .lt?  then pack_64_cmp_scalar(len, out_words, ptr, scalar, :<)
+      when .lte? then pack_64_cmp_scalar(len, out_words, ptr, scalar, :<=)
+      when .gt?  then pack_64_cmp_scalar(len, out_words, ptr, scalar, :>)
+      when .gte? then pack_64_cmp_scalar(len, out_words, ptr, scalar, :>=)
+      else
+        val_buf.release
+        raise UnsupportedError.new("Not a comparison op: #{op}")
+      end
+
+      out_valid = arr.validity.try(&.retain)
+      Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, len), out_valid, len)
+    end
+
+    private def compare_prim_pair_packed(
+      l : Columnar::PrimitiveArray(T),
+      r : Columnar::PrimitiveArray(T),
+      op : BinaryOp,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::BooleanArray forall T
+      raise ArgumentError.new("Array length mismatch: #{l.length} vs #{r.length}") unless l.length == r.length
+
+      len = l.length
+      words = Columnar::ValidityBitmap.words_for_bits(len)
+      val_buf = Columnar::AlignedBuffer.allocate(words.to_i64 * 8, pool: pool, zero: false)
+      out_words = val_buf.as_ptr(UInt64)
+      l_ptr = l.values_ptr
+      r_ptr = r.values_ptr
+
+      case op
+      when .eq?  then pack_64_cmp_pair(len, out_words, l_ptr, r_ptr, :==)
+      when .neq? then pack_64_cmp_pair(len, out_words, l_ptr, r_ptr, :!=)
+      when .lt?  then pack_64_cmp_pair(len, out_words, l_ptr, r_ptr, :<)
+      when .lte? then pack_64_cmp_pair(len, out_words, l_ptr, r_ptr, :<=)
+      when .gt?  then pack_64_cmp_pair(len, out_words, l_ptr, r_ptr, :>)
+      when .gte? then pack_64_cmp_pair(len, out_words, l_ptr, r_ptr, :>=)
+      else
+        val_buf.release
+        raise UnsupportedError.new("Not a comparison op: #{op}")
+      end
+
+      out_valid = begin
+        Columnar::ValidityBitmap.combine(l.validity, r.validity, pool)
+      rescue ex
+        val_buf.release
+        raise ex
+      end
+      Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, len), out_valid, len)
+    end
+
+    # Single-`UInt64` `(len, prefix4)` fast rejection + 64-row packed bitmask
+    # for `Utf8ViewArray` / `BinaryViewArray` `=` and `!=` against a literal.
+    private def compare_view_eq_scalar(
+      col : Columnar::Utf8ViewArray | Columnar::BinaryViewArray,
+      target : ViewEqTarget,
+      negated : Bool,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::BooleanArray
+      len = col.length
+      if !target.inline? && col.data_buffers.empty?
+        bm = Columnar::ValidityBitmap.new_filled(len, negated, pool: pool)
+        return Columnar::BooleanArray.new(bm, col.validity.try(&.retain), len)
+      end
+
+      words = Columnar::ValidityBitmap.words_for_bits(len)
+      val_buf = Columnar::AlignedBuffer.allocate(words.to_i64 * 8, pool: pool, zero: false)
+      out_words = val_buf.as_ptr(UInt64)
+      full_words = len >> 6
+      rem = len & 63
+
+      {% unless flag?(:big_endian) %}
+        u64_ptr = col.views_ptr.as(Pointer(UInt64))
+        th = target.header
+
+        if target.inline?
+          tt = target.tail
+          w = 0
+          while w < full_words
+            base = w << 6
+            word = 0_u64
+            b = 0
+            while b < 64
+              i0 = (base + b) << 1
+              byte = ((((u64_ptr[i0] ^ th) | (u64_ptr[i0 | 1] ^ tt)) == 0_u64) ? 1_u64 : 0_u64) |
+                     (((((u64_ptr[i0 + 2] ^ th) | (u64_ptr[i0 + 3] ^ tt)) == 0_u64) ? 1_u64 : 0_u64) << 1) |
+                     (((((u64_ptr[i0 + 4] ^ th) | (u64_ptr[i0 + 5] ^ tt)) == 0_u64) ? 1_u64 : 0_u64) << 2) |
+                     (((((u64_ptr[i0 + 6] ^ th) | (u64_ptr[i0 + 7] ^ tt)) == 0_u64) ? 1_u64 : 0_u64) << 3) |
+                     (((((u64_ptr[i0 + 8] ^ th) | (u64_ptr[i0 + 9] ^ tt)) == 0_u64) ? 1_u64 : 0_u64) << 4) |
+                     (((((u64_ptr[i0 + 10] ^ th) | (u64_ptr[i0 + 11] ^ tt)) == 0_u64) ? 1_u64 : 0_u64) << 5) |
+                     (((((u64_ptr[i0 + 12] ^ th) | (u64_ptr[i0 + 13] ^ tt)) == 0_u64) ? 1_u64 : 0_u64) << 6) |
+                     (((((u64_ptr[i0 + 14] ^ th) | (u64_ptr[i0 + 15] ^ tt)) == 0_u64) ? 1_u64 : 0_u64) << 7)
+              word |= (byte << b)
+              b += 8
+            end
+            out_words[w] = negated ? ~word : word
+            w += 1
+          end
+          if rem > 0
+            base = full_words << 6
+            word = 0_u64
+            b = 0
+            while b < rem
+              idx = (base + b) << 1
+              if ((u64_ptr[idx] ^ th) | (u64_ptr[idx | 1] ^ tt)) == 0_u64
+                word |= (1_u64 << b)
+              end
+              b += 1
+            end
+            out_words[full_words] = negated ? ((~word) & ((1_u64 << rem) - 1_u64)) : word
+          end
+        else
+          # Outline (> 12B): 1-instruction UInt64 `(len, prefix4)` fast rejection!
+          views_ptr = col.views_ptr
+          bufs_ptr = col.data_buffers.to_unsafe
+          tbytes = target.bytes
+          rem_len = tbytes.size - 4
+          rem_ptr = tbytes.to_unsafe + 4
+          rem_last = rem_ptr[rem_len - 1]
+          rem_prefix_len = (rem_len - 1).to_u64
+          valid = col.validity
+          has_nulls = !valid.nil? && !valid.all_valid?
+
+          w = 0
+          while w < full_words
+            base = w << 6
+            word = 0_u64
+            b = 0
+            while b < 64
+              row = base + b
+              if u64_ptr[row << 1] == th
+                if !has_nulls || valid.not_nil!.valid?(row)
+                  v = views_ptr[row]
+                  src = bufs_ptr[v.buffer_index].data_ptr + v.buffer_offset + 4
+                  if src[rem_len - 1] == rem_last && LibC.memcmp(src.as(Void*), rem_ptr.as(Void*), rem_prefix_len) == 0
+                    word |= (1_u64 << b)
+                  end
+                end
+              end
+              b += 1
+            end
+            out_words[w] = negated ? ~word : word
+            w += 1
+          end
+          if rem > 0
+            base = full_words << 6
+            word = 0_u64
+            b = 0
+            while b < rem
+              row = base + b
+              if u64_ptr[row << 1] == th
+                if !has_nulls || valid.not_nil!.valid?(row)
+                  v = views_ptr[row]
+                  src = bufs_ptr[v.buffer_index].data_ptr + v.buffer_offset + 4
+                  if src[rem_len - 1] == rem_last && LibC.memcmp(src.as(Void*), rem_ptr.as(Void*), rem_prefix_len) == 0
+                    word |= (1_u64 << b)
+                  end
+                end
+              end
+              b += 1
+            end
+            out_words[full_words] = negated ? ((~word) & ((1_u64 << rem) - 1_u64)) : word
+          end
+        end
+      {% else %}
+        tbytes = target.bytes
+        valid = col.validity
+        has_nulls = !valid.nil? && !valid.all_valid?
+        w = 0
+        while w < full_words
+          base = w << 6
+          word = 0_u64
+          b = 0
+          while b < 64
+            row = base + b
+            if (!has_nulls || valid.not_nil!.valid?(row)) && col.equals_bytes?(row, tbytes)
+              word |= (1_u64 << b)
+            end
+            b += 1
+          end
+          out_words[w] = negated ? ~word : word
+          w += 1
+        end
+        if rem > 0
+          base = full_words << 6
+          word = 0_u64
+          b = 0
+          while b < rem
+            row = base + b
+            if (!has_nulls || valid.not_nil!.valid?(row)) && col.equals_bytes?(row, tbytes)
+              word |= (1_u64 << b)
+            end
+            b += 1
+          end
+          out_words[full_words] = negated ? ((~word) & ((1_u64 << rem) - 1_u64)) : word
+        end
+      {% end %}
+
+      Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, len), col.validity.try(&.retain), len)
+    end
+
+    # Single-`UInt64` `(len, prefix4)` fast rejection + 64-row packed bitmask
+    # for `Utf8ViewArray`/`BinaryViewArray` column-vs-column `=` and `!=`.
+    private def compare_view_pair_eq(
+      l : Columnar::Utf8ViewArray | Columnar::BinaryViewArray,
+      r : Columnar::Utf8ViewArray | Columnar::BinaryViewArray,
+      negated : Bool,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::BooleanArray
+      raise ArgumentError.new("Array length mismatch: #{l.length} vs #{r.length}") unless l.length == r.length
+
+      len = l.length
+      words = Columnar::ValidityBitmap.words_for_bits(len)
+      val_buf = Columnar::AlignedBuffer.allocate(words.to_i64 * 8, pool: pool, zero: false)
+      out_words = val_buf.as_ptr(UInt64)
+      full_words = len >> 6
+      rem = len & 63
+      lv_valid = l.validity
+      rv_valid = r.validity
+      has_nulls = (!lv_valid.nil? && !lv_valid.all_valid?) || (!rv_valid.nil? && !rv_valid.all_valid?)
+
+      {% unless flag?(:big_endian) %}
+        lu = l.views_ptr.as(Pointer(UInt64))
+        ru = r.views_ptr.as(Pointer(UInt64))
+        lv_ptr = l.views_ptr
+        rv_ptr = r.views_ptr
+        lbufs = l.data_buffers.to_unsafe
+        rbufs = r.data_buffers.to_unsafe
+
+        w = 0
+        while w < full_words
+          base = w << 6
+          word = 0_u64
+          b = 0
+          while b < 64
+            row = base + b
+            idx = row << 1
+            if lu[idx] == ru[idx]
+              if !has_nulls || ((lv_valid.nil? || lv_valid.valid?(row)) && (rv_valid.nil? || rv_valid.valid?(row)))
+                slen = lv_ptr[row].length
+                if slen <= Columnar::StringView::INLINE_MAX_LEN
+                  word |= (1_u64 << b) if lu[idx | 1] == ru[idx | 1]
+                else
+                  lv = lv_ptr[row]
+                  rv = rv_ptr[row]
+                  lsrc = lbufs[lv.buffer_index].data_ptr + lv.buffer_offset + 4
+                  rsrc = rbufs[rv.buffer_index].data_ptr + rv.buffer_offset + 4
+                  if LibC.memcmp(lsrc.as(Void*), rsrc.as(Void*), (slen - 4).to_u64) == 0
+                    word |= (1_u64 << b)
+                  end
+                end
+              end
+            end
+            b += 1
+          end
+          out_words[w] = negated ? ~word : word
+          w += 1
+        end
+        if rem > 0
+          base = full_words << 6
+          word = 0_u64
+          b = 0
+          while b < rem
+            row = base + b
+            idx = row << 1
+            if lu[idx] == ru[idx]
+              if !has_nulls || ((lv_valid.nil? || lv_valid.valid?(row)) && (rv_valid.nil? || rv_valid.valid?(row)))
+                slen = lv_ptr[row].length
+                if slen <= Columnar::StringView::INLINE_MAX_LEN
+                  word |= (1_u64 << b) if lu[idx | 1] == ru[idx | 1]
+                else
+                  lv = lv_ptr[row]
+                  rv = rv_ptr[row]
+                  lsrc = lbufs[lv.buffer_index].data_ptr + lv.buffer_offset + 4
+                  rsrc = rbufs[rv.buffer_index].data_ptr + rv.buffer_offset + 4
+                  if LibC.memcmp(lsrc.as(Void*), rsrc.as(Void*), (slen - 4).to_u64) == 0
+                    word |= (1_u64 << b)
+                  end
+                end
+              end
+            end
+            b += 1
+          end
+          out_words[full_words] = negated ? ((~word) & ((1_u64 << rem) - 1_u64)) : word
+        end
+      {% else %}
+        val_buf.release
+        return Columnar::Kernels.compare(l, r, negated ? Columnar::Kernels::ComparisonOp::Neq : Columnar::Kernels::ComparisonOp::Eq, pool)
+      {% end %}
+
+      out_valid = begin
+        Columnar::ValidityBitmap.combine(lv_valid, rv_valid, pool)
+      rescue ex
+        val_buf.release
+        raise ex
+      end
+      Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, len), out_valid, len)
+    end
+
+    # ---- Fused FilterExec index-producing fast paths ----
+
+    private def eval_and_filter_indices(
+      batch : Columnar::RecordBatch,
+      max_matches : Int32?,
+      len : Int32,
+      cap : Int32,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::SelectionVector?
+      # Fast path 1: same-column primitive range/dual predicate (e.g. `ts >= lo AND ts < hi`)
+      if (lp = extract_col_lit_cmp(@left)) && (rp = extract_col_lit_cmp(@right)) && lp[0] == rp[0]
+        if res = eval_same_col_prim_and_indices(batch, lp[0], lp[1], lp[2], rp[1], rp[2], len, cap, pool)
+          return res
+        end
+      end
+
+      # Fast path 2: two-stage selection narrowing (supports arbitrary nested AND,
+      # view eq/neq, primitive comparisons, IN lists, LIKE, and even `fused AND non-fused`!).
+      first, second = choose_and_order(@left, @right)
+      sel1 = first.eval_filter_indices(batch, nil, pool)
+      other = second
+      unless sel1
+        sel1 = second.eval_filter_indices(batch, nil, pool)
+        other = first
+      end
+      return nil unless sel1
+
+      begin
+        if sel1.empty?
+          empty_sel = sel1
+          sel1 = nil
+          return empty_sel
+        end
+
+        sub_batch = batch.with_selection(sel1, pool)
+        begin
+          sel2 = other.eval_filter_indices(sub_batch, max_matches, pool)
+          unless sel2
+            sel2 = eval_expr_to_indices(other, sub_batch, max_matches, pool)
+          end
+
+          # Remap sel2 indices (logical into sub_batch) -> logical into batch via sel1 in-place
+          s1_ptr = sel1.indices_ptr
+          s2_ptr = sel2.indices_ptr
+          n = sel2.length
+          k = 0
+          while k < n
+            s2_ptr[k] = s1_ptr[s2_ptr[k]]
+            k += 1
+          end
+          sel2
+        ensure
+          sub_batch.release
+        end
+      ensure
+        sel1.try(&.release)
+      end
+    end
+
+    private def eval_expr_to_indices(
+      expr : PhysicalExpr,
+      batch : Columnar::RecordBatch,
+      max_matches : Int32?,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::SelectionVector
+      raw = expr.evaluate(batch, pool)
+      begin
+        if raw.is_a?(Columnar::NullColumnArray)
+          return Columnar::SelectionVector.new(Columnar::AlignedBuffer.allocate(0, pool: pool, zero: false), 0)
+        end
+        if raw.is_a?(Columnar::ConstantArray)
+          if raw.null?(0) || !raw.value.as(Columnar::BooleanArray).raw_value(0)
+            return Columnar::SelectionVector.new(Columnar::AlignedBuffer.allocate(0, pool: pool, zero: false), 0)
+          end
+          cnt = max_matches ? Math.min(batch.row_count, max_matches) : batch.row_count
+          buf = Columnar::AlignedBuffer.allocate(cnt.to_i64 * sizeof(UInt32), pool: pool, zero: false)
+          ptr = buf.as_ptr(UInt32)
+          i = 0
+          while i < cnt
+            ptr[i] = i.to_u32
+            i += 1
+          end
+          return Columnar::SelectionVector.new(buf, cnt)
+        end
+        sv = Columnar::SelectionVector.from_boolean_array(raw.as(Columnar::BooleanArray), pool)
+        if max_matches && sv.length > max_matches
+          begin
+            sliced = sv.slice(0, max_matches)
+            sv.release
+            return sliced
+          rescue ex
+            sv.release
+            raise ex
+          end
+        end
+        sv
+      ensure
+        raw.release
+      end
+    end
+
+    private def choose_and_order(a : PhysicalExpr, b : PhysicalExpr) : {PhysicalExpr, PhysicalExpr}
+      and_priority(a) <= and_priority(b) ? {a, b} : {b, a}
+    end
+
+    private def and_priority(expr : PhysicalExpr) : Int32
+      case expr
+      when PhysicalBinary
+        if expr.op.eq? && ((expr.left.is_a?(PhysicalColumn) && expr.right.is_a?(PhysicalLiteral)) ||
+           (expr.right.is_a?(PhysicalColumn) && expr.left.is_a?(PhysicalLiteral)))
+          1
+        elsif expr.op.comparison? && ((expr.left.is_a?(PhysicalColumn) && expr.right.is_a?(PhysicalLiteral)) ||
+              (expr.right.is_a?(PhysicalColumn) && expr.left.is_a?(PhysicalLiteral)))
+          expr.op.neq? ? 4 : 3
+        elsif expr.op.and?
+          5
+        else
+          8
+        end
+      when PhysicalInList
+        expr.negated? ? 5 : 2
+      when PhysicalLike
+        6
+      else
+        10
+      end
+    end
+
+    private def extract_col_lit_cmp(expr : PhysicalExpr) : {Int32, BinaryOp, ScalarValue}?
+      return nil unless expr.is_a?(PhysicalBinary) && expr.op.comparison?
+      if (lcol = expr.left.as?(PhysicalColumn)) && (rlit = expr.right.as?(PhysicalLiteral)) && !rlit.value.null?
+        {lcol.index, expr.op, rlit.value}
+      elsif (rcol = expr.right.as?(PhysicalColumn)) && (llit = expr.left.as?(PhysicalLiteral)) && !llit.value.null?
+        if flipped = flip_op(expr.op)
+          {rcol.index, flipped, llit.value}
+        else
+          nil
+        end
+      else
+        nil
+      end
+    end
+
+    private def eval_same_col_prim_and_indices(
+      batch : Columnar::RecordBatch,
+      col_idx : Int32,
+      op1 : BinaryOp,
+      sv1 : ScalarValue,
+      op2 : BinaryOp,
+      sv2 : ScalarValue,
+      len : Int32,
+      cap : Int32,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::SelectionVector?
+      raw_col = batch[col_idx]
+      sel = batch.selection
+      case raw_col
+      when Columnar::Int8Array
+        v1 = sv1.value.as?(Int8); v2 = sv2.value.as?(Int8)
+        return nil unless v1 && v2
+        scan_same_col_prim_and(raw_col, op1, v1, op2, v2, len, cap, sel, pool)
+      when Columnar::Int16Array
+        v1 = sv1.value.as?(Int16); v2 = sv2.value.as?(Int16)
+        return nil unless v1 && v2
+        scan_same_col_prim_and(raw_col, op1, v1, op2, v2, len, cap, sel, pool)
+      when Columnar::Int32Array
+        v1 = sv1.value.as?(Int32); v2 = sv2.value.as?(Int32)
+        return nil unless v1 && v2
+        scan_same_col_prim_and(raw_col, op1, v1, op2, v2, len, cap, sel, pool)
+      when Columnar::Int64Array
+        v1 = sv1.value.as?(Int64); v2 = sv2.value.as?(Int64)
+        return nil unless v1 && v2
+        scan_same_col_prim_and(raw_col, op1, v1, op2, v2, len, cap, sel, pool)
+      when Columnar::UInt8Array
+        v1 = sv1.value.as?(UInt8); v2 = sv2.value.as?(UInt8)
+        return nil unless v1 && v2
+        scan_same_col_prim_and(raw_col, op1, v1, op2, v2, len, cap, sel, pool)
+      when Columnar::UInt16Array
+        v1 = sv1.value.as?(UInt16); v2 = sv2.value.as?(UInt16)
+        return nil unless v1 && v2
+        scan_same_col_prim_and(raw_col, op1, v1, op2, v2, len, cap, sel, pool)
+      when Columnar::UInt32Array
+        v1 = sv1.value.as?(UInt32); v2 = sv2.value.as?(UInt32)
+        return nil unless v1 && v2
+        scan_same_col_prim_and(raw_col, op1, v1, op2, v2, len, cap, sel, pool)
+      when Columnar::UInt64Array
+        v1 = sv1.value.as?(UInt64); v2 = sv2.value.as?(UInt64)
+        return nil unless v1 && v2
+        scan_same_col_prim_and(raw_col, op1, v1, op2, v2, len, cap, sel, pool)
+      when Columnar::Float32Array
+        v1 = sv1.value.as?(Float32); v2 = sv2.value.as?(Float32)
+        return nil unless v1 && v2
+        scan_same_col_prim_and(raw_col, op1, v1, op2, v2, len, cap, sel, pool)
+      when Columnar::Float64Array
+        v1 = sv1.value.as?(Float64); v2 = sv2.value.as?(Float64)
+        return nil unless v1 && v2
+        scan_same_col_prim_and(raw_col, op1, v1, op2, v2, len, cap, sel, pool)
+      else
+        nil
+      end
+    end
+
+    private macro emit_word_indices(word, base, out_ptr, count, has_limit, cap)
+      if {{word}} == 0_u64
+        # skip 64 non-matching rows in 1 cycle
+      elsif {{word}} == UInt64::MAX && (!{{has_limit}} || {{count}} + 64 <= {{cap}})
+        %k = 0
+        while %k < 64
+          {{out_ptr}}[{{count}} + %k] = ({{base}} + %k).to_u32
+          %k += 1
+        end
+        {{count}} += 64
+      elsif {{word}}.popcount <= 12_u64
+        while {{word}} != 0_u64
+          %tz = {{word}}.trailing_zeros_count
+          {{out_ptr}}[{{count}}] = ({{base}} + %tz).to_u32
+          {{count}} += 1
+          break if {{has_limit}} && {{count}} == {{cap}}
+          {{word}} &= {{word}} - 1_u64
+        end
+      else
+        %k = 0
+        while %k < 64
+          {{out_ptr}}[{{count}}] = ({{base}} + %k).to_u32
+          {{count}} += (({{word}} >> %k) & 1_u64).to_i32
+          break if {{has_limit}} && {{count}} == {{cap}}
+          %k += 1
+        end
+      end
+    end
+
+    private macro scan_range_loop(ptr, v1, cmp1, v2, cmp2, len, cap, has_limit, has_sel, sel_ptr, has_nulls, valid, out_ptr, count)
+      if !{{has_sel}} && !{{has_nulls}}
+        %full = {{len}} >> 6
+        %rem = {{len}} & 63
+        %w = 0
+        while %w < %full
+          %base = %w << 6
+          %word = 0_u64
+          %b = 0
+          while %b < 64
+            %i = %base + %b
+            %x0 = {{ptr}}[%i]
+            %x1 = {{ptr}}[%i + 1]
+            %x2 = {{ptr}}[%i + 2]
+            %x3 = {{ptr}}[%i + 3]
+            %x4 = {{ptr}}[%i + 4]
+            %x5 = {{ptr}}[%i + 5]
+            %x6 = {{ptr}}[%i + 6]
+            %x7 = {{ptr}}[%i + 7]
+            %byte = (((%x0 {{cmp1.id}} {{v1}}) & (%x0 {{cmp2.id}} {{v2}})) ? 1_u64 : 0_u64) |
+                    ((((%x1 {{cmp1.id}} {{v1}}) & (%x1 {{cmp2.id}} {{v2}})) ? 1_u64 : 0_u64) << 1) |
+                    ((((%x2 {{cmp1.id}} {{v1}}) & (%x2 {{cmp2.id}} {{v2}})) ? 1_u64 : 0_u64) << 2) |
+                    ((((%x3 {{cmp1.id}} {{v1}}) & (%x3 {{cmp2.id}} {{v2}})) ? 1_u64 : 0_u64) << 3) |
+                    ((((%x4 {{cmp1.id}} {{v1}}) & (%x4 {{cmp2.id}} {{v2}})) ? 1_u64 : 0_u64) << 4) |
+                    ((((%x5 {{cmp1.id}} {{v1}}) & (%x5 {{cmp2.id}} {{v2}})) ? 1_u64 : 0_u64) << 5) |
+                    ((((%x6 {{cmp1.id}} {{v1}}) & (%x6 {{cmp2.id}} {{v2}})) ? 1_u64 : 0_u64) << 6) |
+                    ((((%x7 {{cmp1.id}} {{v1}}) & (%x7 {{cmp2.id}} {{v2}})) ? 1_u64 : 0_u64) << 7)
+            %word |= (%byte << %b)
+            %b += 8
+          end
+          emit_word_indices(%word, %base, {{out_ptr}}, {{count}}, {{has_limit}}, {{cap}})
+          break if {{has_limit}} && {{count}} == {{cap}}
+          %w += 1
+        end
+        if %rem > 0 && (!{{has_limit}} || {{count}} < {{cap}})
+          %base = %full << 6
+          %b = 0
+          while %b < %rem
+            %x = {{ptr}}[%base + %b]
+            {{out_ptr}}[{{count}}] = (%base + %b).to_u32
+            {{count}} += ((%x {{cmp1.id}} {{v1}}) & (%x {{cmp2.id}} {{v2}})) ? 1 : 0
+            break if {{has_limit}} && {{count}} == {{cap}}
+            %b += 1
+          end
+        end
+      elsif !{{has_sel}}
+        %v = {{valid}}.not_nil!
+        %i = 0
+        while %i < {{len}}
+          if %v.valid?(%i)
+            %x = {{ptr}}[%i]
+            {{out_ptr}}[{{count}}] = %i.to_u32
+            {{count}} += ((%x {{cmp1.id}} {{v1}}) & (%x {{cmp2.id}} {{v2}})) ? 1 : 0
+            break if {{has_limit}} && {{count}} == {{cap}}
+          end
+          %i += 1
+        end
+      elsif !{{has_nulls}}
+        %i = 0
+        while %i < {{len}}
+          %x = {{ptr}}[{{sel_ptr}}[%i].to_i32]
+          {{out_ptr}}[{{count}}] = %i.to_u32
+          {{count}} += ((%x {{cmp1.id}} {{v1}}) & (%x {{cmp2.id}} {{v2}})) ? 1 : 0
+          break if {{has_limit}} && {{count}} == {{cap}}
+          %i += 1
+        end
+      else
+        %v = {{valid}}.not_nil!
+        %i = 0
+        while %i < {{len}}
+          %phys = {{sel_ptr}}[%i].to_i32
+          if %v.valid?(%phys)
+            %x = {{ptr}}[%phys]
+            {{out_ptr}}[{{count}}] = %i.to_u32
+            {{count}} += ((%x {{cmp1.id}} {{v1}}) & (%x {{cmp2.id}} {{v2}})) ? 1 : 0
+            break if {{has_limit}} && {{count}} == {{cap}}
+          end
+          %i += 1
+        end
+      end
+    end
+
+    @[AlwaysInline]
+    private def eval_prim_op(val : T, op : BinaryOp, sv : T) : Bool forall T
+      case op
+      when .eq?  then val == sv
+      when .neq? then val != sv
+      when .lt?  then val < sv
+      when .lte? then val <= sv
+      when .gt?  then val > sv
+      else            val >= sv
+      end
+    end
+
+    private def scan_same_col_prim_and(
+      col : Columnar::PrimitiveArray(T),
+      op1 : BinaryOp,
+      v1 : T,
+      op2 : BinaryOp,
+      v2 : T,
+      len : Int32,
+      cap : Int32,
+      sel : Columnar::SelectionVector?,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::SelectionVector forall T
+      # Normalize upper/lower range order so `x < hi AND x >= lo` hits the specialized range loop
+      if (op1.lt? || op1.lte?) && (op2.gt? || op2.gte?)
+        op1, op2 = op2, op1
+        v1, v2 = v2, v1
+      end
+
+      buf = Columnar::AlignedBuffer.allocate(cap.to_i64 * sizeof(UInt32), pool: pool, zero: false)
+      out_ptr = buf.as_ptr(UInt32)
+      ptr = col.values_ptr
+      valid = col.validity
+      has_nulls = !valid.nil? && !valid.all_valid?
+      has_sel = !sel.nil?
+      sel_ptr = sel ? sel.indices_ptr : Pointer(UInt32).null
+      has_limit = cap < len
+      count = 0
+
+      if op1.gte? && op2.lt?
+        scan_range_loop(ptr, v1, :>=, v2, :<, len, cap, has_limit, has_sel, sel_ptr, has_nulls, valid, out_ptr, count)
+      elsif op1.gte? && op2.lte?
+        scan_range_loop(ptr, v1, :>=, v2, :<=, len, cap, has_limit, has_sel, sel_ptr, has_nulls, valid, out_ptr, count)
+      elsif op1.gt? && op2.lt?
+        scan_range_loop(ptr, v1, :>, v2, :<, len, cap, has_limit, has_sel, sel_ptr, has_nulls, valid, out_ptr, count)
+      elsif op1.gt? && op2.lte?
+        scan_range_loop(ptr, v1, :>, v2, :<=, len, cap, has_limit, has_sel, sel_ptr, has_nulls, valid, out_ptr, count)
+      else
+        i = 0
+        while i < len
+          phys = has_sel ? sel_ptr[i].to_i32 : i
+          if !has_nulls || valid.not_nil!.valid?(phys)
+            x = ptr[phys]
+            out_ptr[count] = i.to_u32
+            count += (eval_prim_op(x, op1, v1) && eval_prim_op(x, op2, v2)) ? 1 : 0
+            break if has_limit && count == cap
+          end
+          i += 1
+        end
+      end
+
+      Columnar::SelectionVector.new(buf, count)
+    end
+
+    private def eval_col_lit_filter_indices(
+      batch : Columnar::RecordBatch,
+      col_idx : Int32,
+      scalar : ScalarValue,
+      op : BinaryOp,
+      view_target : ViewEqTarget?,
+      len : Int32,
+      cap : Int32,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::SelectionVector?
+      # SQL: any comparison with NULL evaluates to NULL (0 matches in WHERE)
+      if scalar.null?
+        return Columnar::SelectionVector.new(Columnar::AlignedBuffer.allocate(0, pool: pool, zero: false), 0)
+      end
+
+      raw_col = batch[col_idx]
+      sel = batch.selection
+
+      case raw_col
+      when Columnar::Utf8ViewArray
+        return nil unless (op.eq? || op.neq?) && scalar.value.is_a?(String)
+        target = view_target || ViewEqTarget.new(scalar.value.as(String).to_slice)
+        scan_view_eq_indices(raw_col, target, op.neq?, len, cap, sel, pool)
+      when Columnar::BinaryViewArray
+        return nil unless (op.eq? || op.neq?) && scalar.value.is_a?(Bytes)
+        target = view_target || ViewEqTarget.new(scalar.value.as(Bytes))
+        scan_view_eq_indices(raw_col, target, op.neq?, len, cap, sel, pool)
+      when Columnar::Int8Array
+        sv = scalar.value.as?(Int8)
+        return nil unless sv
+        scan_prim_scalar_indices(raw_col, sv, op, len, cap, sel, pool)
+      when Columnar::Int16Array
+        sv = scalar.value.as?(Int16)
+        return nil unless sv
+        scan_prim_scalar_indices(raw_col, sv, op, len, cap, sel, pool)
+      when Columnar::Int32Array
+        sv = scalar.value.as?(Int32)
+        return nil unless sv
+        scan_prim_scalar_indices(raw_col, sv, op, len, cap, sel, pool)
+      when Columnar::Int64Array
+        sv = scalar.value.as?(Int64)
+        return nil unless sv
+        scan_prim_scalar_indices(raw_col, sv, op, len, cap, sel, pool)
+      when Columnar::UInt8Array
+        sv = scalar.value.as?(UInt8)
+        return nil unless sv
+        scan_prim_scalar_indices(raw_col, sv, op, len, cap, sel, pool)
+      when Columnar::UInt16Array
+        sv = scalar.value.as?(UInt16)
+        return nil unless sv
+        scan_prim_scalar_indices(raw_col, sv, op, len, cap, sel, pool)
+      when Columnar::UInt32Array
+        sv = scalar.value.as?(UInt32)
+        return nil unless sv
+        scan_prim_scalar_indices(raw_col, sv, op, len, cap, sel, pool)
+      when Columnar::UInt64Array
+        sv = scalar.value.as?(UInt64)
+        return nil unless sv
+        scan_prim_scalar_indices(raw_col, sv, op, len, cap, sel, pool)
+      when Columnar::Float32Array
+        sv = scalar.value.as?(Float32)
+        return nil unless sv
+        scan_prim_scalar_indices(raw_col, sv, op, len, cap, sel, pool)
+      when Columnar::Float64Array
+        sv = scalar.value.as?(Float64)
+        return nil unless sv
+        scan_prim_scalar_indices(raw_col, sv, op, len, cap, sel, pool)
+      else
+        nil
+      end
+    end
+
+    private def eval_col_col_filter_indices(
+      batch : Columnar::RecordBatch,
+      l_idx : Int32,
+      r_idx : Int32,
+      op : BinaryOp,
+      len : Int32,
+      cap : Int32,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::SelectionVector?
+      lc = batch[l_idx]
+      rc = batch[r_idx]
+      sel = batch.selection
+
+      case {lc, rc}
+      when {Columnar::Int8Array, Columnar::Int8Array}
+        scan_prim_pair_indices(lc, rc, op, len, cap, sel, pool)
+      when {Columnar::Int16Array, Columnar::Int16Array}
+        scan_prim_pair_indices(lc, rc, op, len, cap, sel, pool)
+      when {Columnar::Int32Array, Columnar::Int32Array}
+        scan_prim_pair_indices(lc, rc, op, len, cap, sel, pool)
+      when {Columnar::Int64Array, Columnar::Int64Array}
+        scan_prim_pair_indices(lc, rc, op, len, cap, sel, pool)
+      when {Columnar::UInt8Array, Columnar::UInt8Array}
+        scan_prim_pair_indices(lc, rc, op, len, cap, sel, pool)
+      when {Columnar::UInt16Array, Columnar::UInt16Array}
+        scan_prim_pair_indices(lc, rc, op, len, cap, sel, pool)
+      when {Columnar::UInt32Array, Columnar::UInt32Array}
+        scan_prim_pair_indices(lc, rc, op, len, cap, sel, pool)
+      when {Columnar::UInt64Array, Columnar::UInt64Array}
+        scan_prim_pair_indices(lc, rc, op, len, cap, sel, pool)
+      when {Columnar::Float32Array, Columnar::Float32Array}
+        scan_prim_pair_indices(lc, rc, op, len, cap, sel, pool)
+      when {Columnar::Float64Array, Columnar::Float64Array}
+        scan_prim_pair_indices(lc, rc, op, len, cap, sel, pool)
+      else
+        nil
+      end
+    end
+
+    private macro scan_prim_scalar_loop(ptr, scalar, cmp_op, len, cap, has_limit, has_sel, sel_ptr, has_nulls, valid, out_ptr, count)
+      if !{{has_sel}} && !{{has_nulls}} && !{{has_limit}}
+        # Branchless single-pass index writer (zero branch mispredictions at any selectivity)
+        %i = 0
+        while %i < {{len}}
+          {{out_ptr}}[{{count}}] = %i.to_u32
+          {{count}} += ({{ptr}}[%i] {{cmp_op.id}} {{scalar}}) ? 1 : 0
+          %i += 1
+        end
+      elsif !{{has_sel}} && !{{has_nulls}}
+        %i = 0
+        while %i < {{len}}
+          {{out_ptr}}[{{count}}] = %i.to_u32
+          {{count}} += ({{ptr}}[%i] {{cmp_op.id}} {{scalar}}) ? 1 : 0
+          break if {{count}} == {{cap}}
+          %i += 1
+        end
+      elsif !{{has_sel}}
+        %v = {{valid}}.not_nil!
+        if {{has_limit}}
+          %i = 0
+          while %i < {{len}}
+            if %v.valid?(%i)
+              {{out_ptr}}[{{count}}] = %i.to_u32
+              {{count}} += ({{ptr}}[%i] {{cmp_op.id}} {{scalar}}) ? 1 : 0
+              break if {{count}} == {{cap}}
+            end
+            %i += 1
+          end
+        else
+          %i = 0
+          while %i < {{len}}
+            if %v.valid?(%i)
+              {{out_ptr}}[{{count}}] = %i.to_u32
+              {{count}} += ({{ptr}}[%i] {{cmp_op.id}} {{scalar}}) ? 1 : 0
+            end
+            %i += 1
+          end
+        end
+      elsif !{{has_nulls}}
+        if {{has_limit}}
+          %i = 0
+          while %i < {{len}}
+            %phys = {{sel_ptr}}[%i].to_i32
+            {{out_ptr}}[{{count}}] = %i.to_u32
+            {{count}} += ({{ptr}}[%phys] {{cmp_op.id}} {{scalar}}) ? 1 : 0
+            break if {{count}} == {{cap}}
+            %i += 1
+          end
+        else
+          %i = 0
+          while %i < {{len}}
+            %phys = {{sel_ptr}}[%i].to_i32
+            {{out_ptr}}[{{count}}] = %i.to_u32
+            {{count}} += ({{ptr}}[%phys] {{cmp_op.id}} {{scalar}}) ? 1 : 0
+            %i += 1
+          end
+        end
+      else
+        %v = {{valid}}.not_nil!
+        if {{has_limit}}
+          %i = 0
+          while %i < {{len}}
+            %phys = {{sel_ptr}}[%i].to_i32
+            if %v.valid?(%phys)
+              {{out_ptr}}[{{count}}] = %i.to_u32
+              {{count}} += ({{ptr}}[%phys] {{cmp_op.id}} {{scalar}}) ? 1 : 0
+              break if {{count}} == {{cap}}
+            end
+            %i += 1
+          end
+        else
+          %i = 0
+          while %i < {{len}}
+            %phys = {{sel_ptr}}[%i].to_i32
+            if %v.valid?(%phys)
+              {{out_ptr}}[{{count}}] = %i.to_u32
+              {{count}} += ({{ptr}}[%phys] {{cmp_op.id}} {{scalar}}) ? 1 : 0
+            end
+            %i += 1
+          end
+        end
+      end
+    end
+
+    private def scan_prim_scalar_indices(
+      col : Columnar::PrimitiveArray(T),
+      scalar : T,
+      op : BinaryOp,
+      len : Int32,
+      cap : Int32,
+      sel : Columnar::SelectionVector?,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::SelectionVector forall T
+      buf = Columnar::AlignedBuffer.allocate(cap.to_i64 * sizeof(UInt32), pool: pool, zero: false)
+      out_ptr = buf.as_ptr(UInt32)
+      ptr = col.values_ptr
+      valid = col.validity
+      has_nulls = !valid.nil? && !valid.all_valid?
+      has_sel = !sel.nil?
+      sel_ptr = sel ? sel.indices_ptr : Pointer(UInt32).null
+      has_limit = cap < len
+      count = 0
+
+      case op
+      when .eq?  then scan_prim_scalar_loop(ptr, scalar, :==, len, cap, has_limit, has_sel, sel_ptr, has_nulls, valid, out_ptr, count)
+      when .neq? then scan_prim_scalar_loop(ptr, scalar, :!=, len, cap, has_limit, has_sel, sel_ptr, has_nulls, valid, out_ptr, count)
+      when .lt?  then scan_prim_scalar_loop(ptr, scalar, :<, len, cap, has_limit, has_sel, sel_ptr, has_nulls, valid, out_ptr, count)
+      when .lte? then scan_prim_scalar_loop(ptr, scalar, :<=, len, cap, has_limit, has_sel, sel_ptr, has_nulls, valid, out_ptr, count)
+      when .gt?  then scan_prim_scalar_loop(ptr, scalar, :>, len, cap, has_limit, has_sel, sel_ptr, has_nulls, valid, out_ptr, count)
+      when .gte? then scan_prim_scalar_loop(ptr, scalar, :>=, len, cap, has_limit, has_sel, sel_ptr, has_nulls, valid, out_ptr, count)
+      else
+        buf.release
+        raise UnsupportedError.new("Not a comparison op: #{op}")
+      end
+
+      Columnar::SelectionVector.new(buf, count)
+    end
+
+    private macro scan_prim_pair_loop(l_ptr, r_ptr, cmp_op, len, cap, has_limit, has_sel, sel_ptr, has_nulls, lv, rv, out_ptr, count)
+      if !{{has_sel}} && !{{has_nulls}} && !{{has_limit}}
+        %i = 0
+        while %i < {{len}}
+          {{out_ptr}}[{{count}}] = %i.to_u32
+          {{count}} += ({{l_ptr}}[%i] {{cmp_op.id}} {{r_ptr}}[%i]) ? 1 : 0
+          %i += 1
+        end
+      elsif !{{has_sel}} && !{{has_nulls}}
+        %i = 0
+        while %i < {{len}}
+          {{out_ptr}}[{{count}}] = %i.to_u32
+          {{count}} += ({{l_ptr}}[%i] {{cmp_op.id}} {{r_ptr}}[%i]) ? 1 : 0
+          break if {{count}} == {{cap}}
+          %i += 1
+        end
+      else
+        %i = 0
+        while %i < {{len}}
+          %phys = {{has_sel}} ? {{sel_ptr}}[%i].to_i32 : %i
+          if !{{has_nulls}} || (({{lv}}.nil? || {{lv}}.valid?(%phys)) && ({{rv}}.nil? || {{rv}}.valid?(%phys)))
+            {{out_ptr}}[{{count}}] = %i.to_u32
+            {{count}} += ({{l_ptr}}[%phys] {{cmp_op.id}} {{r_ptr}}[%phys]) ? 1 : 0
+            break if {{has_limit}} && {{count}} == {{cap}}
+          end
+          %i += 1
+        end
+      end
+    end
+
+    private def scan_prim_pair_indices(
+      lc : Columnar::PrimitiveArray(T),
+      rc : Columnar::PrimitiveArray(T),
+      op : BinaryOp,
+      len : Int32,
+      cap : Int32,
+      sel : Columnar::SelectionVector?,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::SelectionVector forall T
+      buf = Columnar::AlignedBuffer.allocate(cap.to_i64 * sizeof(UInt32), pool: pool, zero: false)
+      out_ptr = buf.as_ptr(UInt32)
+      l_ptr = lc.values_ptr
+      r_ptr = rc.values_ptr
+      lv = lc.validity
+      rv = rc.validity
+      has_nulls = (!lv.nil? && !lv.all_valid?) || (!rv.nil? && !rv.all_valid?)
+      has_sel = !sel.nil?
+      sel_ptr = sel ? sel.indices_ptr : Pointer(UInt32).null
+      has_limit = cap < len
+      count = 0
+
+      case op
+      when .eq?  then scan_prim_pair_loop(l_ptr, r_ptr, :==, len, cap, has_limit, has_sel, sel_ptr, has_nulls, lv, rv, out_ptr, count)
+      when .neq? then scan_prim_pair_loop(l_ptr, r_ptr, :!=, len, cap, has_limit, has_sel, sel_ptr, has_nulls, lv, rv, out_ptr, count)
+      when .lt?  then scan_prim_pair_loop(l_ptr, r_ptr, :<, len, cap, has_limit, has_sel, sel_ptr, has_nulls, lv, rv, out_ptr, count)
+      when .lte? then scan_prim_pair_loop(l_ptr, r_ptr, :<=, len, cap, has_limit, has_sel, sel_ptr, has_nulls, lv, rv, out_ptr, count)
+      when .gt?  then scan_prim_pair_loop(l_ptr, r_ptr, :>, len, cap, has_limit, has_sel, sel_ptr, has_nulls, lv, rv, out_ptr, count)
+      when .gte? then scan_prim_pair_loop(l_ptr, r_ptr, :>=, len, cap, has_limit, has_sel, sel_ptr, has_nulls, lv, rv, out_ptr, count)
+      else
+        buf.release
+        raise UnsupportedError.new("Not a comparison op: #{op}")
+      end
+
+      Columnar::SelectionVector.new(buf, count)
+    end
+
+    # Fused single-pass `Utf8ViewArray` / `BinaryViewArray` `=` / `!=` literal scan
+    # directly into a `SelectionVector` using single-`UInt64` `(len, prefix4)`
+    # fast rejection (outline) or branchless 2-`UInt64` XOR compare (inline).
+    private def scan_view_eq_indices(
+      col : Columnar::Utf8ViewArray | Columnar::BinaryViewArray,
+      target : ViewEqTarget,
+      negated : Bool,
+      len : Int32,
+      cap : Int32,
+      sel : Columnar::SelectionVector?,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::SelectionVector
+      valid = col.validity
+      has_nulls = !valid.nil? && !valid.all_valid?
+      has_sel = !sel.nil?
+      sel_ptr = sel ? sel.indices_ptr : Pointer(UInt32).null
+      has_limit = cap < len
+
+      # O(1) fast path: outline literal against all-inline column can never match!
+      if !target.inline? && col.data_buffers.empty?
+        unless negated
+          return Columnar::SelectionVector.new(Columnar::AlignedBuffer.allocate(0, pool: pool, zero: false), 0)
+        end
+        buf = Columnar::AlignedBuffer.allocate(cap.to_i64 * sizeof(UInt32), pool: pool, zero: false)
+        out_ptr = buf.as_ptr(UInt32)
+        count = 0
+        if !has_nulls
+          i = 0
+          while i < cap
+            out_ptr[i] = i.to_u32
+            i += 1
+          end
+          count = cap
+        else
+          v = valid.not_nil!
+          i = 0
+          while i < len
+            phys = has_sel ? sel_ptr[i].to_i32 : i
+            if v.valid?(phys)
+              out_ptr[count] = i.to_u32
+              count += 1
+              break if has_limit && count == cap
+            end
+            i += 1
+          end
+        end
+        return Columnar::SelectionVector.new(buf, count)
+      end
+
+      buf = Columnar::AlignedBuffer.allocate(cap.to_i64 * sizeof(UInt32), pool: pool, zero: false)
+      out_ptr = buf.as_ptr(UInt32)
+      count = 0
+
+      {% unless flag?(:big_endian) %}
+        u64_ptr = col.views_ptr.as(Pointer(UInt64))
+        th = target.header
+
+        if target.inline?
+          tt = target.tail
+          if !has_sel && !has_nulls
+            full = len >> 6
+            rem = len & 63
+            w = 0
+            while w < full
+              base = w << 6
+              word = 0_u64
+              b = 0
+              while b < 64
+                i0 = (base + b) << 1
+                byte = ((((u64_ptr[i0] ^ th) | (u64_ptr[i0 | 1] ^ tt)) == 0_u64) ? 1_u64 : 0_u64) |
+                       (((((u64_ptr[i0 + 2] ^ th) | (u64_ptr[i0 + 3] ^ tt)) == 0_u64) ? 1_u64 : 0_u64) << 1) |
+                       (((((u64_ptr[i0 + 4] ^ th) | (u64_ptr[i0 + 5] ^ tt)) == 0_u64) ? 1_u64 : 0_u64) << 2) |
+                       (((((u64_ptr[i0 + 6] ^ th) | (u64_ptr[i0 + 7] ^ tt)) == 0_u64) ? 1_u64 : 0_u64) << 3) |
+                       (((((u64_ptr[i0 + 8] ^ th) | (u64_ptr[i0 + 9] ^ tt)) == 0_u64) ? 1_u64 : 0_u64) << 4) |
+                       (((((u64_ptr[i0 + 10] ^ th) | (u64_ptr[i0 + 11] ^ tt)) == 0_u64) ? 1_u64 : 0_u64) << 5) |
+                       (((((u64_ptr[i0 + 12] ^ th) | (u64_ptr[i0 + 13] ^ tt)) == 0_u64) ? 1_u64 : 0_u64) << 6) |
+                       (((((u64_ptr[i0 + 14] ^ th) | (u64_ptr[i0 + 15] ^ tt)) == 0_u64) ? 1_u64 : 0_u64) << 7)
+                word |= (byte << b)
+                b += 8
+              end
+              word = ~word if negated
+              emit_word_indices(word, base, out_ptr, count, has_limit, cap)
+              break if has_limit && count == cap
+              w += 1
+            end
+            if rem > 0 && (!has_limit || count < cap)
+              base = full << 6
+              b = 0
+              while b < rem
+                idx = (base + b) << 1
+                eq = ((u64_ptr[idx] ^ th) | (u64_ptr[idx | 1] ^ tt)) == 0_u64
+                out_ptr[count] = (base + b).to_u32
+                count += (negated ? !eq : eq) ? 1 : 0
+                break if has_limit && count == cap
+                b += 1
+              end
+            end
+          elsif !negated
+            i = 0
+            while i < len
+              phys = has_sel ? sel_ptr[i].to_i32 : i
+              if !has_nulls || valid.not_nil!.valid?(phys)
+                idx = phys << 1
+                out_ptr[count] = i.to_u32
+                count += (((u64_ptr[idx] ^ th) | (u64_ptr[idx | 1] ^ tt)) == 0_u64) ? 1 : 0
+                break if has_limit && count == cap
+              end
+              i += 1
+            end
+          else
+            i = 0
+            while i < len
+              phys = has_sel ? sel_ptr[i].to_i32 : i
+              if !has_nulls || valid.not_nil!.valid?(phys)
+                idx = phys << 1
+                out_ptr[count] = i.to_u32
+                count += (((u64_ptr[idx] ^ th) | (u64_ptr[idx | 1] ^ tt)) != 0_u64) ? 1 : 0
+                break if has_limit && count == cap
+              end
+              i += 1
+            end
+          end
+        else
+          # Outline (> 12B): 1-instruction UInt64 `(len, prefix4)` fast rejection!
+          views_ptr = col.views_ptr
+          bufs_ptr = col.data_buffers.to_unsafe
+          tbytes = target.bytes
+          rem_len = tbytes.size - 4
+          rem_ptr = tbytes.to_unsafe + 4
+          rem_last = rem_ptr[rem_len - 1]
+          rem_prefix_len = (rem_len - 1).to_u64
+
+          if !negated
+            if !has_sel && !has_nulls
+              i = 0
+              while i < len
+                if u64_ptr[i << 1] == th
+                  v = views_ptr[i]
+                  src = bufs_ptr[v.buffer_index].data_ptr + v.buffer_offset + 4
+                  if src[rem_len - 1] == rem_last && LibC.memcmp(src.as(Void*), rem_ptr.as(Void*), rem_prefix_len) == 0
+                    out_ptr[count] = i.to_u32
+                    count += 1
+                    break if has_limit && count == cap
+                  end
+                end
+                i += 1
+              end
+            else
+              i = 0
+              while i < len
+                phys = has_sel ? sel_ptr[i].to_i32 : i
+                if u64_ptr[phys << 1] == th
+                  if !has_nulls || valid.not_nil!.valid?(phys)
+                    v = views_ptr[phys]
+                    src = bufs_ptr[v.buffer_index].data_ptr + v.buffer_offset + 4
+                    if src[rem_len - 1] == rem_last && LibC.memcmp(src.as(Void*), rem_ptr.as(Void*), rem_prefix_len) == 0
+                      out_ptr[count] = i.to_u32
+                      count += 1
+                      break if has_limit && count == cap
+                    end
+                  end
+                end
+                i += 1
+              end
+            end
+          else
+            if !has_sel && !has_nulls
+              i = 0
+              while i < len
+                if u64_ptr[i << 1] != th
+                  out_ptr[count] = i.to_u32
+                  count += 1
+                  break if has_limit && count == cap
+                else
+                  v = views_ptr[i]
+                  src = bufs_ptr[v.buffer_index].data_ptr + v.buffer_offset + 4
+                  unless src[rem_len - 1] == rem_last && LibC.memcmp(src.as(Void*), rem_ptr.as(Void*), rem_prefix_len) == 0
+                    out_ptr[count] = i.to_u32
+                    count += 1
+                    break if has_limit && count == cap
+                  end
+                end
+                i += 1
+              end
+            else
+              i = 0
+              while i < len
+                phys = has_sel ? sel_ptr[i].to_i32 : i
+                if !has_nulls || valid.not_nil!.valid?(phys)
+                  if u64_ptr[phys << 1] != th
+                    out_ptr[count] = i.to_u32
+                    count += 1
+                    break if has_limit && count == cap
+                  else
+                    v = views_ptr[phys]
+                    src = bufs_ptr[v.buffer_index].data_ptr + v.buffer_offset + 4
+                    unless src[rem_len - 1] == rem_last && LibC.memcmp(src.as(Void*), rem_ptr.as(Void*), rem_prefix_len) == 0
+                      out_ptr[count] = i.to_u32
+                      count += 1
+                      break if has_limit && count == cap
+                    end
+                  end
+                end
+                i += 1
+              end
+            end
+          end
+        end
+      {% else %}
+        tbytes = target.bytes
+        i = 0
+        while i < len
+          phys = has_sel ? sel_ptr[i].to_i32 : i
+          if !has_nulls || valid.not_nil!.valid?(phys)
+            matched = col.equals_bytes?(phys, tbytes)
+            matched = !matched if negated
+            if matched
+              out_ptr[count] = i.to_u32
+              count += 1
+              break if has_limit && count == cap
+            end
+          end
+          i += 1
+        end
+      {% end %}
+
+      Columnar::SelectionVector.new(buf, count)
     end
 
     private def to_cmp_op(op : BinaryOp) : Columnar::Kernels::ComparisonOp
@@ -2030,6 +3585,16 @@ module Querious
 
     def nullable? : Bool
       @expr.nullable? || @pattern.nullable?
+    end
+
+    def eval_filter_indices(
+      batch : Columnar::RecordBatch,
+      max_matches : Int32? = nil,
+      pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+    ) : Columnar::SelectionVector?
+      return nil unless @const_pattern && !@fast_kind.regex_fallback?
+      limit = max_matches ? max_matches.to_i64 : batch.row_count.to_i64
+      eval_like_indices(batch, limit, pool)
     end
 
     # Early-termination selection fast path for `FilterExec` with pushed-down `LIMIT`:
@@ -2635,7 +4200,7 @@ module Querious
 
     @const_set_i64 : Set(Int64)? = nil
     @const_set_f64 : Set(Float64)? = nil
-    @const_set_str : Set(String)? = nil
+    @const_view_set : ViewInSet? = nil
     @const_set_bool : Set(Bool)? = nil
     @const_has_null : Bool = false
 
@@ -2672,16 +4237,27 @@ module Querious
           end
           @const_set_f64 = s
         elsif dt.string?
-          s = Set(String).new
+          lits = Array(Bytes).new(@list.size)
           @list.each do |e|
             sv = e.as(PhysicalLiteral).value
             if sv.null?
               @const_has_null = true
             elsif sv.value.is_a?(String)
-              s << sv.value.as(String)
+              lits << sv.value.as(String).to_slice
             end
           end
-          @const_set_str = s
+          @const_view_set = ViewInSet.new(lits)
+        elsif dt.kind.binary_view?
+          lits = Array(Bytes).new(@list.size)
+          @list.each do |e|
+            sv = e.as(PhysicalLiteral).value
+            if sv.null?
+              @const_has_null = true
+            elsif sv.value.is_a?(Bytes)
+              lits << sv.value.as(Bytes)
+            end
+          end
+          @const_view_set = ViewInSet.new(lits)
         elsif dt.boolean?
           s = Set(Bool).new
           @list.each do |e|
@@ -2701,6 +4277,60 @@ module Querious
       Columnar::DataType.boolean
     end
 
+    def eval_filter_indices(
+      batch : Columnar::RecordBatch,
+      max_matches : Int32? = nil,
+      pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+    ) : Columnar::SelectionVector?
+      len = batch.row_count
+      cap = max_matches ? Math.min(len, max_matches) : len
+      if len == 0 || cap <= 0
+        return Columnar::SelectionVector.new(Columnar::AlignedBuffer.allocate(0, pool: pool, zero: false), 0)
+      end
+
+      if @list.empty?
+        unless @negated
+          return Columnar::SelectionVector.new(Columnar::AlignedBuffer.allocate(0, pool: pool, zero: false), 0)
+        end
+        buf = Columnar::AlignedBuffer.allocate(cap.to_i64 * sizeof(UInt32), pool: pool, zero: false)
+        ptr = buf.as_ptr(UInt32)
+        i = 0
+        while i < cap
+          ptr[i] = i.to_u32
+          i += 1
+        end
+        return Columnar::SelectionVector.new(buf, cap)
+      end
+
+      if vs = @const_view_set
+        # SQL 3VL: `x NOT IN (..., NULL)` never evaluates to true!
+        if @negated && @const_has_null
+          return Columnar::SelectionVector.new(Columnar::AlignedBuffer.allocate(0, pool: pool, zero: false), 0)
+        end
+        if col_expr = @expr.as?(PhysicalColumn)
+          raw_col = batch[col_expr.index]
+          if raw_col.is_a?(Columnar::Utf8ViewArray) || raw_col.is_a?(Columnar::BinaryViewArray)
+            return scan_view_in_indices(raw_col, vs, len, cap, batch.selection, pool)
+          end
+        end
+      elsif si = @const_set_i64
+        if @negated && @const_has_null
+          return Columnar::SelectionVector.new(Columnar::AlignedBuffer.allocate(0, pool: pool, zero: false), 0)
+        end
+        if col_expr = @expr.as?(PhysicalColumn)
+          raw_col = batch[col_expr.index]
+          if raw_col.is_a?(Columnar::Int8Array) || raw_col.is_a?(Columnar::Int16Array) ||
+             raw_col.is_a?(Columnar::Int32Array) || raw_col.is_a?(Columnar::Int64Array) ||
+             raw_col.is_a?(Columnar::UInt8Array) || raw_col.is_a?(Columnar::UInt16Array) ||
+             raw_col.is_a?(Columnar::UInt32Array) || raw_col.is_a?(Columnar::UInt64Array)
+            return scan_i64_in_indices(raw_col, si, len, cap, batch.selection, pool)
+          end
+        end
+      end
+
+      nil
+    end
+
     def evaluate(batch : Columnar::RecordBatch, pool : Columnar::MemoryPool) : Columnar::ColumnArray
       len = batch.row_count
       if @list.empty?
@@ -2712,7 +4342,7 @@ module Querious
       begin
         dense = Querious.materialize_if_constant(raw, pool)
         begin
-          if @const_set_i64 || @const_set_f64 || @const_set_str || @const_set_bool
+          if @const_set_i64 || @const_set_f64 || @const_view_set || @const_set_bool
             return eval_const_set(dense, len, pool)
           end
           eval_dynamic_list(dense, batch, len, pool)
@@ -2728,7 +4358,141 @@ module Querious
       io << '(' << @expr << (@negated ? " NOT IN (" : " IN (") << @list.map(&.to_s).join(", ") << "))"
     end
 
+    private def scan_view_in_indices(
+      col : Columnar::Utf8ViewArray | Columnar::BinaryViewArray,
+      vs : ViewInSet,
+      len : Int32,
+      cap : Int32,
+      sel : Columnar::SelectionVector?,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::SelectionVector
+      buf = Columnar::AlignedBuffer.allocate(cap.to_i64 * sizeof(UInt32), pool: pool, zero: false)
+      out_ptr = buf.as_ptr(UInt32)
+      valid = col.validity
+      has_nulls = !valid.nil? && !valid.all_valid?
+      has_sel = !sel.nil?
+      sel_ptr = sel ? sel.indices_ptr : Pointer(UInt32).null
+      has_limit = cap < len
+      neg = @negated
+      count = 0
+
+      {% unless flag?(:big_endian) %}
+        if !has_sel && !has_nulls && vs.small? && vs.all_inline? && !vs.empty?
+          u64_ptr = col.views_ptr.as(Pointer(UInt64))
+          h_ptr = vs.headers.to_unsafe
+          t_ptr = vs.tails.to_unsafe
+          n = vs.headers.size
+          if n <= 4
+            h0 = h_ptr[0]; t0 = t_ptr[0]
+            h1 = n > 1 ? h_ptr[1] : h0; t1 = n > 1 ? t_ptr[1] : t0
+            h2 = n > 2 ? h_ptr[2] : h0; t2 = n > 2 ? t_ptr[2] : t0
+            h3 = n > 3 ? h_ptr[3] : h0; t3 = n > 3 ? t_ptr[3] : t0
+            i = 0
+            while i < len
+              idx = i << 1
+              hdr = u64_ptr[idx]
+              tail = u64_ptr[idx | 1]
+              hit = (((hdr ^ h0) | (tail ^ t0)) == 0_u64) |
+                    (((hdr ^ h1) | (tail ^ t1)) == 0_u64) |
+                    (((hdr ^ h2) | (tail ^ t2)) == 0_u64) |
+                    (((hdr ^ h3) | (tail ^ t3)) == 0_u64)
+              out_ptr[count] = i.to_u32
+              count += (neg ? !hit : hit) ? 1 : 0
+              break if has_limit && count == cap
+              i += 1
+            end
+            return Columnar::SelectionVector.new(buf, count)
+          end
+          i = 0
+          while i < len
+            idx = i << 1
+            hdr = u64_ptr[idx]
+            tail = u64_ptr[idx | 1]
+            hit = false
+            k = 0
+            while k < n
+              if ((hdr ^ h_ptr[k]) | (tail ^ t_ptr[k])) == 0_u64
+                hit = true
+                break
+              end
+              k += 1
+            end
+            out_ptr[count] = i.to_u32
+            count += (neg ? !hit : hit) ? 1 : 0
+            break if has_limit && count == cap
+            i += 1
+          end
+          return Columnar::SelectionVector.new(buf, count)
+        end
+      {% end %}
+
+      if !has_sel && !has_nulls
+        i = 0
+        while i < len
+          matched = vs.includes_at?(col, i)
+          matched = !matched if neg
+          out_ptr[count] = i.to_u32
+          count += matched ? 1 : 0
+          break if has_limit && count == cap
+          i += 1
+        end
+      else
+        i = 0
+        while i < len
+          phys = has_sel ? sel_ptr[i].to_i32 : i
+          if !has_nulls || valid.not_nil!.valid?(phys)
+            matched = vs.includes_at?(col, phys)
+            matched = !matched if neg
+            out_ptr[count] = i.to_u32
+            count += matched ? 1 : 0
+            break if has_limit && count == cap
+          end
+          i += 1
+        end
+      end
+
+      Columnar::SelectionVector.new(buf, count)
+    end
+
+    private def scan_i64_in_indices(
+      col : Columnar::ColumnArray,
+      si : Set(Int64),
+      len : Int32,
+      cap : Int32,
+      sel : Columnar::SelectionVector?,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::SelectionVector
+      buf = Columnar::AlignedBuffer.allocate(cap.to_i64 * sizeof(UInt32), pool: pool, zero: false)
+      out_ptr = buf.as_ptr(UInt32)
+      valid = col.validity
+      has_nulls = !valid.nil? && !valid.all_valid?
+      has_sel = !sel.nil?
+      sel_ptr = sel ? sel.indices_ptr : Pointer(UInt32).null
+      has_limit = cap < len
+      neg = @negated
+      count = 0
+
+      i = 0
+      while i < len
+        phys = has_sel ? sel_ptr[i].to_i32 : i
+        if !has_nulls || valid.not_nil!.valid?(phys)
+          matched = si.includes?(read_col_i64(col, phys))
+          matched = !matched if neg
+          out_ptr[count] = i.to_u32
+          count += matched ? 1 : 0
+          break if has_limit && count == cap
+        end
+        i += 1
+      end
+
+      Columnar::SelectionVector.new(buf, count)
+    end
+
     private def eval_const_set(col : Columnar::ColumnArray, len : Int32, pool : Columnar::MemoryPool) : Columnar::BooleanArray
+      if (vs = @const_view_set) && (col.is_a?(Columnar::Utf8ViewArray) || col.is_a?(Columnar::BinaryViewArray))
+        return eval_const_view_set(col, vs, len, pool)
+      end
+
       words = Columnar::ValidityBitmap.words_for_bits(len)
       val_buf = Columnar::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
       val_ptr = val_buf.data_ptr
@@ -2744,8 +4508,6 @@ module Querious
                     si.includes?(read_col_i64(col, i))
                   elsif sf = @const_set_f64
                     sf.includes?(read_col_f64(col, i))
-                  elsif ss = @const_set_str
-                    ss.includes?(String.new(col.as(Columnar::Utf8ViewArray).raw_bytes(i)))
                   elsif sb = @const_set_bool
                     sb.includes?(col.as(Columnar::BooleanArray).raw_value(i))
                   else
@@ -2763,6 +4525,182 @@ module Querious
             val_ptr[i >> 3] |= (1_u8 << (i & 7)) if res
             vb.append(true)
           end
+        end
+        Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, len), vb.finish, len)
+      rescue ex
+        val_buf.release
+        vb.release
+        raise ex
+      end
+    end
+
+    private def eval_const_view_set(
+      col : Columnar::Utf8ViewArray | Columnar::BinaryViewArray,
+      vs : ViewInSet,
+      len : Int32,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::BooleanArray
+      words = Columnar::ValidityBitmap.words_for_bits(len)
+      valid = col.validity
+      has_nulls = !valid.nil? && !valid.all_valid?
+
+      if !@const_has_null
+        # Fast 64-row packed UInt64 bitmask with zero ValidityBitmapBuilder overhead!
+        val_buf = Columnar::AlignedBuffer.allocate(words.to_i64 * 8, pool: pool, zero: false)
+        out_words = val_buf.as_ptr(UInt64)
+        full_words = len >> 6
+        rem = len & 63
+        neg = @negated
+
+        {% unless flag?(:big_endian) %}
+          if vs.small? && vs.all_inline? && !vs.empty?
+            u64_ptr = col.views_ptr.as(Pointer(UInt64))
+            h_ptr = vs.headers.to_unsafe
+            t_ptr = vs.tails.to_unsafe
+            n = vs.headers.size
+
+            if n <= 4
+              h0 = h_ptr[0]; t0 = t_ptr[0]
+              h1 = n > 1 ? h_ptr[1] : h0; t1 = n > 1 ? t_ptr[1] : t0
+              h2 = n > 2 ? h_ptr[2] : h0; t2 = n > 2 ? t_ptr[2] : t0
+              h3 = n > 3 ? h_ptr[3] : h0; t3 = n > 3 ? t_ptr[3] : t0
+
+              w = 0
+              while w < full_words
+                base = w << 6
+                word = 0_u64
+                b = 0
+                while b < 64
+                  idx = (base + b) << 1
+                  hdr = u64_ptr[idx]
+                  tail = u64_ptr[idx | 1]
+                  hit = (((hdr ^ h0) | (tail ^ t0)) == 0_u64) |
+                        (((hdr ^ h1) | (tail ^ t1)) == 0_u64) |
+                        (((hdr ^ h2) | (tail ^ t2)) == 0_u64) |
+                        (((hdr ^ h3) | (tail ^ t3)) == 0_u64)
+                  word |= (hit ? (1_u64 << b) : 0_u64)
+                  b += 1
+                end
+                out_words[w] = neg ? ~word : word
+                w += 1
+              end
+              if rem > 0
+                base = full_words << 6
+                word = 0_u64
+                b = 0
+                while b < rem
+                  idx = (base + b) << 1
+                  hdr = u64_ptr[idx]
+                  tail = u64_ptr[idx | 1]
+                  hit = (((hdr ^ h0) | (tail ^ t0)) == 0_u64) |
+                        (((hdr ^ h1) | (tail ^ t1)) == 0_u64) |
+                        (((hdr ^ h2) | (tail ^ t2)) == 0_u64) |
+                        (((hdr ^ h3) | (tail ^ t3)) == 0_u64)
+                  word |= (hit ? (1_u64 << b) : 0_u64)
+                  b += 1
+                end
+                out_words[full_words] = neg ? ((~word) & ((1_u64 << rem) - 1_u64)) : word
+              end
+              return Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, len), valid.try(&.retain), len)
+            end
+
+            w = 0
+            while w < full_words
+              base = w << 6
+              word = 0_u64
+              b = 0
+              while b < 64
+                idx = (base + b) << 1
+                hdr = u64_ptr[idx]
+                tail = u64_ptr[idx | 1]
+                hit = false
+                k = 0
+                while k < n
+                  if ((hdr ^ h_ptr[k]) | (tail ^ t_ptr[k])) == 0_u64
+                    hit = true
+                    break
+                  end
+                  k += 1
+                end
+                word |= (1_u64 << b) if hit
+                b += 1
+              end
+              out_words[w] = neg ? ~word : word
+              w += 1
+            end
+            if rem > 0
+              base = full_words << 6
+              word = 0_u64
+              b = 0
+              while b < rem
+                idx = (base + b) << 1
+                hdr = u64_ptr[idx]
+                tail = u64_ptr[idx | 1]
+                hit = false
+                k = 0
+                while k < n
+                  if ((hdr ^ h_ptr[k]) | (tail ^ t_ptr[k])) == 0_u64
+                    hit = true
+                    break
+                  end
+                  k += 1
+                end
+                word |= (1_u64 << b) if hit
+                b += 1
+              end
+              out_words[full_words] = neg ? ((~word) & ((1_u64 << rem) - 1_u64)) : word
+            end
+            return Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, len), valid.try(&.retain), len)
+          end
+        {% end %}
+
+        w = 0
+        while w < full_words
+          base = w << 6
+          word = 0_u64
+          b = 0
+          while b < 64
+            row = base + b
+            if (!has_nulls || valid.not_nil!.valid?(row)) && vs.includes_at?(col, row)
+              word |= (1_u64 << b)
+            end
+            b += 1
+          end
+          out_words[w] = neg ? ~word : word
+          w += 1
+        end
+        if rem > 0
+          base = full_words << 6
+          word = 0_u64
+          b = 0
+          while b < rem
+            row = base + b
+            if (!has_nulls || valid.not_nil!.valid?(row)) && vs.includes_at?(col, row)
+              word |= (1_u64 << b)
+            end
+            b += 1
+          end
+          out_words[full_words] = neg ? ((~word) & ((1_u64 << rem) - 1_u64)) : word
+        end
+        return Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, len), valid.try(&.retain), len)
+      end
+
+      # Three-valued NULL semantics when the IN list itself contains NULL
+      val_buf = Columnar::AlignedBuffer.allocate(words.to_i64 * 8, pool: pool, zero: true)
+      val_ptr = val_buf.data_ptr
+      vb = Columnar::ValidityBitmapBuilder.new(len, pool: pool)
+      begin
+        i = 0
+        while i < len
+          if has_nulls && valid.not_nil!.null?(i)
+            vb.append(false)
+          elsif vs.includes_at?(col, i)
+            val_ptr[i >> 3] |= (1_u8 << (i & 7)) unless @negated
+            vb.append(true)
+          else
+            vb.append(false)
+          end
+          i += 1
         end
         Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, len), vb.finish, len)
       rescue ex
@@ -2831,6 +4769,8 @@ module Querious
       case a
       when Columnar::Utf8ViewArray
         a.raw_bytes(ra) == b.as(Columnar::Utf8ViewArray).raw_bytes(rb)
+      when Columnar::BinaryViewArray
+        a.raw_bytes(ra) == b.as(Columnar::BinaryViewArray).raw_bytes(rb)
       when Columnar::BooleanArray
         a.raw_value(ra) == b.as(Columnar::BooleanArray).raw_value(rb)
       when Columnar::Float64Array, Columnar::Float32Array
