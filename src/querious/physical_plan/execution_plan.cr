@@ -135,6 +135,7 @@ module Querious
     getter disk_manager : DiskManager?
     getter spill_memory_budget : Int64?
     getter state_store : StateStore?
+    @active_queries = Atomic(Int32).new(0)
 
     def initialize(
       @memory_pool : Columnar::MemoryPool = Columnar::MemoryPool.new,
@@ -147,6 +148,31 @@ module Querious
       @state_store : StateStore? = nil,
     )
       raise ArgumentError.new("target_partitions must be >= 1") if @target_partitions < 1
+    end
+
+    def active_queries : Int32
+      @active_queries.get
+    end
+
+    def increment_active_queries : Int32
+      @active_queries.add(1) + 1
+    end
+
+    def decrement_active_queries : Int32
+      prev = @active_queries.sub(1)
+      prev > 0 ? prev - 1 : 0
+    end
+
+    # Computes an adaptive intra-query partition count given the configured
+    # base target partitions and current concurrent active query count.
+    # When 1 query is active (or 0 during standalone EXPLAIN), returns `configured`.
+    # Under high concurrency, scales down intra-query fan-out so active queries
+    # share CPU cores cleanly without spawning hundreds of competing fibers.
+    def effective_target_partitions(configured : Int32) : Int32
+      return 1 if configured <= 1
+      active = @active_queries.get
+      return configured if active <= 1
+      Math.max(1, configured // active)
     end
 
     # Dispatches work onto `@execution_context` when compiled with `-Dexecution_context`

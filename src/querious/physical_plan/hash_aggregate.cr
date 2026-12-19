@@ -889,63 +889,74 @@ module Querious
           tbl : Columnar::FlatGroupTable,
           gids_ptr : Pointer(Int32),
         ) : Nil
-          stack = uninitialized StaticArray(UInt8, 256)
-          sptr = stack.to_unsafe
-          heap_scratch = Bytes.empty
           null_byte = 0_u8
           null_hash = Columnar::RowEncoder.hash_bytes(pointerof(null_byte), 1)
           has_nulls = col.null_count > 0
 
-          # 1-entry MRU cache: checks 16-byte StringView identity first (2 register compares,
-          # zero string buffer reads for zero-copy dictionary/take outputs!), then memcmp fallback.
+          # 32-slot stack direct-mapped prefix+length cache:
+          # Indexed by (prefix ^ length) so repeated strings hit the same slot across BOTH:
+          # - Cold Vortex dictionary-gathered columns & inline <= 12B strings (exact StringView
+          #   identity: 0 buffer reads, 3 instructions!)
+          # - Hot un-interned outline strings > 12B (1 short memcmp after the already-matched
+          #   4-byte prefix, completely bypassing hash_utf8_key and FlatGroupTable probing!).
           vptr = col.views_ptr
-          has_last = false
-          last_v = Columnar::StringView.new
-          last_len = -1
-          last_ptr = Pointer(UInt8).null
-          last_gid = 0
+          cache_v = StaticArray(Columnar::StringView, 32).new(Columnar::StringView.new)
+          cache_ptr = StaticArray(Pointer(UInt8), 32).new(Pointer(UInt8).null)
+          cache_gid = StaticArray(Int32, 32).new(-1)
+          cv_ptr = cache_v.to_unsafe
+          cp_ptr = cache_ptr.to_unsafe
+          cg_ptr = cache_gid.to_unsafe
 
-          row_count.times do |r|
+          r = 0
+          while r < row_count
             if has_nulls && col.null?(r)
               gid, _ = tbl.find_or_insert(pointerof(null_byte), 1, null_hash)
               gids_ptr[r] = gid
-              has_last = false
+              r += 1
               next
             end
 
             sv = vptr[r]
-            if has_last && sv.length == last_v.length && sv.prefix == last_v.prefix && sv.word_a == last_v.word_a && sv.word_b == last_v.word_b
-              gids_ptr[r] = last_gid
-              next
+            cslot = (((sv.prefix ^ sv.length.to_u32) &* 0x9e3779b1_u32) >> 27).to_i32
+            cg = cg_ptr[cslot]
+            if cg >= 0
+              cv = cv_ptr[cslot]
+              if sv.length == cv.length && sv.prefix == cv.prefix
+                if sv.word_a == cv.word_a && sv.word_b == cv.word_b
+                  gids_ptr[r] = cg
+                  r += 1
+                  next
+                elsif sv.length > Columnar::StringView::INLINE_MAX_LEN
+                  raw = col.raw_bytes(r)
+                  rptr = raw.to_unsafe
+                  rem = sv.length - 4
+                  if Columnar::AlignedLibC.memcmp((rptr + 4).as(Void*), (cp_ptr[cslot] + 4).as(Void*), rem.to_u64) == 0
+                    gids_ptr[r] = cg
+                    r += 1
+                    next
+                  end
+                  h = Columnar::RowEncoder.hash_utf8_key(rptr, sv.length)
+                  gid, _ = tbl.find_or_insert_utf8(rptr, sv.length, h)
+                  gids_ptr[r] = gid
+                  cv_ptr[cslot] = sv
+                  cp_ptr[cslot] = rptr
+                  cg_ptr[cslot] = gid
+                  r += 1
+                  next
+                end
+              end
             end
 
             raw = col.raw_bytes(r)
             slen = raw.size
             rptr = raw.to_unsafe
-            if has_last && slen == last_len && (slen == 0 || Columnar::AlignedLibC.memcmp(rptr.as(Void*), last_ptr.as(Void*), slen.to_u64) == 0)
-              gids_ptr[r] = last_gid
-              last_v = sv
-              next
-            end
-
-            key_len = 5 + slen
-            kptr = if key_len <= 256
-                     sptr
-                   else
-                     heap_scratch = Bytes.new(key_len) if heap_scratch.size < key_len
-                     heap_scratch.to_unsafe
-                   end
-            kptr[0] = 1_u8
-            (kptr + 1).as(Pointer(UInt32)).value = slen.to_u32
-            Columnar::AlignedLibC.memcpy((kptr + 5).as(Void*), rptr.as(Void*), slen.to_u64) if slen > 0
-            h = Columnar::RowEncoder.hash_bytes(kptr, key_len)
-            gid, _ = tbl.find_or_insert(kptr, key_len, h)
+            h = Columnar::RowEncoder.hash_utf8_key(rptr, slen)
+            gid, _ = tbl.find_or_insert_utf8(rptr, slen, h)
             gids_ptr[r] = gid
-            has_last = true
-            last_v = sv
-            last_len = slen
-            last_ptr = rptr
-            last_gid = gid
+            cv_ptr[cslot] = sv
+            cp_ptr[cslot] = rptr
+            cg_ptr[cslot] = gid
+            r += 1
           end
         end
 

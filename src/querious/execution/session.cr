@@ -726,10 +726,10 @@ module Querious
       optimize(builder.build)
     end
 
-    def create_physical_plan(plan : LogicalPlan) : ExecutionPlan
+    def create_physical_plan(plan : LogicalPlan, target_partitions_override : Int32? = nil) : ExecutionPlan
       cfg_snap = self.config
       raw_phys = @planner.create_physical_plan(optimize(plan), @runtime_env, cfg_snap)
-      target_parts = Math.max(@runtime_env.target_partitions, cfg_snap.target_partitions)
+      target_parts = target_partitions_override || Math.max(@runtime_env.target_partitions, cfg_snap.target_partitions)
       cfg = PhysicalOptimizerConfig.new(
         target_partitions: target_parts,
         coalesce_batches: cfg_snap.coalesce_batches?,
@@ -742,27 +742,76 @@ module Querious
       create_physical_plan(builder.build)
     end
 
+    # Lightweight zero-copy wrapper that decrements `RuntimeEnv#active_queries`
+    # exactly once when the underlying query stream finishes or closes.
+    private class ActiveQueryStream < RecordBatchStream
+      @inner : RecordBatchStream
+      @runtime_env : RuntimeEnv
+      @released = Atomic(Bool).new(false)
+
+      def initialize(@inner : RecordBatchStream, @runtime_env : RuntimeEnv)
+      end
+
+      def schema : Columnar::Schema
+        @inner.schema
+      end
+
+      def next_message : StreamMessage
+        msg = @inner.next_message
+        if msg.is_a?(EndOfStream) || msg.is_a?(StreamError)
+          release_slot
+        end
+        msg
+      rescue ex
+        release_slot
+        raise ex
+      end
+
+      def close : Nil
+        release_slot
+        @inner.close
+      end
+
+      def finalize : Nil
+        release_slot
+      end
+
+      private def release_slot : Nil
+        unless @released.swap(true)
+          @runtime_env.decrement_active_queries
+        end
+      end
+    end
+
     def execute_stream(
       plan : LogicalPlan,
       cancellation : CancellationToken = CancellationToken.new,
     ) : RecordBatchStream
       cfg_snap = self.config
-      phys = create_physical_plan(plan)
-      if phys.output_partitions > 1
-        phys = Physical::CoalescePartitionsExec.new(phys)
+      base_parts = Math.max(@runtime_env.target_partitions, cfg_snap.target_partitions)
+      @runtime_env.increment_active_queries
+      begin
+        eff_parts = @runtime_env.effective_target_partitions(base_parts)
+        phys = create_physical_plan(plan, target_partitions_override: eff_parts)
+        if phys.output_partitions > 1
+          phys = Physical::CoalescePartitionsExec.new(phys)
+        end
+        ctx = TaskContext.new(
+          @runtime_env,
+          cancellation,
+          max_groups: cfg_snap.max_groups,
+          query_timeout: cfg_snap.query_timeout,
+          disk_manager: @runtime_env.disk_manager,
+          spill_memory_budget: cfg_snap.spill_memory_budget || @runtime_env.spill_memory_budget,
+          scan_bytes_limit: cfg_snap.scan_bytes_limit,
+          memory_limit_bytes: cfg_snap.memory_limit_bytes,
+          state_store: @runtime_env.state_store,
+        )
+        ActiveQueryStream.new(phys.execute(0, ctx), @runtime_env)
+      rescue ex
+        @runtime_env.decrement_active_queries
+        raise ex
       end
-      ctx = TaskContext.new(
-        @runtime_env,
-        cancellation,
-        max_groups: cfg_snap.max_groups,
-        query_timeout: cfg_snap.query_timeout,
-        disk_manager: @runtime_env.disk_manager,
-        spill_memory_budget: cfg_snap.spill_memory_budget || @runtime_env.spill_memory_budget,
-        scan_bytes_limit: cfg_snap.scan_bytes_limit,
-        memory_limit_bytes: cfg_snap.memory_limit_bytes,
-        state_store: @runtime_env.state_store,
-      )
-      phys.execute(0, ctx)
     end
 
     def execute_stream(

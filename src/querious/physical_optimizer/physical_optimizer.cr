@@ -422,10 +422,17 @@ module Querious
                          opt_child
                        end
                      when Distribution::HashPartitioned
-                       if config.target_partitions > 1 && !same_hash_partitioning?(opt_child.output_partitioning, req.exprs, config.target_partitions)
+                       # Avoid fanning a small M-partition partial input out to N >> M hash
+                       # partitions (e.g. 3 Vortex chunks -> 18 Final aggregate partitions).
+                       eff_hash_parts = if opt_child.output_partitions > 1
+                                          Math.min(config.target_partitions, opt_child.output_partitions)
+                                        else
+                                          config.target_partitions
+                                        end
+                       if eff_hash_parts > 1 && !same_hash_partitioning?(opt_child.output_partitioning, req.exprs, eff_hash_parts)
                          Physical::RepartitionExec.new(
                            opt_child,
-                           Partitioning::Hash.new(req.exprs, config.target_partitions)
+                           Partitioning::Hash.new(req.exprs, eff_hash_parts)
                          )
                        else
                          opt_child

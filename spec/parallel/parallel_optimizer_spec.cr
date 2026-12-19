@@ -152,4 +152,43 @@ describe "Querious Parallel Execution & PhysicalOptimizer" do
     opt = Querious::PhysicalOptimizer.default.optimize(s2, Querious::PhysicalOptimizerConfig.new)
     opt.should be(s1)
   end
+
+  it "scales effective_target_partitions adaptively under concurrent active queries and releases slots cleanly" do
+    with_checked_pool do |pool|
+      env = Querious::RuntimeEnv.new(memory_pool: pool, target_partitions: 8)
+      env.active_queries.should eq(0)
+      env.effective_target_partitions(8).should eq(8)
+
+      env.increment_active_queries.should eq(1)
+      env.effective_target_partitions(8).should eq(8)
+
+      env.increment_active_queries.should eq(2)
+      env.effective_target_partitions(8).should eq(4)
+
+      env.increment_active_queries.should eq(3)
+      env.increment_active_queries.should eq(4)
+      env.effective_target_partitions(8).should eq(2)
+
+      4.times { env.decrement_active_queries }
+      env.active_queries.should eq(0)
+
+      # Verify execute_stream tracks and releases active_queries on completion
+      sess = Querious::Session.new(env, config: Querious::SessionConfig.new(target_partitions: 4))
+      b = Querious::Columnar::RecordBatch.new(sales_schema, [
+        Querious::Columnar::Int64Array.from_values([1_i64, 2_i64], pool: pool, data_type: Querious::Columnar::DataType.timestamp),
+        Querious::Columnar::Utf8ViewArray.from_values(["north", "south"], pool: pool),
+        Querious::Columnar::Float64Array.from_values([10.0, 20.0], pool: pool),
+      ] of Querious::Columnar::ColumnArray)
+      begin
+        sess.register_table("s", Querious::MemoryTable.new(sales_schema, [b]))
+        stream = sess.execute_stream(sess.sql("SELECT COUNT(*) FROM s").build)
+        env.active_queries.should eq(1)
+        res = stream.collect_batches
+        res.each(&.release)
+        env.active_queries.should eq(0)
+      ensure
+        b.release
+      end
+    end
+  end
 end
