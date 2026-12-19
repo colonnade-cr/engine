@@ -419,10 +419,14 @@ module Querious
       end
 
       def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
-        enforce(plan, config)
+        enforce(plan, config, single_partition_hint: false)
       end
 
-      private def enforce(node : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
+      private def enforce(
+        node : ExecutionPlan,
+        config : PhysicalOptimizerConfig,
+        single_partition_hint : Bool,
+      ) : ExecutionPlan
         kids = node.children
         return node if kids.empty?
 
@@ -431,8 +435,16 @@ module Querious
         new_kids = Array(ExecutionPlan).new(kids.size)
 
         kids.each_with_index do |child, idx|
-          opt_child = enforce(child, config)
           req = reqs[idx]
+          child_single_hint = case req
+                              when Distribution::SinglePartition
+                                true
+                              when Distribution::Unspecified
+                                single_partition_hint && kids.size == 1
+                              else
+                                false
+                              end
+          opt_child = enforce(child, config, single_partition_hint: child_single_hint)
 
           adjusted = case req
                      when Distribution::SinglePartition
@@ -442,24 +454,41 @@ module Querious
                          opt_child
                        end
                      when Distribution::HashPartitioned
-                       # Avoid fanning a small M-partition input out to N >> M hash
-                       # partitions (e.g. 3 Vortex chunks -> 18 Final aggregate partitions,
-                       # or a 1-partition bounded scan -> 18 partitions for a single-input
-                       # HashAggregateExec where all keys already live on partition 0).
-                       eff_hash_parts = if opt_child.output_partitions > 1
-                                          Math.min(config.target_partitions, opt_child.output_partitions)
-                                        elsif kids.size == 1 && opt_child.boundedness.bounded?
-                                          1
-                                        else
-                                          config.target_partitions
-                                        end
-                       if eff_hash_parts > 1 && !same_hash_partitioning?(opt_child.output_partitioning, req.exprs, eff_hash_parts)
-                         Physical::RepartitionExec.new(
-                           opt_child,
-                           Partitioning::Hash.new(req.exprs, eff_hash_parts)
-                         )
+                       # When a bounded two-phase Final HashAggregate feeds an upstream
+                       # SinglePartition consumer (e.g. SortExec / GlobalLimitExec) and its
+                       # Partial input has already locally collapsed each partition to a
+                       # bounded group table, coalesce directly into a single Final partition
+                       # instead of fanning out through RepartitionExec(Hash, N) -> N Final
+                       # hash tables -> CoalescePartitionsExec.
+                       if single_partition_hint &&
+                          node.is_a?(Physical::HashAggregateExec) &&
+                          node.mode.final? &&
+                          opt_child.is_a?(Physical::HashAggregateExec) &&
+                          opt_child.mode.partial? &&
+                          opt_child.boundedness.bounded? &&
+                          opt_child.output_partitions > 1 &&
+                          ((est = opt_child.estimated_row_count).nil? || est <= 65_536_i64)
+                         Physical::CoalescePartitionsExec.new(opt_child)
                        else
-                         opt_child
+                         # Avoid fanning a small M-partition input out to N >> M hash
+                         # partitions (e.g. 3 Vortex chunks -> 18 Final aggregate partitions,
+                         # or a 1-partition bounded scan -> 18 partitions for a single-input
+                         # HashAggregateExec where all keys already live on partition 0).
+                         eff_hash_parts = if opt_child.output_partitions > 1
+                                            Math.min(config.target_partitions, opt_child.output_partitions)
+                                          elsif kids.size == 1 && opt_child.boundedness.bounded?
+                                            1
+                                          else
+                                            config.target_partitions
+                                          end
+                         if eff_hash_parts > 1 && !same_hash_partitioning?(opt_child.output_partitioning, req.exprs, eff_hash_parts)
+                           Physical::RepartitionExec.new(
+                             opt_child,
+                             Partitioning::Hash.new(req.exprs, eff_hash_parts)
+                           )
+                         else
+                           opt_child
+                         end
                        end
                      else
                        opt_child

@@ -237,6 +237,10 @@ module Querious
         @spill_state_ranges = [] of {Int32, Int32}
         @approx_state_bytes : Int64 = 0_i64
         @ready = Deque(StreamMessage).new
+        @group_ids_buf : Columnar::AlignedBuffer? = nil
+        @group_ids_cap : Int32 = 0
+        @group_cols_scratch = [] of Columnar::ColumnArray
+        @group_cols_owned = [] of Bool
         @finished = false
         @closed = false
 
@@ -650,17 +654,43 @@ module Querious
           @has_spilled = false
         end
 
+        private def ensure_group_ids_buf(row_count : Int32) : Pointer(Int32)
+          if (buf = @group_ids_buf) && @group_ids_cap >= row_count
+            return buf.as_ptr(Int32)
+          end
+          @group_ids_buf.try(&.release)
+          @group_ids_buf = nil
+          @group_ids_cap = 0
+          cap = Math.max(row_count, 1024)
+          nb = Columnar::AlignedBuffer.allocate(cap.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+          @group_ids_buf = nb
+          @group_ids_cap = cap
+          nb.as_ptr(Int32)
+        end
+
         private def accumulate_batch(batch : Columnar::RecordBatch) : Nil
           row_count = batch.row_count
-          group_ids_buf = Columnar::AlignedBuffer.allocate(row_count * sizeof(Int32), pool: @pool, zero: false)
-          gids_ptr = group_ids_buf.as_ptr(Int32)
+          gids_ptr = ensure_group_ids_buf(row_count)
+          no_sel = batch.selection.nil?
 
           total_groups = 1
-          begin
-            if tbl = @table
-              group_cols = Array(Columnar::ColumnArray).new(@group_exprs.size)
-              begin
-                @group_exprs.each do |ge|
+          if tbl = @table
+            group_cols = @group_cols_scratch
+            group_owned = @group_cols_owned
+            group_cols.clear
+            group_owned.clear
+            begin
+              @group_exprs.each do |ge|
+                if no_sel && ge.is_a?(PhysicalColumn)
+                  raw = batch[ge.index]
+                  if raw.is_a?(Columnar::ConstantArray)
+                    group_cols << Querious.materialize_if_constant(raw, @pool)
+                    group_owned << true
+                  else
+                    group_cols << raw
+                    group_owned << false
+                  end
+                else
                   raw = ge.evaluate(batch, @pool)
                   if raw.is_a?(Columnar::ConstantArray)
                     begin
@@ -671,136 +701,164 @@ module Querious
                   else
                     group_cols << raw
                   end
+                  group_owned << true
                 end
-
-                if group_cols.size == 1 && assign_single_group_ids(group_cols[0], row_count, tbl, gids_ptr)
-                  # Handled via zero-allocation single-key fast path
-                elsif group_cols.size == 2 && assign_pair_group_ids(group_cols[0], group_cols[1], row_count, tbl, gids_ptr)
-                  # Handled via zero-allocation two-key fast path
-                else
-                  encoded = Columnar::RowEncoder.encode(group_cols, row_count, @pool)
-                  begin
-                    row_count.times do |r|
-                      ptr = encoded.row_ptr(r)
-                      len = encoded.row_len(r)
-                      h = Columnar::RowEncoder.hash_bytes(ptr, len)
-                      gid, _ = tbl.find_or_insert(ptr, len, h)
-                      gids_ptr[r] = gid
-                    end
-                  ensure
-                    encoded.release
-                  end
-                end
-              ensure
-                group_cols.each(&.release)
               end
-              total_groups = tbl.group_count
-              check_max_groups!(total_groups)
-              @approx_state_bytes += ColumnarSpillCodec.estimate_batch_bytes(batch)
-            else
-              # Global 0-key aggregation: all rows map to group 0
-              row_count.times { |r| gids_ptr[r] = 0 }
-              total_groups = 1
-            end
 
-            @aggr_specs.each_with_index do |spec, idx|
-              acc = @accumulators[idx]
-              if @mode.final?
-                state_cols = Array(Columnar::ColumnArray).new(spec.state_indices.size)
+              if group_cols.size == 1 && assign_single_group_ids(group_cols[0], row_count, tbl, gids_ptr)
+                # Handled via zero-allocation single-key fast path
+              elsif group_cols.size == 2 && assign_pair_group_ids(group_cols[0], group_cols[1], row_count, tbl, gids_ptr)
+                # Handled via zero-allocation two-key fast path
+              else
+                encoded = Columnar::RowEncoder.encode(group_cols, row_count, @pool)
                 begin
-                  spec.state_indices.each do |si|
-                    if sel = batch.selection
-                      state_cols << Columnar::Kernels.take(batch[si], sel, @pool)
+                  row_count.times do |r|
+                    ptr = encoded.row_ptr(r)
+                    len = encoded.row_len(r)
+                    h = Columnar::RowEncoder.hash_bytes(ptr, len)
+                    gid, _ = tbl.find_or_insert(ptr, len, h)
+                    gids_ptr[r] = gid
+                  end
+                ensure
+                  encoded.release
+                end
+              end
+            ensure
+              group_cols.each_with_index do |c, ci|
+                c.release if group_owned[ci]
+              end
+              group_cols.clear
+              group_owned.clear
+            end
+            total_groups = tbl.group_count
+            check_max_groups!(total_groups)
+            @approx_state_bytes += ColumnarSpillCodec.estimate_batch_bytes(batch) if @spill_budget
+          else
+            # Global 0-key aggregation: all rows map to group 0
+            row_count.times { |r| gids_ptr[r] = 0 }
+            total_groups = 1
+          end
+
+          @aggr_specs.each_with_index do |spec, idx|
+            acc = @accumulators[idx]
+            if @mode.final?
+              state_cols = Array(Columnar::ColumnArray).new(spec.state_indices.size)
+              owned_state = !no_sel
+              begin
+                spec.state_indices.each do |si|
+                  if sel = batch.selection
+                    state_cols << Columnar::Kernels.take(batch[si], sel, @pool)
+                  else
+                    state_cols << batch[si]
+                  end
+                end
+                acc.merge_batch(state_cols, gids_ptr, row_count, total_groups)
+              ensure
+                state_cols.each(&.release) if owned_state
+              end
+            else
+              # Optional aggregate FILTER (WHERE pred)
+              filtered_rows : Array(Int32)? = nil
+              filtered_gids : Array(Int32)? = nil
+              if fexpr = spec.filter_expr
+                f_raw = fexpr.evaluate(batch, @pool)
+                begin
+                  f_dense = Querious.materialize_if_constant(f_raw, @pool)
+                  begin
+                    f_bool = f_dense.as(Columnar::BooleanArray)
+                    rows_kept = [] of Int32
+                    gids_kept = [] of Int32
+                    row_count.times do |r|
+                      if f_bool.valid?(r) && f_bool.raw_value(r)
+                        rows_kept << r
+                        gids_kept << gids_ptr[r]
+                      end
+                    end
+                    filtered_rows = rows_kept
+                    filtered_gids = gids_kept
+                  ensure
+                    f_dense.release unless f_dense.same?(f_raw)
+                  end
+                ensure
+                  f_raw.release
+                end
+                next if filtered_rows.not_nil!.empty?
+              end
+
+              if !spec.order_by.empty? && (arg_expr = spec.arg_expr)
+                raw_arg = arg_expr.evaluate(batch, @pool)
+                arg_arr = Querious.materialize_if_constant(raw_arg, @pool)
+                raw_arg.release unless arg_arr.same?(raw_arg)
+                order_cols = Array(Columnar::ColumnArray).new(spec.order_by.size)
+                order_dirs = Array({Bool, Bool}).new(spec.order_by.size)
+                begin
+                  spec.order_by.each do |oe, asc, nf|
+                    oraw = oe.evaluate(batch, @pool)
+                    odense = Querious.materialize_if_constant(oraw, @pool)
+                    oraw.release unless odense.same?(oraw)
+                    order_cols << odense
+                    order_dirs << {asc, nf}
+                  end
+                  eff_gids = filtered_gids ? filtered_gids.not_nil!.to_unsafe : gids_ptr
+                  eff_cnt = filtered_rows ? filtered_rows.not_nil!.size : row_count
+                  case acc
+                  when StringAggGroupsAccumulator
+                    acc.update_batch_ordered(arg_arr, order_cols, order_dirs, filtered_rows, eff_gids, eff_cnt, total_groups)
+                  when ArrayAggGroupsAccumulator
+                    acc.update_batch_ordered(arg_arr, order_cols, order_dirs, filtered_rows, eff_gids, eff_cnt, total_groups)
+                  else
+                    if fr = filtered_rows
+                      acc.update_batch_indexed(arg_arr, fr.to_unsafe, filtered_gids.not_nil!.to_unsafe, fr.size, total_groups)
                     else
-                      state_cols << batch[si].retain
+                      acc.update_batch(arg_arr, gids_ptr, row_count, total_groups)
                     end
                   end
-                  acc.merge_batch(state_cols, gids_ptr, row_count, total_groups)
                 ensure
-                  state_cols.each(&.release)
+                  order_cols.each(&.release)
+                  arg_arr.release
                 end
-              else
-                # Optional aggregate FILTER (WHERE pred)
-                filtered_rows : Array(Int32)? = nil
-                filtered_gids : Array(Int32)? = nil
-                if fexpr = spec.filter_expr
-                  f_raw = fexpr.evaluate(batch, @pool)
+              elsif (arg_expr = spec.arg_expr) && (sec_expr = spec.second_arg_expr)
+                raw_a = arg_expr.evaluate(batch, @pool)
+                arr_a = Querious.materialize_if_constant(raw_a, @pool)
+                raw_a.release unless arr_a.same?(raw_a)
+                begin
+                  raw_b = sec_expr.evaluate(batch, @pool)
+                  arr_b = Querious.materialize_if_constant(raw_b, @pool)
+                  raw_b.release unless arr_b.same?(raw_b)
                   begin
-                    f_dense = Querious.materialize_if_constant(f_raw, @pool)
-                    begin
-                      f_bool = f_dense.as(Columnar::BooleanArray)
-                      rows_kept = [] of Int32
-                      gids_kept = [] of Int32
-                      row_count.times do |r|
-                        if f_bool.valid?(r) && f_bool.raw_value(r)
-                          rows_kept << r
-                          gids_kept << gids_ptr[r]
-                        end
-                      end
-                      filtered_rows = rows_kept
-                      filtered_gids = gids_kept
-                    ensure
-                      f_dense.release unless f_dense.same?(f_raw)
+                    if fr = filtered_rows
+                      acc.update_batch_pair_indexed(arr_a, arr_b, fr.to_unsafe, filtered_gids.not_nil!.to_unsafe, fr.size, total_groups)
+                    else
+                      acc.update_batch_pair(arr_a, arr_b, gids_ptr, row_count, total_groups)
                     end
                   ensure
-                    f_raw.release
+                    arr_b.release
                   end
-                  next if filtered_rows.not_nil!.empty?
+                ensure
+                  arr_a.release
                 end
-
-                if !spec.order_by.empty? && (arg_expr = spec.arg_expr)
-                  raw_arg = arg_expr.evaluate(batch, @pool)
-                  arg_arr = Querious.materialize_if_constant(raw_arg, @pool)
-                  raw_arg.release unless arg_arr.same?(raw_arg)
-                  order_cols = Array(Columnar::ColumnArray).new(spec.order_by.size)
-                  order_dirs = Array({Bool, Bool}).new(spec.order_by.size)
-                  begin
-                    spec.order_by.each do |oe, asc, nf|
-                      oraw = oe.evaluate(batch, @pool)
-                      odense = Querious.materialize_if_constant(oraw, @pool)
-                      oraw.release unless odense.same?(oraw)
-                      order_cols << odense
-                      order_dirs << {asc, nf}
-                    end
-                    eff_gids = filtered_gids ? filtered_gids.not_nil!.to_unsafe : gids_ptr
-                    eff_cnt = filtered_rows ? filtered_rows.not_nil!.size : row_count
-                    case acc
-                    when StringAggGroupsAccumulator
-                      acc.update_batch_ordered(arg_arr, order_cols, order_dirs, filtered_rows, eff_gids, eff_cnt, total_groups)
-                    when ArrayAggGroupsAccumulator
-                      acc.update_batch_ordered(arg_arr, order_cols, order_dirs, filtered_rows, eff_gids, eff_cnt, total_groups)
-                    else
+              elsif arg_expr = spec.arg_expr
+                if no_sel && arg_expr.is_a?(PhysicalColumn)
+                  raw_arg = batch[arg_expr.index]
+                  if raw_arg.is_a?(Columnar::ConstantArray)
+                    arg_arr = Querious.materialize_if_constant(raw_arg, @pool)
+                    begin
                       if fr = filtered_rows
                         acc.update_batch_indexed(arg_arr, fr.to_unsafe, filtered_gids.not_nil!.to_unsafe, fr.size, total_groups)
                       else
                         acc.update_batch(arg_arr, gids_ptr, row_count, total_groups)
                       end
-                    end
-                  ensure
-                    order_cols.each(&.release)
-                    arg_arr.release
-                  end
-                elsif (arg_expr = spec.arg_expr) && (sec_expr = spec.second_arg_expr)
-                  raw_a = arg_expr.evaluate(batch, @pool)
-                  arr_a = Querious.materialize_if_constant(raw_a, @pool)
-                  raw_a.release unless arr_a.same?(raw_a)
-                  begin
-                    raw_b = sec_expr.evaluate(batch, @pool)
-                    arr_b = Querious.materialize_if_constant(raw_b, @pool)
-                    raw_b.release unless arr_b.same?(raw_b)
-                    begin
-                      if fr = filtered_rows
-                        acc.update_batch_pair_indexed(arr_a, arr_b, fr.to_unsafe, filtered_gids.not_nil!.to_unsafe, fr.size, total_groups)
-                      else
-                        acc.update_batch_pair(arr_a, arr_b, gids_ptr, row_count, total_groups)
-                      end
                     ensure
-                      arr_b.release
+                      arg_arr.release
                     end
-                  ensure
-                    arr_a.release
+                  else
+                    if fr = filtered_rows
+                      acc.update_batch_indexed(raw_arg, fr.to_unsafe, filtered_gids.not_nil!.to_unsafe, fr.size, total_groups)
+                    else
+                      acc.update_batch(raw_arg, gids_ptr, row_count, total_groups)
+                    end
                   end
-                elsif arg_expr = spec.arg_expr
+                else
                   raw_arg = arg_expr.evaluate(batch, @pool)
                   begin
                     arg_arr = Querious.materialize_if_constant(raw_arg, @pool)
@@ -816,17 +874,15 @@ module Querious
                   ensure
                     raw_arg.release
                   end
+                end
+              else
+                if fr = filtered_rows
+                  acc.update_batch_indexed(nil, fr.to_unsafe, filtered_gids.not_nil!.to_unsafe, fr.size, total_groups)
                 else
-                  if fr = filtered_rows
-                    acc.update_batch_indexed(nil, fr.to_unsafe, filtered_gids.not_nil!.to_unsafe, fr.size, total_groups)
-                  else
-                    acc.update_batch(nil, gids_ptr, row_count, total_groups)
-                  end
+                  acc.update_batch(nil, gids_ptr, row_count, total_groups)
                 end
               end
             end
-          ensure
-            group_ids_buf.release
           end
         end
 
@@ -1169,6 +1225,9 @@ module Querious
           @table = nil
           @accumulators.each(&.release)
           @accumulators.clear
+          @group_ids_buf.try(&.release)
+          @group_ids_buf = nil
+          @group_ids_cap = 0
         end
       end
 

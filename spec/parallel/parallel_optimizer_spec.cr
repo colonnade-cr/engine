@@ -41,6 +41,19 @@ describe "Querious Parallel Execution & PhysicalOptimizer" do
       end
       tbl = session.register_batches("sales", sales_schema, batches)
 
+      # Without a SinglePartition consumer (no ORDER BY), 4-partition GROUP BY inserts Hash repartitioning.
+      unsorted_sql = <<-SQL
+        SELECT region, SUM(amount) AS total, AVG(amount) AS avg_amt, COUNT(*) AS cnt
+        FROM sales
+        GROUP BY region
+      SQL
+      unsorted_explained = session.create_physical_plan(session.sql(unsorted_sql)).explain
+      unsorted_explained.should contain("HashAggregateExec: mode=Partial")
+      unsorted_explained.should contain("HashAggregateExec: mode=Final")
+      unsorted_explained.should contain("RepartitionExec: partitioning=Hash([region@0], 4)")
+
+      # With ORDER BY (SinglePartition consumer) over a small bounded partial aggregate,
+      # EnforceDistribution coalesces directly into a single Final HashAggregateExec.
       sql = <<-SQL
         SELECT region, SUM(amount) AS total, AVG(amount) AS avg_amt, COUNT(*) AS cnt
         FROM sales
@@ -52,8 +65,8 @@ describe "Querious Parallel Execution & PhysicalOptimizer" do
       explained = phys.explain
       explained.should contain("HashAggregateExec: mode=Partial")
       explained.should contain("HashAggregateExec: mode=Final")
-      explained.should contain("RepartitionExec: partitioning=Hash([region@0], 4)")
       explained.should contain("CoalescePartitionsExec")
+      explained.should_not contain("RepartitionExec: partitioning=Hash")
 
       out = session.collect(session.sql(sql))
       out.size.should eq(1)
@@ -163,11 +176,16 @@ describe "Querious Parallel Execution & PhysicalOptimizer" do
       env.effective_target_partitions(8).should eq(8)
 
       env.increment_active_queries.should eq(2)
-      env.effective_target_partitions(8).should eq(4)
+      env.effective_target_partitions(8).should eq(2)
+      env.effective_target_partitions(16).should eq(4)
 
       env.increment_active_queries.should eq(3)
+      env.effective_target_partitions(8).should eq(1)
+      env.effective_target_partitions(16).should eq(2)
+
       env.increment_active_queries.should eq(4)
-      env.effective_target_partitions(8).should eq(2)
+      env.effective_target_partitions(8).should eq(1)
+      env.effective_target_partitions(16).should eq(1)
 
       4.times { env.decrement_active_queries }
       env.active_queries.should eq(0)

@@ -155,7 +155,13 @@ module Querious
     end
 
     def increment_active_queries : Int32
-      @active_queries.add(1) + 1
+      n = @active_queries.add(1) + 1
+      {% if flag?(:execution_context) %}
+        if n > 1 && (pctx = @execution_context.as?(Fiber::ExecutionContext::Parallel))
+          pctx.scale_up(to: n)
+        end
+      {% end %}
+      n
     end
 
     def decrement_active_queries : Int32
@@ -172,7 +178,9 @@ module Querious
       return 1 if configured <= 1
       active = @active_queries.get
       return configured if active <= 1
-      Math.max(1, configured // active)
+      return Math.max(1, configured // 4) if active == 2
+      return Math.max(1, configured // 8) if active == 3
+      1
     end
 
     # Dispatches work onto `@execution_context` when compiled with `-Dexecution_context`
@@ -180,7 +188,11 @@ module Querious
     # utilized across multi-core workloads.
     {% if flag?(:execution_context) %}
       def spawn_work(&block : ->) : Fiber
-        @execution_context.spawn(&block)
+        f = @execution_context.spawn(&block)
+        if pctx = @execution_context.as?(Fiber::ExecutionContext::Parallel)
+          pctx.scale_up(to: Math.min(pctx.capacity, @active_queries.get + 2))
+        end
+        f
       end
     {% else %}
       def spawn_work(&block : ->) : Fiber
@@ -201,7 +213,7 @@ module Querious
       cpus = Math.max(1, System.cpu_count.to_i32)
       parts = Math.max(1, target_partitions || cpus)
       ctx = {% if flag?(:execution_context) %}
-              Fiber::ExecutionContext::Parallel.new("querious-parallel", maximum: parts)
+              Fiber::ExecutionContext::Parallel.new("querious-parallel", maximum: parts).tap(&.scale_up)
             {% else %}
               Fiber::ExecutionContext.default
             {% end %}
