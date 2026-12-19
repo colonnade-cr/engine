@@ -67,6 +67,21 @@ module Querious
         total_bytes += ColumnarSpillCodec.estimate_batch_bytes(b)
       end
 
+      TableStatistics.new(
+        row_count: total_rows,
+        total_byte_size: total_bytes,
+      )
+    end
+
+    # Computes full per-column min/max/null/distinct statistics on demand.
+    def compute_column_statistics : TableStatistics
+      total_rows = 0_i64
+      total_bytes = 0_i64
+      @batches.each do |b|
+        total_rows += b.row_count.to_i64
+        total_bytes += ColumnarSpillCodec.estimate_batch_bytes(b)
+      end
+
       col_stats = {} of String => ColumnStatistics
       @schema.fields.each_with_index do |field, col_idx|
         nulls = 0_i64
