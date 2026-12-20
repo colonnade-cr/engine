@@ -121,10 +121,37 @@ module Querious
               dense = Columnar::Kernels.concat_batches(chunks, @input.schema, @pool)
               begin
                 out_cols = dense.columns.map(&.retain)
+                # Count how many specs share each column-only partition_by key so we
+                # can build partitions once and avoid unnecessary copies.
+                part_cache = Hash(Array(Int32), Array(Array(Int32))).new
+                part_uses = Hash(Array(Int32), Int32).new(0)
+                @specs.each do |spec|
+                  if pk = partition_col_key(spec.partition_by)
+                    part_uses[pk] += 1
+                  end
+                end
                 begin
                   @specs.each do |spec|
                     @cancellation.check!
-                    out_cols << eval_window(dense, spec)
+                    pk = partition_col_key(spec.partition_by)
+                    partitions = if pk
+                                   cached = part_cache[pk]?
+                                   unless cached
+                                     cached = build_partitions(dense, spec.partition_by)
+                                     part_cache[pk] = cached
+                                   end
+                                   rem = part_uses[pk] - 1
+                                   part_uses[pk] = rem
+                                   if !spec.order_by.empty? && rem > 0
+                                     # Another spec will still use these unsorted partitions; dup rows
+                                     cached.map(&.dup)
+                                   else
+                                     cached
+                                   end
+                                 else
+                                   build_partitions(dense, spec.partition_by)
+                                 end
+                    out_cols << eval_window(dense, spec, partitions)
                   end
                   @ready << Columnar::RecordBatch.new(@schema, out_cols, dense.row_count, nil)
                 rescue ex
@@ -144,9 +171,21 @@ module Querious
           @ready << EndOfStream.new
         end
 
-        private def eval_window(batch : Columnar::RecordBatch, spec : PhysicalWindowSpec) : Columnar::ColumnArray
+        private def partition_col_key(part_exprs : Array(PhysicalExpr)) : Array(Int32)?
+          key = Array(Int32).new(part_exprs.size)
+          part_exprs.each do |pe|
+            return nil unless pe.is_a?(PhysicalColumn)
+            key << pe.index
+          end
+          key
+        end
+
+        private def eval_window(
+          batch : Columnar::RecordBatch,
+          spec : PhysicalWindowSpec,
+          partitions : Array(Array(Int32)),
+        ) : Columnar::ColumnArray
           n = batch.row_count
-          partitions = build_partitions(batch, spec.partition_by)
 
           order_cols = Array(Columnar::ColumnArray).new(spec.order_by.size)
           arg_cols = Array(Columnar::ColumnArray).new(spec.args.size)
@@ -167,15 +206,432 @@ module Querious
 
             # Sort rows within each partition if ORDER BY is specified
             unless spec.order_by.empty?
-              partitions.each do |rows|
-                rows.sort! { |a, b| compare_order_rows(order_cols, spec.order_by, a, b) }
-              end
+              sort_partitions!(partitions, order_cols, spec.order_by)
             end
 
             eval_function(spec, partitions, order_cols, arg_cols, n)
           ensure
             order_cols.each(&.release)
             arg_cols.each(&.release)
+          end
+        end
+
+        private def sort_partitions!(
+          partitions : Array(Array(Int32)),
+          order_cols : Array(Columnar::ColumnArray),
+          order_by : Array(PhysicalSortExpr),
+        ) : Nil
+          if order_by.size == 1 && sort_partitions_single_numeric!(partitions, order_cols[0], order_by[0])
+            return
+          end
+          partitions.each do |rows|
+            next if rows.size <= 1
+            rows.sort! { |a, b| compare_order_rows(order_cols, order_by, a, b) }
+          end
+        end
+
+        private def sort_partitions_single_numeric!(
+          partitions : Array(Array(Int32)),
+          col : Columnar::ColumnArray,
+          se : PhysicalSortExpr,
+        ) : Bool
+          asc = se.asc?
+          nulls_first = se.nulls_first?
+          case col
+          when Columnar::Float64Array
+            radix_sort_partitions_64(partitions, col, asc, nulls_first) { |v| float64_to_sortable_u64(v, asc) }
+            true
+          when Columnar::Int64Array
+            radix_sort_partitions_64(partitions, col, asc, nulls_first) { |v| u = v.to_u64! ^ 0x8000_0000_0000_0000_u64; asc ? u : ~u }
+            true
+          when Columnar::UInt64Array
+            radix_sort_partitions_64(partitions, col, asc, nulls_first) { |v| asc ? v : ~v }
+            true
+          when Columnar::Float32Array
+            radix_sort_partitions_32(partitions, col, asc, nulls_first) { |v| float32_to_sortable_u32(v, asc) }
+            true
+          when Columnar::Int32Array
+            radix_sort_partitions_32(partitions, col, asc, nulls_first) { |v| u = v.to_u32! ^ 0x8000_0000_u32; asc ? u : ~u }
+            true
+          when Columnar::UInt32Array
+            radix_sort_partitions_32(partitions, col, asc, nulls_first) { |v| asc ? v : ~v }
+            true
+          else
+            false
+          end
+        end
+
+        @[AlwaysInline]
+        private def float32_to_sortable_u32(v : Float32, asc : Bool) : UInt32
+          u = if v.nan?
+                0xFFFF_FFFF_u32
+              elsif v == 0.0_f32
+                0x8000_0000_u32
+              else
+                bits = v.unsafe_as(UInt32)
+                mask = (bits >> 31) == 1_u32 ? 0xFFFF_FFFF_u32 : 0x8000_0000_u32
+                bits ^ mask
+              end
+          asc ? u : ~u
+        end
+
+        @[AlwaysInline]
+        private def float64_to_sortable_u64(v : Float64, asc : Bool) : UInt64
+          u = if v.nan?
+                0xFFFF_FFFF_FFFF_FFFF_u64
+              elsif v == 0.0_f64
+                0x8000_0000_0000_0000_u64
+              else
+                bits = v.unsafe_as(UInt64)
+                mask = (bits >> 63) == 1_u64 ? 0xFFFF_FFFF_FFFF_FFFF_u64 : 0x8000_0000_0000_0000_u64
+                bits ^ mask
+              end
+          asc ? u : ~u
+        end
+
+        private def radix_sort_partitions_64(
+          partitions : Array(Array(Int32)),
+          col : Columnar::PrimitiveArray(T),
+          asc : Bool,
+          nulls_first : Bool,
+          &to_key : T -> UInt64
+        ) : Nil forall T
+          max_m = 0
+          partitions.each { |r| max_m = r.size if r.size > max_m }
+          return if max_m <= 1
+
+          vptr = col.values_ptr
+          valid = col.validity
+          has_nulls = !valid.nil? && col.null_count > 0
+
+          ka_buf : Columnar::AlignedBuffer? = nil
+          kb_buf : Columnar::AlignedBuffer? = nil
+          ia_buf : Columnar::AlignedBuffer? = nil
+          ib_buf : Columnar::AlignedBuffer? = nil
+          null_buf : Columnar::AlignedBuffer? = nil
+          hist = StaticArray(UInt32, 2048).new(0_u32)
+          hptr = hist.to_unsafe
+
+          begin
+            ka_buf = Columnar::AlignedBuffer.allocate(max_m.to_i64 * sizeof(UInt64), pool: @pool, zero: false)
+            kb_buf = Columnar::AlignedBuffer.allocate(max_m.to_i64 * sizeof(UInt64), pool: @pool, zero: false)
+            ia_buf = Columnar::AlignedBuffer.allocate(max_m.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+            ib_buf = Columnar::AlignedBuffer.allocate(max_m.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+            if has_nulls
+              null_buf = Columnar::AlignedBuffer.allocate(max_m.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+            end
+
+            ka_init = ka_buf.as_ptr(UInt64)
+            kb_init = kb_buf.as_ptr(UInt64)
+            ia_init = ia_buf.as_ptr(Int32)
+            ib_init = ib_buf.as_ptr(Int32)
+            nptr = null_buf ? null_buf.as_ptr(Int32) : Pointer(Int32).null
+
+            partitions.each do |rows|
+              m = rows.size
+              next if m <= 1
+              rptr = rows.to_unsafe
+
+              if m < 64
+                # Small partition: fast insertion sort on packed keys
+                ka = ka_init
+                ia = ia_init
+                nn = 0
+                nc = 0
+                if has_nulls
+                  vbm = valid.not_nil!
+                  i = 0
+                  while i < m
+                    r = rptr[i]
+                    if vbm.null?(r)
+                      nptr[nc] = r
+                      nc += 1
+                    else
+                      ka[nn] = yield vptr[r]
+                      ia[nn] = r
+                      nn += 1
+                    end
+                    i += 1
+                  end
+                else
+                  i = 0
+                  while i < m
+                    r = rptr[i]
+                    ka[i] = yield vptr[r]
+                    ia[i] = r
+                    i += 1
+                  end
+                  nn = m
+                end
+                j = 1
+                while j < nn
+                  kv = ka[j]
+                  rv = ia[j]
+                  p = j - 1
+                  while p >= 0 && ka[p] > kv
+                    ka[p + 1] = ka[p]
+                    ia[p + 1] = ia[p]
+                    p -= 1
+                  end
+                  ka[p + 1] = kv
+                  ia[p + 1] = rv
+                  j += 1
+                end
+                if nc == 0
+                  Columnar::AlignedLibC.memcpy(rptr.as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64)
+                elsif nulls_first
+                  Columnar::AlignedLibC.memcpy(rptr.as(Void*), nptr.as(Void*), (nc.to_i64 * sizeof(Int32)).to_u64)
+                  Columnar::AlignedLibC.memcpy((rptr + nc).as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64) if nn > 0
+                else
+                  Columnar::AlignedLibC.memcpy(rptr.as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64) if nn > 0
+                  Columnar::AlignedLibC.memcpy((rptr + nn).as(Void*), nptr.as(Void*), (nc.to_i64 * sizeof(Int32)).to_u64)
+                end
+                next
+              end
+
+              Columnar::AlignedLibC.memset(hptr.as(Void*), 0, (2048 * sizeof(UInt32)).to_u64)
+              ka = ka_init
+              kb = kb_init
+              ia = ia_init
+              ib = ib_init
+              nn = 0
+              nc = 0
+
+              if has_nulls
+                vbm = valid.not_nil!
+                i = 0
+                while i < m
+                  r = rptr[i]
+                  if vbm.null?(r)
+                    nptr[nc] = r
+                    nc += 1
+                  else
+                    k = yield vptr[r]
+                    ka[nn] = k
+                    ia[nn] = r
+                    hptr[(k & 0xFF_u64).to_i32] += 1_u32
+                    hptr[256 + ((k >> 8) & 0xFF_u64).to_i32] += 1_u32
+                    hptr[512 + ((k >> 16) & 0xFF_u64).to_i32] += 1_u32
+                    hptr[768 + ((k >> 24) & 0xFF_u64).to_i32] += 1_u32
+                    hptr[1024 + ((k >> 32) & 0xFF_u64).to_i32] += 1_u32
+                    hptr[1280 + ((k >> 40) & 0xFF_u64).to_i32] += 1_u32
+                    hptr[1536 + ((k >> 48) & 0xFF_u64).to_i32] += 1_u32
+                    hptr[1792 + ((k >> 56) & 0xFF_u64).to_i32] += 1_u32
+                    nn += 1
+                  end
+                  i += 1
+                end
+              else
+                i = 0
+                while i < m
+                  r = rptr[i]
+                  k = yield vptr[r]
+                  ka[i] = k
+                  ia[i] = r
+                  hptr[(k & 0xFF_u64).to_i32] += 1_u32
+                  hptr[256 + ((k >> 8) & 0xFF_u64).to_i32] += 1_u32
+                  hptr[512 + ((k >> 16) & 0xFF_u64).to_i32] += 1_u32
+                  hptr[768 + ((k >> 24) & 0xFF_u64).to_i32] += 1_u32
+                  hptr[1024 + ((k >> 32) & 0xFF_u64).to_i32] += 1_u32
+                  hptr[1280 + ((k >> 40) & 0xFF_u64).to_i32] += 1_u32
+                  hptr[1536 + ((k >> 48) & 0xFF_u64).to_i32] += 1_u32
+                  hptr[1792 + ((k >> 56) & 0xFF_u64).to_i32] += 1_u32
+                  i += 1
+                end
+                nn = m
+              end
+
+              if nn > 1
+                nn_u32 = nn.to_u32
+                pass = 0
+                while pass < 8
+                  shift = pass * 8
+                  base = hptr + (pass * 256)
+                  first_byte = ((ka[0] >> shift) & 0xFF_u64).to_i32
+                  if base[first_byte] == nn_u32
+                    pass += 1
+                    next
+                  end
+                  sum = 0_u32
+                  b = 0
+                  while b < 256
+                    c = base[b]
+                    base[b] = sum
+                    sum += c
+                    b += 1
+                  end
+                  i = 0
+                  while i < nn
+                    k = ka[i]
+                    bucket = ((k >> shift) & 0xFF_u64).to_i32
+                    pos = base[bucket]
+                    base[bucket] = pos + 1_u32
+                    kb[pos] = k
+                    ib[pos] = ia[i]
+                    i += 1
+                  end
+                  ka, kb = kb, ka
+                  ia, ib = ib, ia
+                  pass += 1
+                end
+              end
+
+              if nc == 0
+                Columnar::AlignedLibC.memcpy(rptr.as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64)
+              elsif nulls_first
+                Columnar::AlignedLibC.memcpy(rptr.as(Void*), nptr.as(Void*), (nc.to_i64 * sizeof(Int32)).to_u64)
+                Columnar::AlignedLibC.memcpy((rptr + nc).as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64) if nn > 0
+              else
+                Columnar::AlignedLibC.memcpy(rptr.as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64) if nn > 0
+                Columnar::AlignedLibC.memcpy((rptr + nn).as(Void*), nptr.as(Void*), (nc.to_i64 * sizeof(Int32)).to_u64)
+              end
+            end
+          ensure
+            ka_buf.try(&.release)
+            kb_buf.try(&.release)
+            ia_buf.try(&.release)
+            ib_buf.try(&.release)
+            null_buf.try(&.release)
+          end
+        end
+
+        private def radix_sort_partitions_32(
+          partitions : Array(Array(Int32)),
+          col : Columnar::PrimitiveArray(T),
+          asc : Bool,
+          nulls_first : Bool,
+          &to_key : T -> UInt32
+        ) : Nil forall T
+          max_m = 0
+          partitions.each { |r| max_m = r.size if r.size > max_m }
+          return if max_m <= 1
+
+          vptr = col.values_ptr
+          valid = col.validity
+          has_nulls = !valid.nil? && col.null_count > 0
+
+          ka_buf : Columnar::AlignedBuffer? = nil
+          kb_buf : Columnar::AlignedBuffer? = nil
+          ia_buf : Columnar::AlignedBuffer? = nil
+          ib_buf : Columnar::AlignedBuffer? = nil
+          null_buf : Columnar::AlignedBuffer? = nil
+          hist = StaticArray(UInt32, 1024).new(0_u32)
+          hptr = hist.to_unsafe
+
+          begin
+            ka_buf = Columnar::AlignedBuffer.allocate(max_m.to_i64 * sizeof(UInt32), pool: @pool, zero: false)
+            kb_buf = Columnar::AlignedBuffer.allocate(max_m.to_i64 * sizeof(UInt32), pool: @pool, zero: false)
+            ia_buf = Columnar::AlignedBuffer.allocate(max_m.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+            ib_buf = Columnar::AlignedBuffer.allocate(max_m.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+            if has_nulls
+              null_buf = Columnar::AlignedBuffer.allocate(max_m.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+            end
+
+            ka_init = ka_buf.as_ptr(UInt32)
+            kb_init = kb_buf.as_ptr(UInt32)
+            ia_init = ia_buf.as_ptr(Int32)
+            ib_init = ib_buf.as_ptr(Int32)
+            nptr = null_buf ? null_buf.as_ptr(Int32) : Pointer(Int32).null
+
+            partitions.each do |rows|
+              m = rows.size
+              next if m <= 1
+              rptr = rows.to_unsafe
+              Columnar::AlignedLibC.memset(hptr.as(Void*), 0, (1024 * sizeof(UInt32)).to_u64)
+              ka = ka_init
+              kb = kb_init
+              ia = ia_init
+              ib = ib_init
+              nn = 0
+              nc = 0
+
+              if has_nulls
+                vbm = valid.not_nil!
+                i = 0
+                while i < m
+                  r = rptr[i]
+                  if vbm.null?(r)
+                    nptr[nc] = r
+                    nc += 1
+                  else
+                    k = yield vptr[r]
+                    ka[nn] = k
+                    ia[nn] = r
+                    hptr[(k & 0xFF_u32).to_i32] += 1_u32
+                    hptr[256 + ((k >> 8) & 0xFF_u32).to_i32] += 1_u32
+                    hptr[512 + ((k >> 16) & 0xFF_u32).to_i32] += 1_u32
+                    hptr[768 + ((k >> 24) & 0xFF_u32).to_i32] += 1_u32
+                    nn += 1
+                  end
+                  i += 1
+                end
+              else
+                i = 0
+                while i < m
+                  r = rptr[i]
+                  k = yield vptr[r]
+                  ka[i] = k
+                  ia[i] = r
+                  hptr[(k & 0xFF_u32).to_i32] += 1_u32
+                  hptr[256 + ((k >> 8) & 0xFF_u32).to_i32] += 1_u32
+                  hptr[512 + ((k >> 16) & 0xFF_u32).to_i32] += 1_u32
+                  hptr[768 + ((k >> 24) & 0xFF_u32).to_i32] += 1_u32
+                  i += 1
+                end
+                nn = m
+              end
+
+              if nn > 1
+                nn_u32 = nn.to_u32
+                pass = 0
+                while pass < 4
+                  shift = pass * 8
+                  base = hptr + (pass * 256)
+                  first_byte = ((ka[0] >> shift) & 0xFF_u32).to_i32
+                  if base[first_byte] == nn_u32
+                    pass += 1
+                    next
+                  end
+                  sum = 0_u32
+                  b = 0
+                  while b < 256
+                    c = base[b]
+                    base[b] = sum
+                    sum += c
+                    b += 1
+                  end
+                  i = 0
+                  while i < nn
+                    k = ka[i]
+                    bucket = ((k >> shift) & 0xFF_u32).to_i32
+                    pos = base[bucket]
+                    base[bucket] = pos + 1_u32
+                    kb[pos] = k
+                    ib[pos] = ia[i]
+                    i += 1
+                  end
+                  ka, kb = kb, ka
+                  ia, ib = ib, ia
+                  pass += 1
+                end
+              end
+
+              if nc == 0
+                Columnar::AlignedLibC.memcpy(rptr.as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64)
+              elsif nulls_first
+                Columnar::AlignedLibC.memcpy(rptr.as(Void*), nptr.as(Void*), (nc.to_i64 * sizeof(Int32)).to_u64)
+                Columnar::AlignedLibC.memcpy((rptr + nc).as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64) if nn > 0
+              else
+                Columnar::AlignedLibC.memcpy(rptr.as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64) if nn > 0
+                Columnar::AlignedLibC.memcpy((rptr + nn).as(Void*), nptr.as(Void*), (nc.to_i64 * sizeof(Int32)).to_u64)
+              end
+            end
+          ensure
+            ka_buf.try(&.release)
+            kb_buf.try(&.release)
+            ia_buf.try(&.release)
+            ib_buf.try(&.release)
+            null_buf.try(&.release)
           end
         end
 
@@ -187,9 +643,6 @@ module Querious
           return [Array(Int32).new(n) { |i| i }] if part_exprs.empty?
 
           part_cols = Array(Columnar::ColumnArray).new(part_exprs.size)
-          tbl = Columnar::FlatGroupTable.new(Math.max(16, n // 4), pool: @pool)
-          groups = [] of Array(Int32)
-
           begin
             part_exprs.each do |pe|
               raw = pe.evaluate(batch, @pool)
@@ -198,28 +651,157 @@ module Querious
               part_cols << dense_col
             end
 
-            encoded = Columnar::RowEncoder.encode(part_cols, n, @pool)
+            if part_cols.size == 1 && (ucol = part_cols[0].as?(Columnar::Utf8ViewArray))
+              return build_partitions_utf8(ucol, n)
+            end
+
+            tbl = Columnar::FlatGroupTable.new(Math.max(16, n // 4), pool: @pool)
+            groups = [] of Array(Int32)
             begin
-              n.times do |r|
-                ptr = encoded.row_ptr(r)
-                len = encoded.row_len(r)
-                h = Columnar::RowEncoder.hash_bytes(ptr, len)
-                gid, inserted = tbl.find_or_insert(ptr, len, h)
-                if inserted
-                  groups << [r]
-                else
-                  groups[gid] << r
+              encoded = Columnar::RowEncoder.encode(part_cols, n, @pool)
+              begin
+                n.times do |r|
+                  ptr = encoded.row_ptr(r)
+                  len = encoded.row_len(r)
+                  h = Columnar::RowEncoder.hash_bytes(ptr, len)
+                  gid, inserted = tbl.find_or_insert(ptr, len, h)
+                  if inserted
+                    groups << [r]
+                  else
+                    groups[gid] << r
+                  end
                 end
+              ensure
+                encoded.release
               end
             ensure
-              encoded.release
+              tbl.release
             end
+            groups
           ensure
-            tbl.release
             part_cols.each(&.release)
           end
+        end
 
-          groups
+        # Fast 2-pass exact-capacity partition builder for single Utf8ViewArray keys:
+        # bypasses RowEncoder completely using a 64-slot stack cache (with inline word
+        # mixing so shared-prefix keys like "svc-alpha"/"svc-gamma" never thrash).
+        private def build_partitions_utf8(col : Columnar::Utf8ViewArray, n : Int32) : Array(Array(Int32))
+          return [] of Array(Int32) if n == 0
+          gids_buf = Columnar::AlignedBuffer.allocate(n.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+          tbl = Columnar::FlatGroupTable.new(64, pool: @pool)
+          counts = [] of Int32
+          begin
+            gids_ptr = gids_buf.as_ptr(Int32)
+            null_byte = 0_u8
+            null_hash = Columnar::RowEncoder.hash_bytes(pointerof(null_byte), 1)
+            has_nulls = col.null_count > 0
+            vptr = col.views_ptr
+
+            cache_v = StaticArray(Columnar::StringView, 64).new(Columnar::StringView.new)
+            cache_ptr = StaticArray(Pointer(UInt8), 64).new(Pointer(UInt8).null)
+            cache_gid = StaticArray(Int32, 64).new(-1)
+            cache_rr = StaticArray(UInt8, 32).new(0_u8)
+            cv_ptr = cache_v.to_unsafe
+            cp_ptr = cache_ptr.to_unsafe
+            cg_ptr = cache_gid.to_unsafe
+            crr_ptr = cache_rr.to_unsafe
+
+            r = 0
+            while r < n
+              if has_nulls && col.null?(r)
+                gid, inserted = tbl.find_or_insert(pointerof(null_byte), 1, null_hash)
+                counts << 0 if inserted
+                counts[gid] += 1
+                gids_ptr[r] = gid
+                r += 1
+                next
+              end
+
+              sv = vptr[r]
+              hkey = if sv.length <= Columnar::StringView::INLINE_MAX_LEN
+                       (sv.prefix ^ sv.word_a.to_u32! ^ sv.word_b.to_u32! ^ sv.length.to_u32) &* 0x9e3779b1_u32
+                     else
+                       (sv.prefix ^ sv.length.to_u32) &* 0x9e3779b1_u32
+                     end
+              set_idx = (hkey >> 27).to_i32
+              base = set_idx << 1
+
+              matched = -1
+              cg0 = cg_ptr[base]
+              if cg0 >= 0
+                cv0 = cv_ptr[base]
+                if sv.length == cv0.length && sv.prefix == cv0.prefix
+                  if sv.word_a == cv0.word_a && sv.word_b == cv0.word_b
+                    matched = cg0
+                  elsif sv.length > Columnar::StringView::INLINE_MAX_LEN
+                    raw = col.raw_bytes(r)
+                    if Columnar::AlignedLibC.memcmp((raw.to_unsafe + 4).as(Void*), (cp_ptr[base] + 4).as(Void*), (sv.length - 4).to_u64) == 0
+                      matched = cg0
+                    end
+                  end
+                end
+                if matched < 0
+                  cg1 = cg_ptr[base + 1]
+                  if cg1 >= 0
+                    cv1 = cv_ptr[base + 1]
+                    if sv.length == cv1.length && sv.prefix == cv1.prefix
+                      if sv.word_a == cv1.word_a && sv.word_b == cv1.word_b
+                        matched = cg1
+                      elsif sv.length > Columnar::StringView::INLINE_MAX_LEN
+                        raw = col.raw_bytes(r)
+                        if Columnar::AlignedLibC.memcmp((raw.to_unsafe + 4).as(Void*), (cp_ptr[base + 1] + 4).as(Void*), (sv.length - 4).to_u64) == 0
+                          matched = cg1
+                        end
+                      end
+                    end
+                  end
+                end
+              end
+
+              if matched >= 0
+                gids_ptr[r] = matched
+                counts[matched] += 1
+                r += 1
+                next
+              end
+
+              raw = col.raw_bytes(r)
+              slen = raw.size
+              rptr = raw.to_unsafe
+              h = Columnar::RowEncoder.hash_utf8_key(rptr, slen)
+              gid, inserted = tbl.find_or_insert_utf8(rptr, slen, h)
+              counts << 0 if inserted
+              counts[gid] += 1
+              gids_ptr[r] = gid
+
+              victim = if cg0 < 0
+                         base
+                       elsif cg_ptr[base + 1] < 0
+                         base + 1
+                       else
+                         rr = crr_ptr[set_idx]
+                         crr_ptr[set_idx] = rr ^ 1_u8
+                         base + rr.to_i32
+                       end
+              cv_ptr[victim] = sv
+              cp_ptr[victim] = rptr
+              cg_ptr[victim] = gid
+              r += 1
+            end
+
+            num_groups = counts.size
+            groups = Array(Array(Int32)).new(num_groups) { |g| Array(Int32).new(counts[g]) }
+            r = 0
+            while r < n
+              groups.to_unsafe[gids_ptr[r]] << r
+              r += 1
+            end
+            groups
+          ensure
+            gids_buf.release
+            tbl.release
+          end
         end
 
         private def eval_function(
@@ -1208,6 +1790,28 @@ module Querious
           n : Int32,
         ) : Columnar::ColumnArray
           if out_type.kind.float64?
+            if !has_order && src.is_a?(Columnar::Float64Array) && src.null_count == 0
+              buf = Columnar::AlignedBuffer.allocate(n.to_i64 * sizeof(Float64), pool: @pool, zero: false)
+              ptr = buf.as_ptr(Float64)
+              s_ptr = src.values_ptr
+              partitions.each do |rows|
+                m = rows.size
+                next if m == 0
+                rptr = rows.to_unsafe
+                acc = 0.0
+                i = 0
+                while i < m
+                  acc += s_ptr[rptr[i]]
+                  i += 1
+                end
+                i = 0
+                while i < m
+                  ptr[rptr[i]] = acc
+                  i += 1
+                end
+              end
+              return Columnar::Float64Array.new(buf, n, nil)
+            end
             buf = Columnar::AlignedBuffer.allocate(n * sizeof(Float64), pool: @pool, zero: true)
             ptr = buf.as_ptr(Float64)
             valid_flags = Array(Bool).new(n, false)

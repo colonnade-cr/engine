@@ -1201,9 +1201,34 @@ module Querious
   end
 
   # Exact `COUNT(DISTINCT col)` accumulator -> `Int64` (non-null), mergeable via serialized sets.
+  # Uses an off-GC open-addressed `(group_id, UInt64)` hash table for all primitive numeric,
+  # timestamp, date, float, and boolean columns (zero GC allocations per row), falling back
+  # to per-group `Set(String)` for variable-width string columns.
   class CountDistinctGroupsAccumulator < GroupsAccumulator
+    MODE_UNINIT = 0_u8
+    MODE_PRIM   = 1_u8
+    MODE_STRING = 2_u8
+
+    TAG_STRING = 0x00_u8
+    TAG_PRIM   = 0x01_u8
+
+    FIB_MULT   = 11400714819323198485_u64
+    GROUP_SALT =  5871781006564002453_u64
+
     @pool : Columnar::MemoryPool
+    @mode : UInt8 = MODE_UNINIT
     @sets = [] of Set(String)
+
+    # Off-GC primitive distinct table state (mode == MODE_PRIM)
+    @prim_keys : Columnar::AlignedBuffer? = nil   # UInt64[@table_cap]
+    @prim_gids : Columnar::AlignedBuffer? = nil   # Int32[@table_cap], -1 = empty
+    @prim_counts : Columnar::AlignedBuffer? = nil # Int64[@group_cap]
+    @table_cap : Int32 = 0
+    @table_shift : Int32 = 56
+    @table_mask : Int32 = 0
+    @grow_at : Int32 = 0
+    @entry_count : Int32 = 0
+    @group_cap : Int32 = 0
 
     def initialize(@pool : Columnar::MemoryPool = Columnar::MemoryPool.default)
     end
@@ -1220,6 +1245,12 @@ module Querious
     ) : Nil
       return if row_count == 0
       arr = values.not_nil!
+
+      if @mode != MODE_STRING && update_batch_prim?(arr, group_ids, row_count, total_groups)
+        return
+      end
+
+      @mode = MODE_STRING
       ensure_groups(total_groups)
       i = 0
       while i < row_count
@@ -1239,6 +1270,12 @@ module Querious
     ) : Nil
       return if count == 0
       arr = values.not_nil!
+
+      if @mode != MODE_STRING && update_batch_prim_indexed?(arr, row_indices, group_ids, count, total_groups)
+        return
+      end
+
+      @mode = MODE_STRING
       ensure_groups(total_groups)
       k = 0
       while k < count
@@ -1251,10 +1288,19 @@ module Querious
     end
 
     def evaluate(total_groups : Int32, pool : Columnar::MemoryPool) : Columnar::ColumnArray
-      out_buf = Columnar::AlignedBuffer.allocate(total_groups * sizeof(Int64), pool: pool, zero: true)
-      out_ptr = out_buf.as_ptr(Int64)
-      total_groups.times do |g|
-        out_ptr[g] = g < @sets.size ? @sets[g].size.to_i64 : 0_i64
+      out_buf = Columnar::AlignedBuffer.allocate(total_groups.to_i64 * sizeof(Int64), pool: pool, zero: true)
+      if @mode == MODE_PRIM
+        if total_groups > 0 && (counts = @prim_counts)
+          copy_n = Math.min(total_groups, @group_cap)
+          if copy_n > 0
+            Columnar::AlignedLibC.memcpy(out_buf.data_ptr.as(Void*), counts.data_ptr.as(Void*), (copy_n.to_i64 * sizeof(Int64)).to_u64)
+          end
+        end
+      elsif @mode == MODE_STRING
+        out_ptr = out_buf.as_ptr(Int64)
+        total_groups.times do |g|
+          out_ptr[g] = g < @sets.size ? @sets[g].size.to_i64 : 0_i64
+        end
       end
       Columnar::Int64Array.new(out_buf, total_groups, nil)
     end
@@ -1262,18 +1308,69 @@ module Querious
     def state(total_groups : Int32, pool : Columnar::MemoryPool) : Array(Columnar::ColumnArray)
       builder = Columnar::Utf8ViewArrayBuilder.new(total_groups, pool: pool)
       begin
-        total_groups.times do |g|
-          set = g < @sets.size ? @sets[g] : nil
-          if set && !set.empty?
-            io = IO::Memory.new
-            io.write_bytes(set.size.to_u32, IO::ByteFormat::LittleEndian)
-            set.each do |k|
-              io.write_bytes(k.bytesize.to_u32, IO::ByteFormat::LittleEndian)
-              io.write(k.to_slice)
+        if @mode == MODE_PRIM && @entry_count > 0
+          counts_ptr = @prim_counts.not_nil!.as_ptr(Int64)
+          # Compute prefix offsets per group so we can pack each group's keys in one pass
+          offsets = Array(Int32).new(total_groups + 1, 0)
+          running = 0
+          total_groups.times do |g|
+            offsets[g] = running
+            c = g < @group_cap ? counts_ptr[g].to_i32 : 0
+            running += c
+          end
+          offsets[total_groups] = running
+
+          packed_buf = Columnar::AlignedBuffer.allocate(running.to_i64 * sizeof(UInt64), pool: @pool, zero: false)
+          begin
+            packed = packed_buf.as_ptr(UInt64)
+            write_pos = offsets.dup
+            wp = write_pos.to_unsafe
+            g_ptr = @prim_gids.not_nil!.as_ptr(Int32)
+            k_ptr = @prim_keys.not_nil!.as_ptr(UInt64)
+            s = 0
+            while s < @table_cap
+              sg = g_ptr[s]
+              if sg >= 0 && sg < total_groups
+                pos = wp[sg]
+                packed[pos] = k_ptr[s]
+                wp[sg] = pos + 1
+              end
+              s += 1
             end
-            builder.append_bytes(io.to_slice)
-          else
-            builder.append_null
+
+            total_groups.times do |g|
+              lo = offsets[g]
+              cnt = offsets[g + 1] - lo
+              if cnt > 0
+                byte_len = 5 + cnt * 8
+                builder.append_with_bytes(byte_len) do |dst|
+                  dst[0] = TAG_PRIM
+                  cnt_u32 = cnt.to_u32
+                  Intrinsics.memcpy((dst + 1).as(Void*), pointerof(cnt_u32).as(Void*), 4_u64, false)
+                  Columnar::AlignedLibC.memcpy((dst + 5).as(Void*), (packed + lo).as(Void*), (cnt.to_i64 * 8).to_u64)
+                end
+              else
+                builder.append_null
+              end
+            end
+          ensure
+            packed_buf.release
+          end
+        else
+          total_groups.times do |g|
+            set = g < @sets.size ? @sets[g] : nil
+            if set && !set.empty?
+              io = IO::Memory.new
+              io.write_byte(TAG_STRING)
+              io.write_bytes(set.size.to_u32, IO::ByteFormat::LittleEndian)
+              set.each do |k|
+                io.write_bytes(k.bytesize.to_u32, IO::ByteFormat::LittleEndian)
+                io.write(k.to_slice)
+              end
+              builder.append_bytes(io.to_slice)
+            else
+              builder.append_null
+            end
           end
         end
         [builder.finish] of Columnar::ColumnArray
@@ -1291,23 +1388,347 @@ module Querious
     ) : Nil
       return if row_count == 0
       arr = states[0].as(Columnar::Utf8ViewArray)
-      ensure_groups(total_groups)
       row_count.times do |i|
         next if arr.null?(i)
-        io = IO::Memory.new(arr.raw_bytes(i), writable: false)
-        n = io.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i32
-        target = @sets[group_ids[i]]
-        n.times do
-          sz = io.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i32
-          buf = Bytes.new(sz)
-          io.read_fully(buf) if sz > 0
-          target << String.new(buf)
+        raw = arr.raw_bytes(i)
+        next if raw.size < 5
+        tag = raw[0]
+        if tag == TAG_PRIM
+          ensure_prim_ready(total_groups)
+          cnt = 0_u32
+          Intrinsics.memcpy(pointerof(cnt).as(Void*), (raw.to_unsafe + 1).as(Void*), 4_u64, false)
+          n = cnt.to_i32
+          vals_ptr = (raw.to_unsafe + 5).as(Pointer(UInt64))
+          gid = group_ids[i]
+          k = 0
+          while k < n
+            val = 0_u64
+            Intrinsics.memcpy(pointerof(val).as(Void*), (vals_ptr + k).as(Void*), 8_u64, false)
+            insert_prim(gid, val)
+            k += 1
+          end
+        else
+          @mode = MODE_STRING
+          ensure_groups(total_groups)
+          io = IO::Memory.new(raw[1..], writable: false)
+          n = io.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i32
+          target = @sets[group_ids[i]]
+          n.times do
+            sz = io.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i32
+            buf = Bytes.new(sz)
+            io.read_fully(buf) if sz > 0
+            target << String.new(buf)
+          end
         end
       end
     end
 
     def release : Nil
       @sets.clear
+      @prim_keys.try(&.release)
+      @prim_gids.try(&.release)
+      @prim_counts.try(&.release)
+      @prim_keys = nil
+      @prim_gids = nil
+      @prim_counts = nil
+      @table_cap = 0
+      @group_cap = 0
+      @entry_count = 0
+      @grow_at = 0
+      @mode = MODE_UNINIT
+    end
+
+    private def ensure_prim_ready(total_groups : Int32) : Nil
+      @mode = MODE_PRIM
+      if @table_cap == 0
+        init_cap = 256
+        kb : Columnar::AlignedBuffer? = nil
+        gb : Columnar::AlignedBuffer? = nil
+        begin
+          kb = Columnar::AlignedBuffer.allocate(init_cap.to_i64 * sizeof(UInt64), pool: @pool, zero: false)
+          gb = Columnar::AlignedBuffer.allocate(init_cap.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+          Columnar::AlignedLibC.memset(gb.data_ptr.as(Void*), 0xFF, (init_cap.to_i64 * sizeof(Int32)).to_u64)
+        rescue ex
+          kb.try(&.release)
+          gb.try(&.release)
+          raise ex
+        end
+        @prim_keys = kb
+        @prim_gids = gb
+        @table_cap = init_cap
+        @table_shift = 56
+        @table_mask = init_cap - 1
+        @grow_at = (init_cap * 13) // 20
+      end
+      if total_groups > @group_cap
+        @prim_counts, @group_cap = StateBufferHelper.grow_buffer(@prim_counts, @group_cap, total_groups, Int64, @pool, zero: true)
+      end
+    end
+
+    @[NoInline]
+    private def grow_prim_table! : Nil
+      old_cap = @table_cap
+      new_cap = old_cap << 1
+      new_shift = @table_shift - 1
+      new_mask = new_cap - 1
+
+      new_keys : Columnar::AlignedBuffer? = nil
+      new_gids : Columnar::AlignedBuffer? = nil
+      begin
+        new_keys = Columnar::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(UInt64), pool: @pool, zero: false)
+        new_gids = Columnar::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+        Columnar::AlignedLibC.memset(new_gids.data_ptr.as(Void*), 0xFF, (new_cap.to_i64 * sizeof(Int32)).to_u64)
+      rescue ex
+        new_keys.try(&.release)
+        new_gids.try(&.release)
+        raise ex
+      end
+
+      nk = new_keys.not_nil!.as_ptr(UInt64)
+      ng = new_gids.not_nil!.as_ptr(Int32)
+      ok = @prim_keys.not_nil!.as_ptr(UInt64)
+      og = @prim_gids.not_nil!.as_ptr(Int32)
+
+      i = 0
+      while i < old_cap
+        g = og[i]
+        if g >= 0
+          k = ok[i]
+          slot = (((k &+ (g.to_u64 &* GROUP_SALT)) &* FIB_MULT) >> new_shift).to_i32
+          while ng[slot] >= 0
+            slot = (slot + 1) & new_mask
+          end
+          nk[slot] = k
+          ng[slot] = g
+        end
+        i += 1
+      end
+
+      @prim_keys.not_nil!.release
+      @prim_gids.not_nil!.release
+      @prim_keys = new_keys
+      @prim_gids = new_gids
+      @table_cap = new_cap
+      @table_shift = new_shift
+      @table_mask = new_mask
+      @grow_at = (new_cap * 13) // 20
+    end
+
+    @[AlwaysInline]
+    private def insert_prim(gid : Int32, val : UInt64) : Nil
+      k_ptr = @prim_keys.not_nil!.as_ptr(UInt64)
+      g_ptr = @prim_gids.not_nil!.as_ptr(Int32)
+      mask = @table_mask
+      slot = (((val &+ (gid.to_u64 &* GROUP_SALT)) &* FIB_MULT) >> @table_shift).to_i32
+      loop do
+        sg = g_ptr[slot]
+        if sg < 0
+          g_ptr[slot] = gid
+          k_ptr[slot] = val
+          @prim_counts.not_nil!.as_ptr(Int64)[gid] &+= 1_i64
+          @entry_count += 1
+          grow_prim_table! if @entry_count >= @grow_at
+          return
+        elsif sg == gid && k_ptr[slot] == val
+          return
+        end
+        slot = (slot + 1) & mask
+      end
+    end
+
+    private def update_batch_prim?(
+      arr : Columnar::ColumnArray,
+      group_ids : Pointer(Int32),
+      row_count : Int32,
+      total_groups : Int32,
+    ) : Bool
+      case arr
+      when Columnar::Int64Array
+        update_prim_loop(arr, group_ids, row_count, total_groups) { |v| v.to_u64! }
+      when Columnar::UInt64Array
+        update_prim_loop(arr, group_ids, row_count, total_groups) { |v| v }
+      when Columnar::Int32Array
+        update_prim_loop(arr, group_ids, row_count, total_groups) { |v| v.to_i64.to_u64! }
+      when Columnar::UInt32Array
+        update_prim_loop(arr, group_ids, row_count, total_groups) { |v| v.to_u64 }
+      when Columnar::Int16Array
+        update_prim_loop(arr, group_ids, row_count, total_groups) { |v| v.to_i64.to_u64! }
+      when Columnar::UInt16Array
+        update_prim_loop(arr, group_ids, row_count, total_groups) { |v| v.to_u64 }
+      when Columnar::Int8Array
+        update_prim_loop(arr, group_ids, row_count, total_groups) { |v| v.to_i64.to_u64! }
+      when Columnar::UInt8Array
+        update_prim_loop(arr, group_ids, row_count, total_groups) { |v| v.to_u64 }
+      when Columnar::Float64Array
+        update_prim_loop(arr, group_ids, row_count, total_groups) { |v| Columnar::RowEncoder.canonical_f64_bits(v) }
+      when Columnar::Float32Array
+        update_prim_loop(arr, group_ids, row_count, total_groups) { |v| Columnar::RowEncoder.canonical_f32_bits(v).to_u64 }
+      when Columnar::BooleanArray
+        ensure_prim_ready(total_groups)
+        valid = arr.validity
+        has_nulls = !valid.nil? && arr.null_count > 0
+        i = 0
+        while i < row_count
+          unless has_nulls && valid.not_nil!.null?(i)
+            insert_prim(group_ids[i], arr.raw_value(i) ? 1_u64 : 0_u64)
+          end
+          i += 1
+        end
+      else
+        return false
+      end
+      true
+    end
+
+    private def update_prim_loop(
+      arr : Columnar::PrimitiveArray(T),
+      group_ids : Pointer(Int32),
+      row_count : Int32,
+      total_groups : Int32,
+      & : T -> UInt64
+    ) : Nil forall T
+      ensure_prim_ready(total_groups)
+      v_ptr = arr.values_ptr
+      valid = arr.validity
+      has_nulls = !valid.nil? && arr.null_count > 0
+
+      k_ptr = @prim_keys.not_nil!.as_ptr(UInt64)
+      g_ptr = @prim_gids.not_nil!.as_ptr(Int32)
+      c_ptr = @prim_counts.not_nil!.as_ptr(Int64)
+      shift = @table_shift
+      mask = @table_mask
+      grow_at = @grow_at
+
+      if has_nulls
+        vbm = valid.not_nil!
+        i = 0
+        while i < row_count
+          if vbm.valid?(i)
+            gid = group_ids[i]
+            val = yield v_ptr[i]
+            slot = (((val &+ (gid.to_u64 &* GROUP_SALT)) &* FIB_MULT) >> shift).to_i32
+            loop do
+              sg = g_ptr[slot]
+              if sg < 0
+                g_ptr[slot] = gid
+                k_ptr[slot] = val
+                c_ptr[gid] &+= 1_i64
+                @entry_count += 1
+                if @entry_count >= grow_at
+                  grow_prim_table!
+                  k_ptr = @prim_keys.not_nil!.as_ptr(UInt64)
+                  g_ptr = @prim_gids.not_nil!.as_ptr(Int32)
+                  shift = @table_shift
+                  mask = @table_mask
+                  grow_at = @grow_at
+                end
+                break
+              elsif sg == gid && k_ptr[slot] == val
+                break
+              end
+              slot = (slot + 1) & mask
+            end
+          end
+          i += 1
+        end
+      else
+        i = 0
+        while i < row_count
+          gid = group_ids[i]
+          val = yield v_ptr[i]
+          slot = (((val &+ (gid.to_u64 &* GROUP_SALT)) &* FIB_MULT) >> shift).to_i32
+          loop do
+            sg = g_ptr[slot]
+            if sg < 0
+              g_ptr[slot] = gid
+              k_ptr[slot] = val
+              c_ptr[gid] &+= 1_i64
+              @entry_count += 1
+              if @entry_count >= grow_at
+                grow_prim_table!
+                k_ptr = @prim_keys.not_nil!.as_ptr(UInt64)
+                g_ptr = @prim_gids.not_nil!.as_ptr(Int32)
+                shift = @table_shift
+                mask = @table_mask
+                grow_at = @grow_at
+              end
+              break
+            elsif sg == gid && k_ptr[slot] == val
+              break
+            end
+            slot = (slot + 1) & mask
+          end
+          i += 1
+        end
+      end
+    end
+
+    private def update_batch_prim_indexed?(
+      arr : Columnar::ColumnArray,
+      row_indices : Pointer(Int32),
+      group_ids : Pointer(Int32),
+      count : Int32,
+      total_groups : Int32,
+    ) : Bool
+      case arr
+      when Columnar::Int64Array
+        update_prim_indexed_loop(arr, row_indices, group_ids, count, total_groups) { |v| v.to_u64! }
+      when Columnar::UInt64Array
+        update_prim_indexed_loop(arr, row_indices, group_ids, count, total_groups) { |v| v }
+      when Columnar::Int32Array
+        update_prim_indexed_loop(arr, row_indices, group_ids, count, total_groups) { |v| v.to_i64.to_u64! }
+      when Columnar::UInt32Array
+        update_prim_indexed_loop(arr, row_indices, group_ids, count, total_groups) { |v| v.to_u64 }
+      when Columnar::Int16Array
+        update_prim_indexed_loop(arr, row_indices, group_ids, count, total_groups) { |v| v.to_i64.to_u64! }
+      when Columnar::UInt16Array
+        update_prim_indexed_loop(arr, row_indices, group_ids, count, total_groups) { |v| v.to_u64 }
+      when Columnar::Int8Array
+        update_prim_indexed_loop(arr, row_indices, group_ids, count, total_groups) { |v| v.to_i64.to_u64! }
+      when Columnar::UInt8Array
+        update_prim_indexed_loop(arr, row_indices, group_ids, count, total_groups) { |v| v.to_u64 }
+      when Columnar::Float64Array
+        update_prim_indexed_loop(arr, row_indices, group_ids, count, total_groups) { |v| Columnar::RowEncoder.canonical_f64_bits(v) }
+      when Columnar::Float32Array
+        update_prim_indexed_loop(arr, row_indices, group_ids, count, total_groups) { |v| Columnar::RowEncoder.canonical_f32_bits(v).to_u64 }
+      when Columnar::BooleanArray
+        ensure_prim_ready(total_groups)
+        valid = arr.validity
+        has_nulls = !valid.nil? && arr.null_count > 0
+        k = 0
+        while k < count
+          row = row_indices[k]
+          unless has_nulls && valid.not_nil!.null?(row)
+            insert_prim(group_ids[k], arr.raw_value(row) ? 1_u64 : 0_u64)
+          end
+          k += 1
+        end
+      else
+        return false
+      end
+      true
+    end
+
+    private def update_prim_indexed_loop(
+      arr : Columnar::PrimitiveArray(T),
+      row_indices : Pointer(Int32),
+      group_ids : Pointer(Int32),
+      count : Int32,
+      total_groups : Int32,
+      & : T -> UInt64
+    ) : Nil forall T
+      ensure_prim_ready(total_groups)
+      v_ptr = arr.values_ptr
+      valid = arr.validity
+      has_nulls = !valid.nil? && arr.null_count > 0
+      k = 0
+      while k < count
+        row = row_indices[k]
+        unless has_nulls && valid.not_nil!.null?(row)
+          insert_prim(group_ids[k], yield v_ptr[row])
+        end
+        k += 1
+      end
     end
 
     private def ensure_groups(needed : Int32) : Nil

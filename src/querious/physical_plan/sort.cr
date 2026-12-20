@@ -332,17 +332,27 @@ module Querious
         end
 
         # Bounded max-heap (root = worst of top `k`) in O(N log K) with typed fast paths
-        # for single non-null primitive sort keys (2-instruction fast reject per row).
+        # for 1-key and 2-key non-null primitive sort keys (1-compare fast reject per row).
         private def select_top_k_indices(key_cols : Array(Columnar::ColumnArray), rc : Int32, k : Int32) : Array(UInt32)
           if @exprs.size == 1
             col = key_cols[0]
             if col.null_count == 0
               asc = @exprs[0].asc?
               case col
-              when Columnar::Int64Array  then return top_k_prim(col.values_ptr, rc, k, asc)
-              when Columnar::UInt64Array then return top_k_prim(col.values_ptr, rc, k, asc)
-              when Columnar::Int32Array  then return top_k_prim(col.values_ptr, rc, k, asc)
-              when Columnar::UInt32Array then return top_k_prim(col.values_ptr, rc, k, asc)
+              when Columnar::Int64Array   then return top_k_prim(col.values_ptr, rc, k, asc)
+              when Columnar::UInt64Array  then return top_k_prim(col.values_ptr, rc, k, asc)
+              when Columnar::Int32Array   then return top_k_prim(col.values_ptr, rc, k, asc)
+              when Columnar::UInt32Array  then return top_k_prim(col.values_ptr, rc, k, asc)
+              when Columnar::Float64Array then return top_k_float64(col.values_ptr, rc, k, asc)
+              when Columnar::Float32Array then return top_k_float32(col.values_ptr, rc, k, asc)
+              end
+            end
+          elsif @exprs.size == 2
+            c0 = key_cols[0]
+            c1 = key_cols[1]
+            if c0.null_count == 0 && c1.null_count == 0
+              if fast = try_top_k_pair(c0, c1, rc, k, @exprs[0].asc?, @exprs[1].asc?)
+                return fast
               end
             end
           end
@@ -400,6 +410,377 @@ module Querious
             end
           end
           heap_idx
+        end
+
+        private def top_k_float64(ptr : Pointer(Float64), rc : Int32, k : Int32, asc : Bool) : Array(UInt32)
+          heap_idx = Array(UInt32).new(k) { |i| i.to_u32 }
+          heap_key = Array(UInt64).new(k) { |i| float64_to_sortable_u64(ptr[i], asc) }
+          h_idx = heap_idx.to_unsafe
+          h_key = heap_key.to_unsafe
+
+          # Sortable key is ALWAYS ascending (smaller = better), so max-heap holds worst at root
+          ((k // 2) - 1).downto(0) { |i| sift_down_max(h_key, h_idx, k, i) }
+          worst_k = h_key[0]
+          worst_f = ptr[h_idx[0]]
+          i = k
+          if asc
+            while i < rc
+              v = ptr[i]
+              if v > worst_f
+                i += 1
+                next
+              end
+              kv = float64_to_sortable_u64(v, true)
+              if kv < worst_k
+                h_key[0] = kv
+                h_idx[0] = i.to_u32
+                sift_down_max(h_key, h_idx, k, 0)
+                worst_k = h_key[0]
+                worst_f = ptr[h_idx[0]]
+              end
+              i += 1
+            end
+          else
+            while i < rc
+              v = ptr[i]
+              if v < worst_f
+                i += 1
+                next
+              end
+              kv = float64_to_sortable_u64(v, false)
+              if kv < worst_k
+                h_key[0] = kv
+                h_idx[0] = i.to_u32
+                sift_down_max(h_key, h_idx, k, 0)
+                worst_k = h_key[0]
+                worst_f = ptr[h_idx[0]]
+              end
+              i += 1
+            end
+          end
+          heap_idx
+        end
+
+        private def top_k_float32(ptr : Pointer(Float32), rc : Int32, k : Int32, asc : Bool) : Array(UInt32)
+          heap_idx = Array(UInt32).new(k) { |i| i.to_u32 }
+          heap_key = Array(UInt32).new(k) { |i| float32_to_sortable_u32(ptr[i], asc) }
+          h_idx = heap_idx.to_unsafe
+          h_key = heap_key.to_unsafe
+
+          ((k // 2) - 1).downto(0) { |i| sift_down_max(h_key, h_idx, k, i) }
+          worst_k = h_key[0]
+          worst_f = ptr[h_idx[0]]
+          i = k
+          if asc
+            while i < rc
+              v = ptr[i]
+              if v > worst_f
+                i += 1
+                next
+              end
+              kv = float32_to_sortable_u32(v, true)
+              if kv < worst_k
+                h_key[0] = kv
+                h_idx[0] = i.to_u32
+                sift_down_max(h_key, h_idx, k, 0)
+                worst_k = h_key[0]
+                worst_f = ptr[h_idx[0]]
+              end
+              i += 1
+            end
+          else
+            while i < rc
+              v = ptr[i]
+              if v < worst_f
+                i += 1
+                next
+              end
+              kv = float32_to_sortable_u32(v, false)
+              if kv < worst_k
+                h_key[0] = kv
+                h_idx[0] = i.to_u32
+                sift_down_max(h_key, h_idx, k, 0)
+                worst_k = h_key[0]
+                worst_f = ptr[h_idx[0]]
+              end
+              i += 1
+            end
+          end
+          heap_idx
+        end
+
+        private def try_top_k_pair(
+          c0 : Columnar::ColumnArray,
+          c1 : Columnar::ColumnArray,
+          rc : Int32,
+          k : Int32,
+          asc0 : Bool,
+          asc1 : Bool,
+        ) : Array(UInt32)?
+          case c0
+          when Columnar::Float64Array
+            case c1
+            when Columnar::Int64Array
+              top_k_pair_f64_i64(c0.values_ptr, c1.values_ptr, rc, k, asc0, asc1)
+            when Columnar::Float64Array
+              top_k_pair_f64_f64(c0.values_ptr, c1.values_ptr, rc, k, asc0, asc1)
+            else
+              nil
+            end
+          when Columnar::Int64Array
+            case c1
+            when Columnar::Int64Array
+              top_k_pair_i64_i64(c0.values_ptr, c1.values_ptr, rc, k, asc0, asc1)
+            when Columnar::Float64Array
+              top_k_pair_i64_f64(c0.values_ptr, c1.values_ptr, rc, k, asc0, asc1)
+            else
+              nil
+            end
+          else
+            nil
+          end
+        end
+
+        @[AlwaysInline]
+        private def int64_to_sortable_u64(v : Int64, asc : Bool) : UInt64
+          u = v.to_u64! ^ 0x8000_0000_0000_0000_u64
+          asc ? u : ~u
+        end
+
+        private def top_k_pair_f64_i64(
+          p0 : Pointer(Float64),
+          p1 : Pointer(Int64),
+          rc : Int32,
+          k : Int32,
+          asc0 : Bool,
+          asc1 : Bool,
+        ) : Array(UInt32)
+          heap_idx = Array(UInt32).new(k) { |i| i.to_u32 }
+          heap_k0 = Array(UInt64).new(k) { |i| float64_to_sortable_u64(p0[i], asc0) }
+          heap_k1 = Array(UInt64).new(k) { |i| int64_to_sortable_u64(p1[i], asc1) }
+          h_idx = heap_idx.to_unsafe
+          hk0 = heap_k0.to_unsafe
+          hk1 = heap_k1.to_unsafe
+
+          ((k // 2) - 1).downto(0) { |i| sift_down_pair_max(hk0, hk1, h_idx, k, i) }
+          worst_k0 = hk0[0]
+          worst_k1 = hk1[0]
+          worst_f = p0[h_idx[0]]
+          i = k
+          if asc0
+            while i < rc
+              v0 = p0[i]
+              if v0 > worst_f
+                i += 1
+                next
+              end
+              k0 = float64_to_sortable_u64(v0, true)
+              if k0 <= worst_k0
+                k1 = int64_to_sortable_u64(p1[i], asc1)
+                if k0 < worst_k0 || k1 < worst_k1
+                  hk0[0] = k0
+                  hk1[0] = k1
+                  h_idx[0] = i.to_u32
+                  sift_down_pair_max(hk0, hk1, h_idx, k, 0)
+                  worst_k0 = hk0[0]
+                  worst_k1 = hk1[0]
+                  worst_f = p0[h_idx[0]]
+                end
+              end
+              i += 1
+            end
+          else
+            while i < rc
+              v0 = p0[i]
+              if v0 < worst_f
+                i += 1
+                next
+              end
+              k0 = float64_to_sortable_u64(v0, false)
+              if k0 <= worst_k0
+                k1 = int64_to_sortable_u64(p1[i], asc1)
+                if k0 < worst_k0 || k1 < worst_k1
+                  hk0[0] = k0
+                  hk1[0] = k1
+                  h_idx[0] = i.to_u32
+                  sift_down_pair_max(hk0, hk1, h_idx, k, 0)
+                  worst_k0 = hk0[0]
+                  worst_k1 = hk1[0]
+                  worst_f = p0[h_idx[0]]
+                end
+              end
+              i += 1
+            end
+          end
+          heap_idx
+        end
+
+        private def top_k_pair_f64_f64(
+          p0 : Pointer(Float64),
+          p1 : Pointer(Float64),
+          rc : Int32,
+          k : Int32,
+          asc0 : Bool,
+          asc1 : Bool,
+        ) : Array(UInt32)
+          heap_idx = Array(UInt32).new(k) { |i| i.to_u32 }
+          heap_k0 = Array(UInt64).new(k) { |i| float64_to_sortable_u64(p0[i], asc0) }
+          heap_k1 = Array(UInt64).new(k) { |i| float64_to_sortable_u64(p1[i], asc1) }
+          h_idx = heap_idx.to_unsafe
+          hk0 = heap_k0.to_unsafe
+          hk1 = heap_k1.to_unsafe
+
+          ((k // 2) - 1).downto(0) { |i| sift_down_pair_max(hk0, hk1, h_idx, k, i) }
+          worst_k0 = hk0[0]
+          worst_k1 = hk1[0]
+          worst_f = p0[h_idx[0]]
+          i = k
+          while i < rc
+            v0 = p0[i]
+            if asc0 ? (v0 > worst_f) : (v0 < worst_f)
+              i += 1
+              next
+            end
+            k0 = float64_to_sortable_u64(v0, asc0)
+            if k0 <= worst_k0
+              k1 = float64_to_sortable_u64(p1[i], asc1)
+              if k0 < worst_k0 || k1 < worst_k1
+                hk0[0] = k0
+                hk1[0] = k1
+                h_idx[0] = i.to_u32
+                sift_down_pair_max(hk0, hk1, h_idx, k, 0)
+                worst_k0 = hk0[0]
+                worst_k1 = hk1[0]
+                worst_f = p0[h_idx[0]]
+              end
+            end
+            i += 1
+          end
+          heap_idx
+        end
+
+        private def top_k_pair_i64_i64(
+          p0 : Pointer(Int64),
+          p1 : Pointer(Int64),
+          rc : Int32,
+          k : Int32,
+          asc0 : Bool,
+          asc1 : Bool,
+        ) : Array(UInt32)
+          heap_idx = Array(UInt32).new(k) { |i| i.to_u32 }
+          heap_k0 = Array(UInt64).new(k) { |i| int64_to_sortable_u64(p0[i], asc0) }
+          heap_k1 = Array(UInt64).new(k) { |i| int64_to_sortable_u64(p1[i], asc1) }
+          h_idx = heap_idx.to_unsafe
+          hk0 = heap_k0.to_unsafe
+          hk1 = heap_k1.to_unsafe
+
+          ((k // 2) - 1).downto(0) { |i| sift_down_pair_max(hk0, hk1, h_idx, k, i) }
+          worst_k0 = hk0[0]
+          worst_k1 = hk1[0]
+          worst_i0 = p0[h_idx[0]]
+          i = k
+          while i < rc
+            v0 = p0[i]
+            if asc0 ? (v0 > worst_i0) : (v0 < worst_i0)
+              i += 1
+              next
+            end
+            k0 = int64_to_sortable_u64(v0, asc0)
+            if k0 <= worst_k0
+              k1 = int64_to_sortable_u64(p1[i], asc1)
+              if k0 < worst_k0 || k1 < worst_k1
+                hk0[0] = k0
+                hk1[0] = k1
+                h_idx[0] = i.to_u32
+                sift_down_pair_max(hk0, hk1, h_idx, k, 0)
+                worst_k0 = hk0[0]
+                worst_k1 = hk1[0]
+                worst_i0 = p0[h_idx[0]]
+              end
+            end
+            i += 1
+          end
+          heap_idx
+        end
+
+        private def top_k_pair_i64_f64(
+          p0 : Pointer(Int64),
+          p1 : Pointer(Float64),
+          rc : Int32,
+          k : Int32,
+          asc0 : Bool,
+          asc1 : Bool,
+        ) : Array(UInt32)
+          heap_idx = Array(UInt32).new(k) { |i| i.to_u32 }
+          heap_k0 = Array(UInt64).new(k) { |i| int64_to_sortable_u64(p0[i], asc0) }
+          heap_k1 = Array(UInt64).new(k) { |i| float64_to_sortable_u64(p1[i], asc1) }
+          h_idx = heap_idx.to_unsafe
+          hk0 = heap_k0.to_unsafe
+          hk1 = heap_k1.to_unsafe
+
+          ((k // 2) - 1).downto(0) { |i| sift_down_pair_max(hk0, hk1, h_idx, k, i) }
+          worst_k0 = hk0[0]
+          worst_k1 = hk1[0]
+          worst_i0 = p0[h_idx[0]]
+          i = k
+          while i < rc
+            v0 = p0[i]
+            if asc0 ? (v0 > worst_i0) : (v0 < worst_i0)
+              i += 1
+              next
+            end
+            k0 = int64_to_sortable_u64(v0, asc0)
+            if k0 <= worst_k0
+              k1 = float64_to_sortable_u64(p1[i], asc1)
+              if k0 < worst_k0 || k1 < worst_k1
+                hk0[0] = k0
+                hk1[0] = k1
+                h_idx[0] = i.to_u32
+                sift_down_pair_max(hk0, hk1, h_idx, k, 0)
+                worst_k0 = hk0[0]
+                worst_k1 = hk1[0]
+                worst_i0 = p0[h_idx[0]]
+              end
+            end
+            i += 1
+          end
+          heap_idx
+        end
+
+        @[AlwaysInline]
+        private def sift_down_pair_max(
+          k0s : Pointer(UInt64),
+          k1s : Pointer(UInt64),
+          idxs : Pointer(UInt32),
+          size : Int32,
+          start : Int32,
+        ) : Nil
+          pos = start
+          v0 = k0s[pos]
+          v1 = k1s[pos]
+          id = idxs[pos]
+          loop do
+            left = (pos << 1) + 1
+            break if left >= size
+            best = left
+            right = left + 1
+            if right < size
+              r0 = k0s[right]
+              l0 = k0s[left]
+              if r0 > l0 || (r0 == l0 && k1s[right] > k1s[left])
+                best = right
+              end
+            end
+            b0 = k0s[best]
+            break unless b0 > v0 || (b0 == v0 && k1s[best] > v1)
+            k0s[pos] = b0
+            k1s[pos] = k1s[best]
+            idxs[pos] = idxs[best]
+            pos = best
+          end
+          k0s[pos] = v0
+          k1s[pos] = v1
+          idxs[pos] = id
         end
 
         @[AlwaysInline]

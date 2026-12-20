@@ -2142,6 +2142,16 @@ module Querious
           return empty_sel
         end
 
+        if sel1.length == len
+          # Every row in `batch` passed the first predicate: `sel1` is the identity
+          # mapping `[0, 1, ..., len - 1]`, so skip selection composition and remapping!
+          sel2 = other.eval_filter_indices(batch, max_matches, pool)
+          unless sel2
+            sel2 = eval_expr_to_indices(other, batch, max_matches, pool)
+          end
+          return sel2
+        end
+
         sub_batch = batch.with_selection(sel1, pool)
         begin
           sel2 = other.eval_filter_indices(sub_batch, max_matches, pool)
@@ -3108,11 +3118,26 @@ module Querious
         end
       end
 
+      # Exact algebraic fast path: `LENGTH(CONCAT(u1, u2, ...))` over UTF-8 arguments
+      # equals `sum_k (u_k.null? ? 0 : char_length(u_k))` without allocating or copying
+      # the concatenated strings (UTF-8 is self-synchronizing so code-point count is additive).
+      if @args.size == 1 &&
+         (@udf.name == "length" || @udf.name == "char_length" || @udf.name == "character_length") &&
+         (inner = @args[0].as?(PhysicalScalarUdf)) &&
+         inner.udf.name == "concat" &&
+         !inner.args.empty? &&
+         inner.args.all? { |a| a.data_type.kind.utf8_view? || a.data_type.kind.null? }
+        if fast = eval_length_of_concat(inner.args, batch, pool)
+          return fast
+        end
+      end
+
       evaluated = Array(Columnar::ColumnArray).new(@args.size)
+      accepts_const = @udf.accepts_constants?
       begin
         @args.each do |arg|
           raw = arg.evaluate(batch, pool)
-          if raw.is_a?(Columnar::ConstantArray)
+          if !accepts_const && raw.is_a?(Columnar::ConstantArray)
             begin
               evaluated << Querious.materialize_if_constant(raw, pool)
             ensure
@@ -3130,6 +3155,97 @@ module Querious
 
     def to_s(io : IO) : Nil
       io << @udf.name << '(' << @args.map(&.to_s).join(", ") << ')'
+    end
+
+    private def eval_length_of_concat(
+      concat_args : Array(PhysicalExpr),
+      batch : Columnar::RecordBatch,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::ColumnArray?
+      len = batch.row_count
+      evaluated = Array(Columnar::ColumnArray).new(concat_args.size)
+      begin
+        const_sum = 0_i64
+        var_cols = Array(Columnar::Utf8ViewArray).new(concat_args.size)
+
+        concat_args.each do |arg|
+          raw = arg.evaluate(batch, pool)
+          evaluated << raw
+          cur = raw
+          is_const = false
+          while cur.is_a?(Columnar::ConstantArray)
+            cur = cur.value
+            is_const = true
+          end
+          if cur.is_a?(Columnar::NullColumnArray)
+            next
+          elsif cur.is_a?(Columnar::Utf8ViewArray)
+            if is_const
+              unless cur.null?(0)
+                bytes = cur.raw_bytes(0)
+                const_sum += utf8_char_len(bytes.to_unsafe, bytes.size)
+              end
+            else
+              var_cols << cur
+            end
+          else
+            return nil
+          end
+        end
+
+        out_buf = Columnar::AlignedBuffer.allocate(len.to_i64 * sizeof(Int64), pool: pool, zero: false)
+        begin
+          out_ptr = out_buf.as_ptr(Int64)
+          i = 0
+          while i < len
+            out_ptr[i] = const_sum
+            i += 1
+          end
+
+          var_cols.each do |col|
+            vptr = col.views_ptr
+            valid = col.validity
+            has_nulls = !valid.nil? && col.null_count > 0
+            r = 0
+            while r < len
+              unless has_nulls && valid.not_nil!.null?(r)
+                sv = vptr[r]
+                blen = sv.length
+                if blen <= Columnar::StringView::INLINE_MAX_LEN
+                  if ((sv.prefix | sv.word_a.to_u32! | sv.word_b.to_u32!) & 0x8080_8080_u32) == 0_u32
+                    out_ptr[r] &+= blen.to_i64
+                  else
+                    out_ptr[r] &+= utf8_char_len((vptr + r).as(Pointer(UInt8)) + 4, blen)
+                  end
+                else
+                  raw_b = col.raw_bytes(r)
+                  out_ptr[r] &+= utf8_char_len(raw_b.to_unsafe, blen)
+                end
+              end
+              r += 1
+            end
+          end
+
+          Columnar::Int64Array.new(out_buf, len, nil)
+        rescue ex
+          out_buf.release
+          raise ex
+        end
+      ensure
+        evaluated.each(&.release)
+      end
+    end
+
+    @[AlwaysInline]
+    private def utf8_char_len(ptr : Pointer(UInt8), byte_len : Int32) : Int64
+      return byte_len.to_i64 if PhysicalLike.bytes_all_ascii?(ptr, byte_len)
+      chars = 0_i64
+      i = 0
+      while i < byte_len
+        chars += 1_i64 if (ptr[i] & 0xC0_u8) != 0x80_u8
+        i += 1
+      end
+      chars
     end
   end
 
@@ -3624,6 +3740,20 @@ module Querious
         return scan_like_indices(raw_col, len, cap, batch.selection, pool)
       end
 
+      # Fused `LOWER(col) LIKE 'ascii_pattern'` fast path: avoid allocating an
+      # intermediate lowercased Utf8ViewArray when matching pure-ASCII lowercase
+      # prefix/exact/suffix/contains patterns (exact Unicode fallback on non-ASCII bytes).
+      if !@case_insensitive &&
+         (udf_expr = @expr.as?(PhysicalScalarUdf)) &&
+         udf_expr.udf.name == "lower" &&
+         udf_expr.args.size == 1 &&
+         (inner_col = udf_expr.args[0].as?(PhysicalColumn)) &&
+         (raw_col = batch[inner_col.index]).is_a?(Columnar::Utf8ViewArray) &&
+         (@fast_kind.starts_with? || @fast_kind.exact? || @fast_kind.ends_with? || @fast_kind.contains?) &&
+         PhysicalLike.ascii_no_upper?(@fast_needle)
+        return scan_lower_like_indices(raw_col, len, cap, batch.selection, pool)
+      end
+
       val_raw = @expr.evaluate(batch, pool)
       begin
         val_dense = Querious.materialize_if_constant(val_raw, pool)
@@ -3689,20 +3819,35 @@ module Querious
             i += 1
           end
         when .starts_with?
-          i = 0
-          while i < len
-            phys = has_sel ? sel_ptr[i].to_i32 : i
-            unless has_nulls && str_col.null?(phys)
-              raw = str_col.raw_bytes(phys)
-              matched = raw.size >= nlen && (nlen == 0 || LibC.memcmp(raw.to_unsafe.as(Void*), nptr.as(Void*), nlen.to_u64) == 0)
-              matched = !matched if neg
-              if matched
+          if nlen == 4 && !has_sel && !has_nulls && !neg && cap == len
+            target_pfx = 0_u32
+            Intrinsics.memcpy(pointerof(target_pfx).as(Void*), nptr.as(Void*), 4_u64, false)
+            vptr = str_col.views_ptr
+            i = 0
+            while i < len
+              sv = vptr[i]
+              if sv.length >= 4 && sv.prefix == target_pfx
                 out_ptr[count] = i.to_u32
                 count += 1
-                break if count >= cap
               end
+              i += 1
             end
-            i += 1
+          else
+            i = 0
+            while i < len
+              phys = has_sel ? sel_ptr[i].to_i32 : i
+              unless has_nulls && str_col.null?(phys)
+                raw = str_col.raw_bytes(phys)
+                matched = raw.size >= nlen && (nlen == 0 || LibC.memcmp(raw.to_unsafe.as(Void*), nptr.as(Void*), nlen.to_u64) == 0)
+                matched = !matched if neg
+                if matched
+                  out_ptr[count] = i.to_u32
+                  count += 1
+                  break if count >= cap
+                end
+              end
+              i += 1
+            end
           end
         when .ends_with?
           i = 0
@@ -3791,6 +3936,196 @@ module Querious
             unless has_nulls && str_col.null?(phys)
               raw = str_col.raw_bytes(phys)
               matched = PhysicalLike.contains_ascii_ci?(raw.to_unsafe, raw.size, nptr, nlen)
+              matched = !matched if neg
+              if matched
+                out_ptr[count] = i.to_u32
+                count += 1
+                break if count >= cap
+              end
+            end
+            i += 1
+          end
+        end
+
+        Columnar::SelectionVector.new(buf, count)
+      rescue ex
+        buf.release
+        raise ex
+      end
+    end
+
+    def self.ascii_no_upper?(bytes : Bytes) : Bool
+      ptr = bytes.to_unsafe
+      n = bytes.size
+      i = 0
+      while i < n
+        b = ptr[i]
+        return false if b >= 0x80_u8 || (b >= 'A'.ord.to_u8 && b <= 'Z'.ord.to_u8)
+        i += 1
+      end
+      true
+    end
+
+    @[AlwaysInline]
+    def self.bytes_all_ascii?(ptr : Pointer(UInt8), len : Int32) : Bool
+      i = 0
+      while i + 8 <= len
+        w = 0_u64
+        Intrinsics.memcpy(pointerof(w).as(Void*), (ptr + i).as(Void*), 8_u64, false)
+        return false if (w & 0x8080_8080_8080_8080_u64) != 0_u64
+        i += 8
+      end
+      while i < len
+        return false if ptr[i] >= 0x80_u8
+        i += 1
+      end
+      true
+    end
+
+    private def scan_lower_like_indices(
+      str_col : Columnar::Utf8ViewArray,
+      len : Int32,
+      cap : Int32,
+      sel : Columnar::SelectionVector?,
+      pool : Columnar::MemoryPool,
+    ) : Columnar::SelectionVector
+      buf = Columnar::AlignedBuffer.allocate(cap.to_i64 * sizeof(UInt32), pool: pool, zero: false)
+      out_ptr = buf.as_ptr(UInt32)
+      count = 0
+
+      needle = @fast_needle
+      nptr = needle.to_unsafe
+      nlen = needle.size
+      neg = @negated
+      has_nulls = !str_col.validity.nil? && str_col.null_count > 0
+      sel_ptr = sel ? sel.indices_ptr : Pointer(UInt32).null
+      has_sel = !sel.nil?
+      vptr = str_col.views_ptr
+
+      begin
+        case @fast_kind
+        when .starts_with?
+          if nlen <= 4 && !has_sel && !has_nulls && !neg && cap == len
+            # Ultra-fast inline 4-byte prefix check: rejects/accepts ASCII rows without touching data buffers!
+            i = 0
+            while i < len
+              sv = vptr[i]
+              if sv.length >= nlen
+                pfx = sv.prefix
+                if (pfx & 0x8080_8080_u32) == 0_u32
+                  # All 4 prefix bytes are ASCII -> compare lowercased directly
+                  matched = true
+                  k = 0
+                  while k < nlen
+                    b = ((pfx >> (k * 8)) & 0xFF_u32).to_u8
+                    b = b | 0x20_u8 if b >= 'A'.ord.to_u8 && b <= 'Z'.ord.to_u8
+                    if b != nptr[k]
+                      matched = false
+                      break
+                    end
+                    k += 1
+                  end
+                  if matched
+                    out_ptr[count] = i.to_u32
+                    count += 1
+                  end
+                else
+                  low = String.new(str_col.raw_bytes(i)).downcase
+                  if low.bytesize >= nlen && (nlen == 0 || LibC.memcmp(low.to_unsafe.as(Void*), nptr.as(Void*), nlen.to_u64) == 0)
+                    out_ptr[count] = i.to_u32
+                    count += 1
+                  end
+                end
+              elsif sv.length > 0
+                raw = str_col.raw_bytes(i)
+                unless PhysicalLike.bytes_all_ascii?(raw.to_unsafe, raw.size)
+                  low = String.new(raw).downcase
+                  if low.bytesize >= nlen && (nlen == 0 || LibC.memcmp(low.to_unsafe.as(Void*), nptr.as(Void*), nlen.to_u64) == 0)
+                    out_ptr[count] = i.to_u32
+                    count += 1
+                  end
+                end
+              end
+              i += 1
+            end
+          else
+            i = 0
+            while i < len
+              phys = has_sel ? sel_ptr[i].to_i32 : i
+              unless has_nulls && str_col.null?(phys)
+                raw = str_col.raw_bytes(phys)
+                matched = if raw.size >= nlen && PhysicalLike.bytes_all_ascii?(raw.to_unsafe, nlen)
+                            PhysicalLike.ascii_ci_eq?(raw.to_unsafe, nptr, nlen)
+                          elsif PhysicalLike.bytes_all_ascii?(raw.to_unsafe, raw.size)
+                            false
+                          else
+                            low = String.new(raw).downcase
+                            low.bytesize >= nlen && (nlen == 0 || LibC.memcmp(low.to_unsafe.as(Void*), nptr.as(Void*), nlen.to_u64) == 0)
+                          end
+                matched = !matched if neg
+                if matched
+                  out_ptr[count] = i.to_u32
+                  count += 1
+                  break if count >= cap
+                end
+              end
+              i += 1
+            end
+          end
+        when .exact?
+          i = 0
+          while i < len
+            phys = has_sel ? sel_ptr[i].to_i32 : i
+            unless has_nulls && str_col.null?(phys)
+              raw = str_col.raw_bytes(phys)
+              matched = if PhysicalLike.bytes_all_ascii?(raw.to_unsafe, raw.size)
+                          raw.size == nlen && PhysicalLike.ascii_ci_eq?(raw.to_unsafe, nptr, nlen)
+                        else
+                          low = String.new(raw).downcase
+                          low.bytesize == nlen && (nlen == 0 || LibC.memcmp(low.to_unsafe.as(Void*), nptr.as(Void*), nlen.to_u64) == 0)
+                        end
+              matched = !matched if neg
+              if matched
+                out_ptr[count] = i.to_u32
+                count += 1
+                break if count >= cap
+              end
+            end
+            i += 1
+          end
+        when .ends_with?
+          i = 0
+          while i < len
+            phys = has_sel ? sel_ptr[i].to_i32 : i
+            unless has_nulls && str_col.null?(phys)
+              raw = str_col.raw_bytes(phys)
+              matched = if PhysicalLike.bytes_all_ascii?(raw.to_unsafe, raw.size)
+                          raw.size >= nlen && PhysicalLike.ascii_ci_eq?(raw.to_unsafe + (raw.size - nlen), nptr, nlen)
+                        else
+                          low = String.new(raw).downcase
+                          low.bytesize >= nlen && (nlen == 0 || LibC.memcmp((low.to_unsafe + (low.bytesize - nlen)).as(Void*), nptr.as(Void*), nlen.to_u64) == 0)
+                        end
+              matched = !matched if neg
+              if matched
+                out_ptr[count] = i.to_u32
+                count += 1
+                break if count >= cap
+              end
+            end
+            i += 1
+          end
+        when .contains?
+          i = 0
+          while i < len
+            phys = has_sel ? sel_ptr[i].to_i32 : i
+            unless has_nulls && str_col.null?(phys)
+              raw = str_col.raw_bytes(phys)
+              matched = if PhysicalLike.bytes_all_ascii?(raw.to_unsafe, raw.size)
+                          PhysicalLike.contains_ascii_ci?(raw.to_unsafe, raw.size, nptr, nlen)
+                        else
+                          low = String.new(raw).downcase
+                          PhysicalLike.contains_bytes?(low.to_unsafe, low.bytesize, nptr, nlen)
+                        end
               matched = !matched if neg
               if matched
                 out_ptr[count] = i.to_u32

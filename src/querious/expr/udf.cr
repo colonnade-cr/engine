@@ -22,6 +22,10 @@ module Querious
       false
     end
 
+    def accepts_constants? : Bool
+      false
+    end
+
     abstract def invoke(
       args : Array(Columnar::ColumnArray),
       pool : Columnar::MemoryPool,
@@ -37,6 +41,7 @@ module Querious
     @return_type : Columnar::DataType
     @nullable : Bool
     @volatile : Bool
+    @accepts_constants : Bool
     @fn : Proc(Array(Columnar::ColumnArray), Columnar::MemoryPool, Columnar::ColumnArray)
 
     def initialize(
@@ -44,6 +49,7 @@ module Querious
       @return_type : Columnar::DataType,
       @nullable : Bool = true,
       @volatile : Bool = false,
+      @accepts_constants : Bool = false,
       &block : Array(Columnar::ColumnArray), Columnar::MemoryPool -> Columnar::ColumnArray
     )
       @fn = block
@@ -59,6 +65,10 @@ module Querious
 
     def volatile? : Bool
       @volatile
+    end
+
+    def accepts_constants? : Bool
+      @accepts_constants
     end
 
     def invoke(

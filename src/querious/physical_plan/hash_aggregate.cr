@@ -288,6 +288,18 @@ module Querious
         @pair_dict_shift : Int32 = 56
         @pair_dict_mask : Int32 = 255
         @pair_key_heap : Bytes? = nil
+        # Direct off-GC unboxed Int64 group table fast path (avoids RowEncoder + FlatGroupTable arena)
+        @use_i64_table : Bool = false
+        @i64_keys : Columnar::AlignedBuffer? = nil    # Int64[@i64_cap]
+        @i64_gids : Columnar::AlignedBuffer? = nil    # Int32[@i64_cap], -1 = empty
+        @i64_ordered : Columnar::AlignedBuffer? = nil # Int64[@i64_ord_cap]
+        @i64_cap : Int32 = 0
+        @i64_ord_cap : Int32 = 0
+        @i64_shift : Int32 = 56
+        @i64_mask : Int32 = 0
+        @i64_grow_at : Int32 = 0
+        @i64_count : Int32 = 0
+        @i64_null_gid : Int32 = -1
         @finished = false
         @closed = false
 
@@ -308,10 +320,13 @@ module Querious
           @restore_epoch = nil,
         )
           @group_types = @group_exprs.map(&.data_type)
+          @use_i64_table = @group_exprs.size == 1 &&
+                           (@group_types[0].kind.int64? || @group_types[0].kind.timestamp? || @group_types[0].kind.duration?) &&
+                           @disk.nil? && @spill_budget.nil? && @state_store.nil?
           tbl : Columnar::FlatGroupTable? = nil
           accs = Array(GroupsAccumulator).new(@aggr_specs.size)
           begin
-            tbl = @group_exprs.empty? ? nil : Columnar::FlatGroupTable.new(pool: @pool, max_groups: @max_groups)
+            tbl = (@group_exprs.empty? || @use_i64_table) ? nil : Columnar::FlatGroupTable.new(pool: @pool, max_groups: @max_groups)
             @aggr_specs.each { |s| accs << s.create_accumulator(@pool) }
           rescue ex
             tbl.try(&.release)
@@ -721,7 +736,42 @@ module Querious
           no_sel = batch.selection.nil?
 
           total_groups = 1
-          if tbl = @table
+          if @use_i64_table
+            ge0 = @group_exprs[0]
+            if no_sel && ge0.is_a?(PhysicalColumn)
+              raw = batch[ge0.index]
+              if raw.is_a?(Columnar::Int64Array)
+                assign_direct_i64_groups(raw, row_count, gids_ptr)
+              elsif raw.is_a?(Columnar::NullColumnArray)
+                assign_direct_i64_all_null(row_count, gids_ptr)
+              else
+                mat = Querious.materialize_if_constant(raw, @pool)
+                begin
+                  assign_direct_i64_groups(mat.as(Columnar::Int64Array), row_count, gids_ptr)
+                ensure
+                  mat.release unless mat.same?(raw)
+                end
+              end
+            else
+              raw = ge0.evaluate(batch, @pool)
+              begin
+                if raw.is_a?(Columnar::NullColumnArray)
+                  assign_direct_i64_all_null(row_count, gids_ptr)
+                else
+                  mat = Querious.materialize_if_constant(raw, @pool)
+                  begin
+                    assign_direct_i64_groups(mat.as(Columnar::Int64Array), row_count, gids_ptr)
+                  ensure
+                    mat.release unless mat.same?(raw)
+                  end
+                end
+              ensure
+                raw.release
+              end
+            end
+            total_groups = @i64_count
+            check_max_groups!(total_groups)
+          elsif tbl = @table
             if @group_exprs.size == 1 &&
                (ge0 = @group_exprs[0]).is_a?(PhysicalColumn) &&
                (raw_dict = batch[ge0.index]).is_a?(Columnar::DictionaryArray) &&
@@ -1558,7 +1608,14 @@ module Querious
                     end
             unull = (utf8_has_nulls && utf8.null?(phys)) ? 1_u8 : 0_u8
             sv = unull == 1_u8 ? Columnar::StringView.new : vptr[phys]
-            hkey = (dcode &* 0x9e3779b1_u32) ^ ((sv.prefix ^ sv.length.to_u32 ^ unull.to_u32) &* 0x85ebca6b_u32)
+            sv_h = if unull == 1_u8
+                     0_u32
+                   elsif sv.length <= Columnar::StringView::INLINE_MAX_LEN
+                     sv.prefix ^ sv.word_a.to_u32! ^ sv.word_b.to_u32! ^ sv.length.to_u32
+                   else
+                     sv.prefix ^ sv.length.to_u32
+                   end
+            hkey = (dcode &* 0x9e3779b1_u32) ^ ((sv_h ^ unull.to_u32) &* 0x85ebca6b_u32)
             set_idx = (hkey >> 27).to_i32
             base = set_idx << 1
 
@@ -1822,8 +1879,9 @@ module Querious
         end
 
         # Fast 2-way set-associative stack cache for `GROUP BY (utf8_col0, utf8_col1)`
-        # (e.g. `GROUP BY service_name, severity_text`). On cache hits, avoids
-        # `RowEncoder.encode`, buffer allocation, hashing, and `FlatGroupTable` probing.
+        # (e.g. `GROUP BY service, region`). Mixes inline `word_a`/`word_b` into the
+        # set index so shared-prefix strings (like "svc-alpha"/"svc-gamma"/"svc-delta")
+        # distribute cleanly across all 64 sets with ~100% cache hit rate!
         private def assign_pair_utf8_groups(
           col0 : Columnar::Utf8ViewArray,
           col1 : Columnar::Utf8ViewArray,
@@ -1833,13 +1891,13 @@ module Querious
         ) : Nil
           vptr0 = col0.views_ptr
           vptr1 = col1.views_ptr
-          # 32 sets x 2 ways = 64 stack slots
-          c_v0 = StaticArray(Columnar::StringView, 64).new(Columnar::StringView.new)
-          c_v1 = StaticArray(Columnar::StringView, 64).new(Columnar::StringView.new)
-          c_p0 = StaticArray(Pointer(UInt8), 64).new(Pointer(UInt8).null)
-          c_p1 = StaticArray(Pointer(UInt8), 64).new(Pointer(UInt8).null)
-          c_gid = StaticArray(Int32, 64).new(-1)
-          c_rr = StaticArray(UInt8, 32).new(0_u8)
+          # 64 sets x 2 ways = 128 stack slots
+          c_v0 = StaticArray(Columnar::StringView, 128).new(Columnar::StringView.new)
+          c_v1 = StaticArray(Columnar::StringView, 128).new(Columnar::StringView.new)
+          c_p0 = StaticArray(Pointer(UInt8), 128).new(Pointer(UInt8).null)
+          c_p1 = StaticArray(Pointer(UInt8), 128).new(Pointer(UInt8).null)
+          c_gid = StaticArray(Int32, 128).new(-1)
+          c_rr = StaticArray(UInt8, 64).new(0_u8)
 
           cv0 = c_v0.to_unsafe
           cv1 = c_v1.to_unsafe
@@ -1855,9 +1913,10 @@ module Querious
           while r < row_count
             sv0 = vptr0[r]
             sv1 = vptr1[r]
-            hkey = (sv0.prefix ^ sv0.length.to_u32) &* 0x9e3779b1_u32 ^
-                   ((sv1.prefix ^ sv1.length.to_u32) &* 0x85ebca6b_u32)
-            set_idx = (hkey >> 27).to_i32
+            h0 = sv0.length <= Columnar::StringView::INLINE_MAX_LEN ? (sv0.prefix ^ sv0.word_a.to_u32! ^ sv0.word_b.to_u32! ^ sv0.length.to_u32) : (sv0.prefix ^ sv0.length.to_u32)
+            h1 = sv1.length <= Columnar::StringView::INLINE_MAX_LEN ? (sv1.prefix ^ sv1.word_a.to_u32! ^ sv1.word_b.to_u32! ^ sv1.length.to_u32) : (sv1.prefix ^ sv1.length.to_u32)
+            hkey = (h0 &* 0x9e3779b1_u32) ^ (h1 &* 0x85ebca6b_u32)
+            set_idx = (hkey >> 26).to_i32
             base = set_idx << 1
 
             matched_gid = -1
@@ -1966,10 +2025,10 @@ module Querious
           # - Hot un-interned outline strings > 12B (1 short memcmp after the already-matched
           #   4-byte prefix, completely bypassing hash_utf8_key and FlatGroupTable probing!).
           vptr = col.views_ptr
-          cache_v = StaticArray(Columnar::StringView, 32).new(Columnar::StringView.new)
-          cache_ptr = StaticArray(Pointer(UInt8), 32).new(Pointer(UInt8).null)
-          cache_gid = StaticArray(Int32, 32).new(-1)
-          cache_rr = StaticArray(UInt8, 16).new(0_u8)
+          cache_v = StaticArray(Columnar::StringView, 64).new(Columnar::StringView.new)
+          cache_ptr = StaticArray(Pointer(UInt8), 64).new(Pointer(UInt8).null)
+          cache_gid = StaticArray(Int32, 64).new(-1)
+          cache_rr = StaticArray(UInt8, 32).new(0_u8)
           cv_ptr = cache_v.to_unsafe
           cp_ptr = cache_ptr.to_unsafe
           cg_ptr = cache_gid.to_unsafe
@@ -1985,7 +2044,8 @@ module Querious
             end
 
             sv = vptr[r]
-            set_idx = (((sv.prefix ^ sv.length.to_u32) &* 0x9e3779b1_u32) >> 28).to_i32
+            h_sv = sv.length <= Columnar::StringView::INLINE_MAX_LEN ? (sv.prefix ^ sv.word_a.to_u32! ^ sv.word_b.to_u32! ^ sv.length.to_u32) : (sv.prefix ^ sv.length.to_u32)
+            set_idx = ((h_sv &* 0x9e3779b1_u32) >> 27).to_i32
             base = set_idx << 1
 
             # Check way 0
@@ -2053,8 +2113,234 @@ module Querious
           end
         end
 
+        private def ensure_i64_table_init : Nil
+          return if @i64_cap > 0
+          init_cap = 256
+          kb : Columnar::AlignedBuffer? = nil
+          gb : Columnar::AlignedBuffer? = nil
+          ob : Columnar::AlignedBuffer? = nil
+          begin
+            kb = Columnar::AlignedBuffer.allocate(init_cap.to_i64 * sizeof(Int64), pool: @pool, zero: false)
+            gb = Columnar::AlignedBuffer.allocate(init_cap.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+            Columnar::AlignedLibC.memset(gb.data_ptr.as(Void*), 0xFF, (init_cap.to_i64 * sizeof(Int32)).to_u64)
+            ob = Columnar::AlignedBuffer.allocate(init_cap.to_i64 * sizeof(Int64), pool: @pool, zero: false)
+          rescue ex
+            kb.try(&.release)
+            gb.try(&.release)
+            ob.try(&.release)
+            raise ex
+          end
+          @i64_keys = kb
+          @i64_gids = gb
+          @i64_ordered = ob
+          @i64_cap = init_cap
+          @i64_ord_cap = init_cap
+          @i64_shift = 56
+          @i64_mask = init_cap - 1
+          @i64_grow_at = (init_cap * 13) // 20
+        end
+
+        @[NoInline]
+        private def grow_i64_table! : Nil
+          old_cap = @i64_cap
+          new_cap = old_cap << 1
+          new_shift = @i64_shift - 1
+          new_mask = new_cap - 1
+
+          nk_buf : Columnar::AlignedBuffer? = nil
+          ng_buf : Columnar::AlignedBuffer? = nil
+          begin
+            nk_buf = Columnar::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Int64), pool: @pool, zero: false)
+            ng_buf = Columnar::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+            Columnar::AlignedLibC.memset(ng_buf.data_ptr.as(Void*), 0xFF, (new_cap.to_i64 * sizeof(Int32)).to_u64)
+          rescue ex
+            nk_buf.try(&.release)
+            ng_buf.try(&.release)
+            raise ex
+          end
+
+          nk = nk_buf.not_nil!.as_ptr(Int64)
+          ng = ng_buf.not_nil!.as_ptr(Int32)
+          ok = @i64_keys.not_nil!.as_ptr(Int64)
+          og = @i64_gids.not_nil!.as_ptr(Int32)
+
+          i = 0
+          while i < old_cap
+            g = og[i]
+            if g >= 0
+              k = ok[i]
+              slot = ((k.to_u64! &* PAIR_DICT_FIB_MULT) >> new_shift).to_i32
+              while ng[slot] >= 0
+                slot = (slot + 1) & new_mask
+              end
+              nk[slot] = k
+              ng[slot] = g
+            end
+            i += 1
+          end
+
+          @i64_keys.not_nil!.release
+          @i64_gids.not_nil!.release
+          @i64_keys = nk_buf
+          @i64_gids = ng_buf
+          @i64_cap = new_cap
+          @i64_shift = new_shift
+          @i64_mask = new_mask
+          @i64_grow_at = (new_cap * 13) // 20
+        end
+
+        @[NoInline]
+        private def grow_i64_ordered! : Nil
+          new_cap = @i64_ord_cap << 1
+          nb = Columnar::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Int64), pool: @pool, zero: false)
+          if old = @i64_ordered
+            Columnar::AlignedLibC.memcpy(nb.data_ptr.as(Void*), old.data_ptr.as(Void*), (@i64_count.to_i64 * sizeof(Int64)).to_u64) if @i64_count > 0
+            old.release
+          end
+          @i64_ordered = nb
+          @i64_ord_cap = new_cap
+        end
+
+        private def resolve_i64_null_gid : Int32
+          if @i64_null_gid >= 0
+            return @i64_null_gid
+          end
+          ensure_i64_table_init
+          if (limit = @max_groups) && (@i64_count.to_i64 + 1) > limit
+            raise CardinalityLimitError.new(@i64_count.to_i64 + 1, limit)
+          end
+          grow_i64_ordered! if @i64_count >= @i64_ord_cap
+          gid = @i64_count
+          @i64_ordered.not_nil!.as_ptr(Int64)[gid] = 0_i64
+          @i64_count = gid + 1
+          @i64_null_gid = gid
+          gid
+        end
+
+        private def assign_direct_i64_all_null(row_count : Int32, gids_ptr : Pointer(Int32)) : Nil
+          gid = resolve_i64_null_gid
+          r = 0
+          while r < row_count
+            gids_ptr[r] = gid
+            r += 1
+          end
+        end
+
+        private def assign_direct_i64_groups(
+          col : Columnar::Int64Array,
+          row_count : Int32,
+          gids_ptr : Pointer(Int32),
+        ) : Nil
+          ensure_i64_table_init
+          vptr = col.values_ptr
+          valid = col.validity
+          has_nulls = !valid.nil? && col.null_count > 0
+
+          ktbl = @i64_keys.not_nil!.as_ptr(Int64)
+          gtbl = @i64_gids.not_nil!.as_ptr(Int32)
+          ord = @i64_ordered.not_nil!.as_ptr(Int64)
+          shift = @i64_shift
+          mask = @i64_mask
+          grow_at = @i64_grow_at
+          ord_cap = @i64_ord_cap
+          max_g = @max_groups
+
+          if has_nulls
+            vbm = valid.not_nil!
+            r = 0
+            while r < row_count
+              if vbm.null?(r)
+                gids_ptr[r] = resolve_i64_null_gid
+                ord = @i64_ordered.not_nil!.as_ptr(Int64)
+                ord_cap = @i64_ord_cap
+              else
+                k = vptr[r]
+                slot = ((k.to_u64! &* PAIR_DICT_FIB_MULT) >> shift).to_i32
+                loop do
+                  g = gtbl[slot]
+                  if g >= 0
+                    if ktbl[slot] == k
+                      gids_ptr[r] = g
+                      break
+                    end
+                    slot = (slot + 1) & mask
+                  else
+                    gid = @i64_count
+                    if max_g && (gid.to_i64 + 1) > max_g
+                      raise CardinalityLimitError.new(gid.to_i64 + 1, max_g)
+                    end
+                    if gid >= ord_cap
+                      grow_i64_ordered!
+                      ord = @i64_ordered.not_nil!.as_ptr(Int64)
+                      ord_cap = @i64_ord_cap
+                    end
+                    ktbl[slot] = k
+                    gtbl[slot] = gid
+                    ord[gid] = k
+                    @i64_count = gid + 1
+                    gids_ptr[r] = gid
+                    if @i64_count >= grow_at
+                      grow_i64_table!
+                      ktbl = @i64_keys.not_nil!.as_ptr(Int64)
+                      gtbl = @i64_gids.not_nil!.as_ptr(Int32)
+                      shift = @i64_shift
+                      mask = @i64_mask
+                      grow_at = @i64_grow_at
+                    end
+                    break
+                  end
+                end
+              end
+              r += 1
+            end
+          else
+            r = 0
+            while r < row_count
+              k = vptr[r]
+              slot = ((k.to_u64! &* PAIR_DICT_FIB_MULT) >> shift).to_i32
+              loop do
+                g = gtbl[slot]
+                if g >= 0
+                  if ktbl[slot] == k
+                    gids_ptr[r] = g
+                    break
+                  end
+                  slot = (slot + 1) & mask
+                else
+                  gid = @i64_count
+                  if max_g && (gid.to_i64 + 1) > max_g
+                    raise CardinalityLimitError.new(gid.to_i64 + 1, max_g)
+                  end
+                  if gid >= ord_cap
+                    grow_i64_ordered!
+                    ord = @i64_ordered.not_nil!.as_ptr(Int64)
+                    ord_cap = @i64_ord_cap
+                  end
+                  ktbl[slot] = k
+                  gtbl[slot] = gid
+                  ord[gid] = k
+                  @i64_count = gid + 1
+                  gids_ptr[r] = gid
+                  if @i64_count >= grow_at
+                    grow_i64_table!
+                    ktbl = @i64_keys.not_nil!.as_ptr(Int64)
+                    gtbl = @i64_gids.not_nil!.as_ptr(Int32)
+                    shift = @i64_shift
+                    mask = @i64_mask
+                    grow_at = @i64_grow_at
+                  end
+                  break
+                end
+              end
+              r += 1
+            end
+          end
+        end
+
         private def emit_final : Nil
-          total_groups = if tbl = @table
+          total_groups = if @use_i64_table
+                           @i64_count
+                         elsif tbl = @table
                            tbl.group_count
                          else
                            1 # Global aggregate always emits 1 row even on empty input
@@ -2063,7 +2349,28 @@ module Querious
           if total_groups > 0
             cols = [] of Columnar::ColumnArray
             begin
-              if tbl = @table
+              if @use_i64_table
+                out_buf = Columnar::AlignedBuffer.allocate(total_groups.to_i64 * sizeof(Int64), pool: @pool, zero: false)
+                begin
+                  Columnar::AlignedLibC.memcpy(out_buf.data_ptr.as(Void*), @i64_ordered.not_nil!.data_ptr.as(Void*), (total_groups.to_i64 * sizeof(Int64)).to_u64)
+                  validity = if @i64_null_gid >= 0
+                               vb = Columnar::ValidityBitmapBuilder.new(total_groups, pool: @pool)
+                               begin
+                                 total_groups.times { |g| vb.append(g != @i64_null_gid) }
+                                 vb.finish
+                               rescue ex
+                                 vb.release
+                                 raise ex
+                               end
+                             else
+                               nil
+                             end
+                  cols << Columnar::Int64Array.new(out_buf, total_groups, validity, @group_types[0])
+                rescue ex
+                  out_buf.release
+                  raise ex
+                end
+              elsif tbl = @table
                 cols.concat(HashAggregateExec.decode_group_keys(tbl, @group_types, @pool))
               end
               @accumulators.each do |acc|
@@ -2088,6 +2395,16 @@ module Querious
         private def release_state : Nil
           @table.try(&.release)
           @table = nil
+          @i64_keys.try(&.release)
+          @i64_keys = nil
+          @i64_gids.try(&.release)
+          @i64_gids = nil
+          @i64_ordered.try(&.release)
+          @i64_ordered = nil
+          @i64_cap = 0
+          @i64_ord_cap = 0
+          @i64_count = 0
+          @i64_null_gid = -1
           @accumulators.each(&.release)
           @accumulators.clear
           @group_ids_buf.try(&.release)
