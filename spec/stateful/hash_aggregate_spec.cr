@@ -3,24 +3,24 @@ require "../spec_helper"
 include Querious::DSL
 
 private def make_sales_batch(
-  schema : Querious::Columnar::Schema,
-  pool : Querious::Columnar::MemoryPool,
+  schema : Arrow::Schema,
+  pool : Arrow::MemoryPool,
   ts : Array(Int64),
   regions : Array(String?),
   amounts : Array(Float64?),
-) : Querious::Columnar::RecordBatch
-  Querious::Columnar::RecordBatch.new(schema, [
-    Querious::Columnar::Int64Array.from_values(ts, pool: pool, data_type: Querious::Columnar::DataType.timestamp),
-    Querious::Columnar::Utf8ViewArray.from_nullable(regions, pool: pool),
-    Querious::Columnar::Float64Array.from_nullable(amounts, pool: pool),
-  ] of Querious::Columnar::ColumnArray)
+) : Arrow::RecordBatch
+  Arrow::RecordBatch.new(schema, [
+    Arrow::Int64Array.from_values(ts, pool: pool, data_type: Arrow::DataType.timestamp),
+    Arrow::Utf8ViewArray.from_nullable(regions, pool: pool),
+    Arrow::Float64Array.from_nullable(amounts, pool: pool),
+  ] of Arrow::ColumnArray)
 end
 
 describe Querious::Physical::HashAggregateExec do
-  sales_schema = Querious::Columnar::Schema.new([
-    Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp, nullable: false),
-    Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: true),
-    Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: true),
+  sales_schema = Arrow::Schema.new([
+    Arrow::Field.new("ts", Arrow::DataType.timestamp, nullable: false),
+    Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: true),
+    Arrow::Field.new("amount", Arrow::DataType.float64, nullable: true),
   ])
 
   it "computes bounded grouped aggregations across multiple batches with SQL null semantics" do
@@ -50,16 +50,16 @@ describe Querious::Physical::HashAggregateExec do
 
       rows = {} of String? => Hash(String, Int64 | Float64 | Nil)
       out.row_count.times do |i|
-        key = out["region"].as(Querious::Columnar::Utf8ViewArray)[i]
+        key = out["region"].as(Arrow::Utf8ViewArray)[i]
         rows[key] = {
-          "cnt_all"   => out["cnt_all"].as(Querious::Columnar::Int64Array)[i],
-          "cnt_val"   => out["cnt_val"].as(Querious::Columnar::Int64Array)[i],
-          "total"     => out["total"].as(Querious::Columnar::Float64Array)[i],
-          "avg_amt"   => out["avg_amt"].as(Querious::Columnar::Float64Array)[i],
-          "min_amt"   => out["min_amt"].as(Querious::Columnar::Float64Array)[i],
-          "max_amt"   => out["max_amt"].as(Querious::Columnar::Float64Array)[i],
-          "first_amt" => out["first_amt"].as(Querious::Columnar::Float64Array)[i],
-          "last_amt"  => out["last_amt"].as(Querious::Columnar::Float64Array)[i],
+          "cnt_all"   => out["cnt_all"].as(Arrow::Int64Array)[i],
+          "cnt_val"   => out["cnt_val"].as(Arrow::Int64Array)[i],
+          "total"     => out["total"].as(Arrow::Float64Array)[i],
+          "avg_amt"   => out["avg_amt"].as(Arrow::Float64Array)[i],
+          "min_amt"   => out["min_amt"].as(Arrow::Float64Array)[i],
+          "max_amt"   => out["max_amt"].as(Arrow::Float64Array)[i],
+          "first_amt" => out["first_amt"].as(Arrow::Float64Array)[i],
+          "last_amt"  => out["last_amt"].as(Arrow::Float64Array)[i],
         }
       end
 
@@ -85,7 +85,7 @@ describe Querious::Physical::HashAggregateExec do
   it "computes global 0-key aggregation on empty input (1 row: COUNT=0, SUM=NULL)" do
     with_checked_pool do |pool|
       session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-      tbl = session.register_batches("empty", sales_schema, [] of Querious::Columnar::RecordBatch)
+      tbl = session.register_batches("empty", sales_schema, [] of Arrow::RecordBatch)
 
       plan = session.table("empty").aggregate(
         group_by: [] of String,
@@ -94,8 +94,8 @@ describe Querious::Physical::HashAggregateExec do
 
       batches = session.collect(plan)
       batches.size.should eq(1)
-      batches[0]["cnt"].as(Querious::Columnar::Int64Array).to_a.should eq([0_i64])
-      batches[0]["total"].as(Querious::Columnar::Float64Array).to_a.should eq([nil])
+      batches[0]["cnt"].as(Arrow::Int64Array).to_a.should eq([0_i64])
+      batches[0]["total"].as(Arrow::Float64Array).to_a.should eq([nil])
 
       batches.each(&.release)
       tbl.release
@@ -134,12 +134,12 @@ describe Querious::Physical::HashAggregateExec do
 
       session.execute_stream(query).each_message do |msg|
         case msg
-        when Querious::Columnar::RecordBatch
-          ws = msg["window_start"].as(Querious::Columnar::Int64Array)
-          we = msg["window_end"].as(Querious::Columnar::Int64Array)
-          reg = msg["region"].as(Querious::Columnar::Utf8ViewArray)
-          rev = msg["rev"].as(Querious::Columnar::Float64Array)
-          cnt = msg["cnt"].as(Querious::Columnar::Int64Array)
+        when Arrow::RecordBatch
+          ws = msg["window_start"].as(Arrow::Int64Array)
+          we = msg["window_end"].as(Arrow::Int64Array)
+          reg = msg["region"].as(Arrow::Utf8ViewArray)
+          rev = msg["rev"].as(Arrow::Float64Array)
+          cnt = msg["cnt"].as(Arrow::Int64Array)
           msg.row_count.times do |i|
             emitted << {ws[i].not_nil!, we[i].not_nil!, reg[i], rev[i], cnt[i]}
           end
@@ -178,9 +178,9 @@ describe Querious::Physical::HashAggregateExec do
 
       windows = [] of {Int64, Int64, Float64?}
       session.collect(query).each do |batch|
-        ws = batch["window_start"].as(Querious::Columnar::Int64Array)
-        we = batch["window_end"].as(Querious::Columnar::Int64Array)
-        rev = batch["rev"].as(Querious::Columnar::Float64Array)
+        ws = batch["window_start"].as(Arrow::Int64Array)
+        we = batch["window_end"].as(Arrow::Int64Array)
+        rev = batch["rev"].as(Arrow::Float64Array)
         batch.row_count.times { |i| windows << {ws[i].not_nil!, we[i].not_nil!, rev[i]} }
         batch.release
       end
@@ -197,19 +197,19 @@ describe Querious::Physical::HashAggregateExec do
     with_checked_pool do |pool|
       disk = Querious::DiskManager.new
       begin
-        agg_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("grp", Querious::Columnar::DataType.int32, nullable: false),
-          Querious::Columnar::Field.new("val", Querious::Columnar::DataType.int64, nullable: false),
+        agg_schema = Arrow::Schema.new([
+          Arrow::Field.new("grp", Arrow::DataType.int32, nullable: false),
+          Arrow::Field.new("val", Arrow::DataType.int64, nullable: false),
         ])
 
         # 8 batches x 40 rows across 64 distinct groups -> exceeds 16 spill partitions & triggers multiple spills!
         batches = (0...8).map do |bi|
           grps = (0...40).map { |i| ((bi * 40 + i) % 64).to_i32 }
           vals = (0...40).map { |i| ((bi * 40 + i) + 1).to_i64 }
-          Querious::Columnar::RecordBatch.new(agg_schema, [
-            Querious::Columnar::Int32Array.from_values(grps, pool: pool),
-            Querious::Columnar::Int64Array.from_values(vals, pool: pool),
-          ] of Querious::Columnar::ColumnArray)
+          Arrow::RecordBatch.new(agg_schema, [
+            Arrow::Int32Array.from_values(grps, pool: pool),
+            Arrow::Int64Array.from_values(vals, pool: pool),
+          ] of Arrow::ColumnArray)
         end
 
         # Compute exact expected sums & counts per group
@@ -234,10 +234,10 @@ describe Querious::Physical::HashAggregateExec do
               got_sum = {} of Int32 => Int64
               got_cnt = {} of Int32 => Int64
               out1.each do |b|
-                gcol = b["grp"].as(Querious::Columnar::Int32Array)
-                scol = b["s"].as(Querious::Columnar::Int64Array)
-                ccol = b["c"].as(Querious::Columnar::Int64Array)
-                acol = b["a"].as(Querious::Columnar::Float64Array)
+                gcol = b["grp"].as(Arrow::Int32Array)
+                scol = b["s"].as(Arrow::Int64Array)
+                ccol = b["c"].as(Arrow::Int64Array)
+                acol = b["a"].as(Arrow::Float64Array)
                 b.row_count.times do |r|
                   k = gcol[r].not_nil!
                   got_sum[k] = scol[r].not_nil!
@@ -271,10 +271,10 @@ describe Querious::Physical::HashAggregateExec do
               got_sum = {} of Int32 => Int64
               got_cnt = {} of Int32 => Int64
               out4.each do |b|
-                gcol = b["grp"].as(Querious::Columnar::Int32Array)
-                scol = b["s"].as(Querious::Columnar::Int64Array)
-                ccol = b["c"].as(Querious::Columnar::Int64Array)
-                acol = b["a"].as(Querious::Columnar::Float64Array)
+                gcol = b["grp"].as(Arrow::Int32Array)
+                scol = b["s"].as(Arrow::Int64Array)
+                ccol = b["c"].as(Arrow::Int64Array)
+                acol = b["a"].as(Arrow::Float64Array)
                 b.row_count.times do |r|
                   k = gcol[r].not_nil!
                   got_sum[k] = scol[r].not_nil!
@@ -293,16 +293,16 @@ describe Querious::Physical::HashAggregateExec do
           end
 
           # 3. Direct Partial-only and Final-only operator spill verification
-          grp_expr = Querious::PhysicalColumn.new("grp", 0, Querious::Columnar::DataType.int32, false).as(Querious::PhysicalExpr)
-          val_expr = Querious::PhysicalColumn.new("val", 1, Querious::Columnar::DataType.int64, false).as(Querious::PhysicalExpr)
+          grp_expr = Querious::PhysicalColumn.new("grp", 0, Arrow::DataType.int32, false).as(Querious::PhysicalExpr)
+          val_expr = Querious::PhysicalColumn.new("val", 1, Arrow::DataType.int64, false).as(Querious::PhysicalExpr)
           partial_specs = [
             Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::Sum, val_expr, "s"),
             Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::CountAll, nil, "c"),
           ]
-          partial_schema = Querious::Columnar::Schema.new([
-            Querious::Columnar::Field.new("grp", Querious::Columnar::DataType.int32, nullable: false),
-            Querious::Columnar::Field.new("__state_0_0", Querious::Columnar::DataType.int64, nullable: true),
-            Querious::Columnar::Field.new("__state_1_0", Querious::Columnar::DataType.int64, nullable: false),
+          partial_schema = Arrow::Schema.new([
+            Arrow::Field.new("grp", Arrow::DataType.int32, nullable: false),
+            Arrow::Field.new("__state_0_0", Arrow::DataType.int64, nullable: true),
+            Arrow::Field.new("__state_1_0", Arrow::DataType.int64, nullable: false),
           ])
           src = Querious::Physical::MemorySourceExec.new(agg_schema, batches)
           partial_exec = Querious::Physical::HashAggregateExec.new(
@@ -317,13 +317,13 @@ describe Querious::Physical::HashAggregateExec do
 
             # Now feed partial_batches into a Final-mode HashAggregateExec with tight spill budget!
             final_specs = [
-              Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::Sum, nil, "s", arg_type: Querious::Columnar::DataType.int64, state_indices: [1]),
+              Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::Sum, nil, "s", arg_type: Arrow::DataType.int64, state_indices: [1]),
               Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::CountAll, nil, "c", state_indices: [2]),
             ]
-            final_schema = Querious::Columnar::Schema.new([
-              Querious::Columnar::Field.new("grp", Querious::Columnar::DataType.int32, nullable: false),
-              Querious::Columnar::Field.new("s", Querious::Columnar::DataType.int64, nullable: true),
-              Querious::Columnar::Field.new("c", Querious::Columnar::DataType.int64, nullable: false),
+            final_schema = Arrow::Schema.new([
+              Arrow::Field.new("grp", Arrow::DataType.int32, nullable: false),
+              Arrow::Field.new("s", Arrow::DataType.int64, nullable: true),
+              Arrow::Field.new("c", Arrow::DataType.int64, nullable: false),
             ])
             final_src = Querious::Physical::MemorySourceExec.new(partial_schema, partial_batches)
             final_exec = Querious::Physical::HashAggregateExec.new(
@@ -336,9 +336,9 @@ describe Querious::Physical::HashAggregateExec do
               got_sum = {} of Int32 => Int64
               got_cnt = {} of Int32 => Int64
               final_batches.each do |b|
-                gcol = b["grp"].as(Querious::Columnar::Int32Array)
-                scol = b["s"].as(Querious::Columnar::Int64Array)
-                ccol = b["c"].as(Querious::Columnar::Int64Array)
+                gcol = b["grp"].as(Arrow::Int32Array)
+                scol = b["s"].as(Arrow::Int64Array)
+                ccol = b["c"].as(Arrow::Int64Array)
                 b.row_count.times do |r|
                   k = gcol[r].not_nil!
                   got_sum[k] = scol[r].not_nil!
@@ -403,33 +403,33 @@ describe Querious::Physical::HashAggregateExec do
   it "leaks zero off-GC memory on HashAggregateExec error paths (initialize, Final take, and Changelog initialize)" do
     with_checked_pool do |pool|
       # 1. Final-mode take error mid-state-columns (AVG has 2 state columns: sum + count) on filtered batch
-      final_in_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("grp", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("s_sum", Querious::Columnar::DataType.float64, nullable: true),
-        Querious::Columnar::Field.new("s_cnt", Querious::Columnar::DataType.int64, nullable: false),
+      final_in_schema = Arrow::Schema.new([
+        Arrow::Field.new("grp", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("s_sum", Arrow::DataType.float64, nullable: true),
+        Arrow::Field.new("s_cnt", Arrow::DataType.int64, nullable: false),
       ])
-      sel = Querious::Columnar::SelectionVector.from_indices([0_u32, 1_u32, 2_u32, 3_u32], pool: pool)
-      filtered_batch = Querious::Columnar::RecordBatch.new(final_in_schema, [
-        Querious::Columnar::Int64Array.from_values([1_i64, 2_i64, 3_i64, 4_i64], pool: pool),
-        Querious::Columnar::Float64Array.from_values([10.0, 20.0, 30.0, 40.0], pool: pool),
-        Querious::Columnar::Int64Array.from_values([1_i64, 1_i64, 1_i64, 1_i64], pool: pool),
-      ] of Querious::Columnar::ColumnArray, 4, sel)
+      sel = Arrow::SelectionVector.from_indices([0_u32, 1_u32, 2_u32, 3_u32], pool: pool)
+      filtered_batch = Arrow::RecordBatch.new(final_in_schema, [
+        Arrow::Int64Array.from_values([1_i64, 2_i64, 3_i64, 4_i64], pool: pool),
+        Arrow::Float64Array.from_values([10.0, 20.0, 30.0, 40.0], pool: pool),
+        Arrow::Int64Array.from_values([1_i64, 1_i64, 1_i64, 1_i64], pool: pool),
+      ] of Arrow::ColumnArray, 4, sel)
 
       begin
         # Tight per-query pool fails during accumulator/take allocation and must release all prior allocations
-        tight_pool = Querious::Columnar::MemoryPool.new(limit_bytes: 2048_i64, max_cache_bytes: 0_i64)
+        tight_pool = Arrow::MemoryPool.new(limit_bytes: 2048_i64, max_cache_bytes: 0_i64)
         src = Querious::Physical::MemorySourceExec.new(final_in_schema, [filtered_batch])
-        grp_expr = Querious::PhysicalColumn.new("grp", 0, Querious::Columnar::DataType.int64, false).as(Querious::PhysicalExpr)
+        grp_expr = Querious::PhysicalColumn.new("grp", 0, Arrow::DataType.int64, false).as(Querious::PhysicalExpr)
         avg_spec = Querious::Physical::PhysicalAggregateSpec.new(
           Querious::AggregateFunc::Avg,
           nil,
           "a",
-          arg_type: Querious::Columnar::DataType.float64,
+          arg_type: Arrow::DataType.float64,
           state_indices: [1, 2],
         )
-        out_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("grp", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("a", Querious::Columnar::DataType.float64, nullable: true),
+        out_schema = Arrow::Schema.new([
+          Arrow::Field.new("grp", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("a", Arrow::DataType.float64, nullable: true),
         ])
         final_exec = Querious::Physical::HashAggregateExec.new(
           src, [grp_expr], [avg_spec], out_schema, nil, Querious::Physical::AggregateMode::Final
@@ -443,12 +443,12 @@ describe Querious::Physical::HashAggregateExec do
         # 2. ChangelogHashAggStream init error (unsupported retractable aggregate after FlatGroupTable alloc)
         bad_spec = Querious::Physical::PhysicalAggregateSpec.new(
           Querious::AggregateFunc::ApproxCountDistinct,
-          Querious::PhysicalColumn.new("s_cnt", 2, Querious::Columnar::DataType.int64, false).as(Querious::PhysicalExpr),
+          Querious::PhysicalColumn.new("s_cnt", 2, Arrow::DataType.int64, false).as(Querious::PhysicalExpr),
           "ndv"
         )
-        bad_out_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("grp", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("ndv", Querious::Columnar::DataType.int64, nullable: false),
+        bad_out_schema = Arrow::Schema.new([
+          Arrow::Field.new("grp", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("ndv", Arrow::DataType.int64, nullable: false),
         ])
         bad_changelog = Querious::Physical::HashAggregateExec.new(
           src, [grp_expr], [bad_spec], bad_out_schema, nil, Querious::Physical::AggregateMode::Single, Querious::EmitMode::Changes
@@ -464,10 +464,10 @@ describe Querious::Physical::HashAggregateExec do
 end
 
 private class FailingAfterNBatchesStream < Querious::RecordBatchStream
-  getter schema : Querious::Columnar::Schema
+  getter schema : Arrow::Schema
   @emitted = 0
 
-  def initialize(@schema, @pool : Querious::Columnar::MemoryPool, @ok_batches : Int32)
+  def initialize(@schema, @pool : Arrow::MemoryPool, @ok_batches : Int32)
   end
 
   def next_message : Querious::StreamMessage

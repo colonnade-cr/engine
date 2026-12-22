@@ -6,10 +6,10 @@ module Querious
     # Emits zero rows (or 1 empty-column row when `produce_one_row` is true),
     # followed by `Watermark::MAX` and `EndOfStream`.
     class EmptyExec < ExecutionPlan
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter? produce_one_row : Bool
 
-      def initialize(@schema : Columnar::Schema, @produce_one_row : Bool = false)
+      def initialize(@schema : Arrow::Schema, @produce_one_row : Bool = false)
       end
 
       def boundedness : Boundedness
@@ -37,10 +37,10 @@ module Querious
       end
 
       private class EmptyStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
         @state = 0
 
-        def initialize(@schema : Columnar::Schema)
+        def initialize(@schema : Arrow::Schema)
         end
 
         def next_message : StreamMessage
@@ -60,17 +60,17 @@ module Querious
       end
 
       private class SingleRowStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
         @state = 0
 
-        def initialize(@schema : Columnar::Schema)
+        def initialize(@schema : Arrow::Schema)
         end
 
         def next_message : StreamMessage
           case @state
           when 0
             @state = 1
-            Columnar::RecordBatch.new(@schema, [] of Columnar::ColumnArray, 1, nil)
+            Arrow::RecordBatch.new(@schema, [] of Arrow::ColumnArray, 1, nil)
           when 1
             @state = 2
             Watermark::MAX
@@ -88,9 +88,9 @@ module Querious
 
     # Emits a single 0-column row (used for `SELECT` without `FROM`).
     class SingleRowExec < ExecutionPlan
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
 
-      def initialize(@schema : Columnar::Schema = Columnar::Schema.new([] of Columnar::Field))
+      def initialize(@schema : Arrow::Schema = Arrow::Schema.new([] of Arrow::Field))
       end
 
       def boundedness : Boundedness
@@ -114,17 +114,17 @@ module Querious
       end
 
       private class SingleRowStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
         @state = 0
 
-        def initialize(@schema : Columnar::Schema)
+        def initialize(@schema : Arrow::Schema)
         end
 
         def next_message : StreamMessage
           case @state
           when 0
             @state = 1
-            Columnar::RecordBatch.new(@schema, [] of Columnar::ColumnArray, 1, nil)
+            Arrow::RecordBatch.new(@schema, [] of Arrow::ColumnArray, 1, nil)
           when 1
             @state = 2
             Watermark::MAX
@@ -144,18 +144,18 @@ module Querious
     # fetch limit, and optional multi-partition sharding (`partitions > 1`),
     # terminating each partition with `Watermark::MAX` and `EndOfStream`.
     class MemorySourceExec < ExecutionPlan
-      getter schema : Columnar::Schema
-      getter batches : Array(Columnar::RecordBatch)
+      getter schema : Arrow::Schema
+      getter batches : Array(Arrow::RecordBatch)
       getter projection : Array(Int32)?
       getter fetch : Int64?
       getter partitions : Int32
 
-      @full_schema : Columnar::Schema
+      @full_schema : Arrow::Schema
       @table_statistics : TableStatistics?
 
       def initialize(
-        full_schema : Columnar::Schema,
-        @batches : Array(Columnar::RecordBatch),
+        full_schema : Arrow::Schema,
+        @batches : Array(Arrow::RecordBatch),
         @projection : Array(Int32)? = nil,
         @fetch : Int64? = nil,
         partitions : Int32 = 1,
@@ -231,7 +231,7 @@ module Querious
         shard = if @partitions == 1
                   @batches
                 else
-                  list = [] of Columnar::RecordBatch
+                  list = [] of Arrow::RecordBatch
                   idx = partition
                   while idx < @batches.size
                     list << @batches[idx]
@@ -255,8 +255,8 @@ module Querious
       end
 
       private class MemoryStream < RecordBatchStream
-        getter schema : Columnar::Schema
-        @batches : Array(Columnar::RecordBatch)
+        getter schema : Arrow::Schema
+        @batches : Array(Arrow::RecordBatch)
         @projection : Array(Int32)?
         @fetch : Int64?
         @context : TaskContext
@@ -326,13 +326,13 @@ module Querious
     # Unbounded streaming source reading live `StreamMessage`s from a Crystal
     # `Channel(StreamMessage)` with zero-copy projection pushdown.
     class ChannelSourceExec < ExecutionPlan
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter channel : Channel(StreamMessage)
       getter projection : Array(Int32)?
       getter fetch : Int64?
 
       def initialize(
-        full_schema : Columnar::Schema,
+        full_schema : Arrow::Schema,
         @channel : Channel(StreamMessage),
         @projection : Array(Int32)? = nil,
         @fetch : Int64? = nil,
@@ -369,7 +369,7 @@ module Querious
       end
 
       private class ChannelInputStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
         @channel : Channel(StreamMessage)
         @projection : Array(Int32)?
         @fetch : Int64?
@@ -402,7 +402,7 @@ module Querious
           when EndOfStream
             @closed.set(true)
             msg
-          when Columnar::RecordBatch
+          when Arrow::RecordBatch
             batch = if proj = @projection
                       projected = msg.project(proj)
                       msg.release
@@ -443,7 +443,7 @@ module Querious
           @cancellation.cancel
           @channel.close
           while (queued = @channel.receive?)
-            queued.release if queued.is_a?(Columnar::RecordBatch)
+            queued.release if queued.is_a?(Arrow::RecordBatch)
           end
         end
       end

@@ -1,16 +1,16 @@
-require "querious-columnar"
-require "querious-columnar"
+require "querious-common"
+require "querious-common"
 require "./accumulator"
 
 module Querious
   # Stateful streaming accumulator supporting both insertions (`+1`) and
   # retractions (`-1`) for `EMIT CHANGES` continuous queries.
   abstract class RetractableAccumulator
-    abstract def output_type : Columnar::DataType
+    abstract def output_type : Arrow::DataType
 
     abstract def apply_batch(
-      values : Columnar::ColumnArray?,
-      ops : Columnar::Int8Array?,
+      values : Arrow::ColumnArray?,
+      ops : Arrow::Int8Array?,
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
@@ -19,12 +19,12 @@ module Querious
     abstract def value_for_group(gid : Int32) : ScalarValue
 
     # Materializes values for an explicit list of `ScalarValue`s (previous or new states).
-    def build_array(values : Array(ScalarValue), pool : Columnar::MemoryPool) : Columnar::ColumnArray
+    def build_array(values : Array(ScalarValue), pool : Arrow::MemoryPool) : Arrow::ColumnArray
       dt = output_type
       len = values.size
       case dt.kind
       when .int64?, .timestamp?, .duration?
-        b = Columnar::PrimitiveArrayBuilder(Int64).new(len, pool: pool, data_type: dt)
+        b = Arrow::PrimitiveArrayBuilder(Int64).new(len, pool: pool, data_type: dt)
         begin
           values.each { |sv| sv.null? ? b.append_null : b.append(sv.value.as(Int64)) }
           b.finish
@@ -33,7 +33,7 @@ module Querious
           raise ex
         end
       when .int32?
-        b = Columnar::PrimitiveArrayBuilder(Int32).new(len, pool: pool, data_type: dt)
+        b = Arrow::PrimitiveArrayBuilder(Int32).new(len, pool: pool, data_type: dt)
         begin
           values.each { |sv| sv.null? ? b.append_null : b.append(sv.value.as(Int32)) }
           b.finish
@@ -42,7 +42,7 @@ module Querious
           raise ex
         end
       when .float64?
-        b = Columnar::PrimitiveArrayBuilder(Float64).new(len, pool: pool, data_type: dt)
+        b = Arrow::PrimitiveArrayBuilder(Float64).new(len, pool: pool, data_type: dt)
         begin
           values.each { |sv| sv.null? ? b.append_null : b.append(sv.value.as(Float64)) }
           b.finish
@@ -51,7 +51,7 @@ module Querious
           raise ex
         end
       when .float32?
-        b = Columnar::PrimitiveArrayBuilder(Float32).new(len, pool: pool, data_type: dt)
+        b = Arrow::PrimitiveArrayBuilder(Float32).new(len, pool: pool, data_type: dt)
         begin
           values.each { |sv| sv.null? ? b.append_null : b.append(sv.value.as(Float32)) }
           b.finish
@@ -75,13 +75,13 @@ module Querious
     def initialize(@count_all : Bool)
     end
 
-    def output_type : Columnar::DataType
-      Columnar::DataType.int64
+    def output_type : Arrow::DataType
+      Arrow::DataType.int64
     end
 
     def apply_batch(
-      values : Columnar::ColumnArray?,
-      ops : Columnar::Int8Array?,
+      values : Arrow::ColumnArray?,
+      ops : Arrow::Int8Array?,
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
@@ -109,13 +109,13 @@ module Querious
     @sums = [] of Acc
     @counts = [] of Int64
 
-    def output_type : Columnar::DataType
-      Columnar::PrimitiveArray(Acc).default_data_type
+    def output_type : Arrow::DataType
+      Arrow::PrimitiveArray(Acc).default_data_type
     end
 
     def apply_batch(
-      values : Columnar::ColumnArray?,
-      ops : Columnar::Int8Array?,
+      values : Arrow::ColumnArray?,
+      ops : Arrow::Int8Array?,
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
@@ -125,7 +125,7 @@ module Querious
         @counts << 0_i64
       end
 
-      arr = values.not_nil!.as(Columnar::PrimitiveArray(Src))
+      arr = values.not_nil!.as(Arrow::PrimitiveArray(Src))
       v_ptr = arr.values_ptr
       valid = arr.validity
       ops_ptr = ops.try(&.values_ptr)
@@ -165,13 +165,13 @@ module Querious
     @sums = [] of Float64
     @counts = [] of Int64
 
-    def output_type : Columnar::DataType
-      Columnar::DataType.float64
+    def output_type : Arrow::DataType
+      Arrow::DataType.float64
     end
 
     def apply_batch(
-      values : Columnar::ColumnArray?,
-      ops : Columnar::Int8Array?,
+      values : Arrow::ColumnArray?,
+      ops : Arrow::Int8Array?,
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
@@ -181,7 +181,7 @@ module Querious
         @counts << 0_i64
       end
 
-      arr = values.not_nil!.as(Columnar::PrimitiveArray(Src))
+      arr = values.not_nil!.as(Arrow::PrimitiveArray(Src))
       v_ptr = arr.values_ptr
       valid = arr.validity
       ops_ptr = ops.try(&.values_ptr)
@@ -212,19 +212,19 @@ module Querious
   # so retracting the current extremum recovers the exact next `MIN` / `MAX`.
   class RetractableMinMaxAccumulator(T) < RetractableAccumulator
     @is_min : Bool
-    @data_type : Columnar::DataType
+    @data_type : Arrow::DataType
     @multisets = [] of Hash(T, Int32)
 
-    def initialize(@is_min : Bool, @data_type : Columnar::DataType = Columnar::PrimitiveArray(T).default_data_type)
+    def initialize(@is_min : Bool, @data_type : Arrow::DataType = Arrow::PrimitiveArray(T).default_data_type)
     end
 
-    def output_type : Columnar::DataType
+    def output_type : Arrow::DataType
       @data_type
     end
 
     def apply_batch(
-      values : Columnar::ColumnArray?,
-      ops : Columnar::Int8Array?,
+      values : Arrow::ColumnArray?,
+      ops : Arrow::Int8Array?,
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
@@ -233,7 +233,7 @@ module Querious
         @multisets << {} of T => Int32
       end
 
-      arr = values.not_nil!.as(Columnar::PrimitiveArray(T))
+      arr = values.not_nil!.as(Arrow::PrimitiveArray(T))
       v_ptr = arr.values_ptr
       valid = arr.validity
       ops_ptr = ops.try(&.values_ptr)
@@ -275,7 +275,7 @@ module Querious
   module RetractableAccumulatorFactory
     extend self
 
-    def create(func : AggregateFunc, arg_type : Columnar::DataType?) : RetractableAccumulator
+    def create(func : AggregateFunc, arg_type : Arrow::DataType?) : RetractableAccumulator
       case func
       when .count_all?
         RetractableCountAccumulator.new(true)

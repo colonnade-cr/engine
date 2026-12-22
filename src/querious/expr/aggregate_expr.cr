@@ -78,13 +78,13 @@ module Querious
       AggregateExpr.new(@func, new_expr, @quantile, @delimiter, new_second, new_filter, new_order, @udaf)
     end
 
-    def data_type(schema : Columnar::Schema) : Columnar::DataType
+    def data_type(schema : Arrow::Schema) : Arrow::DataType
       arg_dt = @expr.try(&.data_type(schema))
       second_dt = @second_expr.try(&.data_type(schema))
       AccumulatorFactory.output_type(@func, arg_dt, @udaf, second_dt)
     end
 
-    def nullable?(schema : Columnar::Schema) : Bool
+    def nullable?(schema : Arrow::Schema) : Bool
       if u = @udaf
         nulls = [] of Bool
         nulls << @expr.not_nil!.nullable?(schema) if @expr

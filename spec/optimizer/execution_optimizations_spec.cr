@@ -1,12 +1,12 @@
 require "../spec_helper"
 
 private class BatchCountingSourceExec < Querious::ExecutionPlan
-  getter schema : Querious::Columnar::Schema
+  getter schema : Arrow::Schema
 
-  @batches : Array(Querious::Columnar::RecordBatch)
+  @batches : Array(Arrow::RecordBatch)
   @pulled = [0]
 
-  def initialize(@schema : Querious::Columnar::Schema, @batches : Array(Querious::Columnar::RecordBatch))
+  def initialize(@schema : Arrow::Schema, @batches : Array(Arrow::RecordBatch))
   end
 
   def batches_pulled : Int32
@@ -34,8 +34,8 @@ private class BatchCountingSourceExec < Querious::ExecutionPlan
   end
 
   private class CountingStream < Querious::RecordBatchStream
-    getter schema : Querious::Columnar::Schema
-    @batches : Array(Querious::Columnar::RecordBatch)
+    getter schema : Arrow::Schema
+    @batches : Array(Arrow::RecordBatch)
     @pulled : Array(Int32)
     @idx = 0
     @closed = false
@@ -61,42 +61,42 @@ describe "Execution Optimizations" do
   describe "1. Dictionary-Preserving HashAggregateExec" do
     it "aggregates single-key DictionaryArray with nulls, selections, and multiple different dictionaries with zero leaks" do
       with_checked_pool do |pool|
-        dict_dt = Querious::Columnar::DataType.dictionary(
-          Querious::Columnar::DataType.int32,
-          Querious::Columnar::DataType.utf8_view
+        dict_dt = Arrow::DataType.dictionary(
+          Arrow::DataType.int32,
+          Arrow::DataType.utf8_view
         )
-        schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("svc", dict_dt, nullable: true),
-          Querious::Columnar::Field.new("latency", Querious::Columnar::DataType.int64, nullable: false),
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("svc", dict_dt, nullable: true),
+          Arrow::Field.new("latency", Arrow::DataType.int64, nullable: false),
         ])
 
         # Batch 1: dictionary = ["auth", "pay"], includes null at row 2 and a SelectionVector
-        b1_raw = Querious::Columnar::Utf8ViewArray.from_nullable(
+        b1_raw = Arrow::Utf8ViewArray.from_nullable(
           ["auth", "pay", nil, "auth", "pay", "auth"], pool: pool
         )
-        b1_dict = Querious::Columnar::DictionaryArray.encode(b1_raw, pool)
+        b1_dict = Arrow::DictionaryArray.encode(b1_raw, pool)
         b1_raw.release
-        b1_lat = Querious::Columnar::Int64Array.from_values([10_i64, 20_i64, 30_i64, 40_i64, 50_i64, 60_i64], pool: pool)
+        b1_lat = Arrow::Int64Array.from_values([10_i64, 20_i64, 30_i64, 40_i64, 50_i64, 60_i64], pool: pool)
         # Select rows [0 ("auth", 10), 2 (nil, 30), 3 ("auth", 40), 4 ("pay", 50)]
-        b1_sel = Querious::Columnar::SelectionVector.from_indices([0_u32, 2_u32, 3_u32, 4_u32], pool: pool)
-        batch1 = Querious::Columnar::RecordBatch.new(schema, [b1_dict, b1_lat] of Querious::Columnar::ColumnArray, 6, b1_sel)
+        b1_sel = Arrow::SelectionVector.from_indices([0_u32, 2_u32, 3_u32, 4_u32], pool: pool)
+        batch1 = Arrow::RecordBatch.new(schema, [b1_dict, b1_lat] of Arrow::ColumnArray, 6, b1_sel)
 
         # Batch 2: DIFFERENT dictionary order = ["cart", "pay", "auth"], includes null
-        b2_raw = Querious::Columnar::Utf8ViewArray.from_nullable(
+        b2_raw = Arrow::Utf8ViewArray.from_nullable(
           ["cart", "pay", "auth", nil, "cart"], pool: pool
         )
-        b2_dict = Querious::Columnar::DictionaryArray.encode(b2_raw, pool)
+        b2_dict = Arrow::DictionaryArray.encode(b2_raw, pool)
         b2_raw.release
-        b2_lat = Querious::Columnar::Int64Array.from_values([100_i64, 200_i64, 300_i64, 400_i64, 500_i64], pool: pool)
-        batch2 = Querious::Columnar::RecordBatch.new(schema, [b2_dict, b2_lat] of Querious::Columnar::ColumnArray)
+        b2_lat = Arrow::Int64Array.from_values([100_i64, 200_i64, 300_i64, 400_i64, 500_i64], pool: pool)
+        batch2 = Arrow::RecordBatch.new(schema, [b2_dict, b2_lat] of Arrow::ColumnArray)
 
         # Batch 3: shares Batch 2's dictionary via slice (same underlying dictionary buffer)
         batch3 = batch2.slice(0, 3)
 
-        out_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("svc", dict_dt, nullable: true),
-          Querious::Columnar::Field.new("cnt", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("total", Querious::Columnar::DataType.int64, nullable: true),
+        out_schema = Arrow::Schema.new([
+          Arrow::Field.new("svc", dict_dt, nullable: true),
+          Arrow::Field.new("cnt", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("total", Arrow::DataType.int64, nullable: true),
         ])
 
         src = Querious::Physical::MemorySourceExec.new(schema, [batch1, batch2, batch3])
@@ -107,7 +107,7 @@ describe "Execution Optimizations" do
             Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::CountAll, nil, "cnt"),
             Querious::Physical::PhysicalAggregateSpec.new(
               Querious::AggregateFunc::Sum,
-              Querious::PhysicalColumn.new("latency", 1, Querious::Columnar::DataType.int64, false),
+              Querious::PhysicalColumn.new("latency", 1, Arrow::DataType.int64, false),
               "total"
             ),
           ],
@@ -120,9 +120,9 @@ describe "Execution Optimizations" do
         begin
           results = {} of String? => {Int64, Int64}
           batches.each do |b|
-            svc_col = b[0].as(Querious::Columnar::DictionaryArray)
-            cnt_col = b[1].as(Querious::Columnar::Int64Array)
-            sum_col = b[2].as(Querious::Columnar::Int64Array)
+            svc_col = b[0].as(Arrow::DictionaryArray)
+            cnt_col = b[1].as(Arrow::Int64Array)
+            sum_col = b[2].as(Arrow::Int64Array)
             b.row_count.times do |r|
               key = svc_col.value_string_at?(r)
               results[key] = {cnt_col.raw_value(r), sum_col.raw_value(r)}
@@ -150,22 +150,22 @@ describe "Execution Optimizations" do
 
     it "aggregates DictionaryArray with primitive Int64 dictionary values" do
       with_checked_pool do |pool|
-        dict_dt = Querious::Columnar::DataType.dictionary(
-          Querious::Columnar::DataType.int32,
-          Querious::Columnar::DataType.int64
+        dict_dt = Arrow::DataType.dictionary(
+          Arrow::DataType.int32,
+          Arrow::DataType.int64
         )
-        schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("code", dict_dt, nullable: false),
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("code", dict_dt, nullable: false),
         ])
 
-        keys = Querious::Columnar::Int32Array.from_values([0, 1, 0, 2, 1, 0], pool: pool)
-        vals = Querious::Columnar::Int64Array.from_values([200_i64, 404_i64, 500_i64], pool: pool)
-        dict_col = Querious::Columnar::DictionaryArray.new(keys, vals, nil, dict_dt)
-        batch = Querious::Columnar::RecordBatch.new(schema, [dict_col] of Querious::Columnar::ColumnArray)
+        keys = Arrow::Int32Array.from_values([0, 1, 0, 2, 1, 0], pool: pool)
+        vals = Arrow::Int64Array.from_values([200_i64, 404_i64, 500_i64], pool: pool)
+        dict_col = Arrow::DictionaryArray.new(keys, vals, nil, dict_dt)
+        batch = Arrow::RecordBatch.new(schema, [dict_col] of Arrow::ColumnArray)
 
-        out_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("code", dict_dt, nullable: false),
-          Querious::Columnar::Field.new("cnt", Querious::Columnar::DataType.int64, nullable: false),
+        out_schema = Arrow::Schema.new([
+          Arrow::Field.new("code", dict_dt, nullable: false),
+          Arrow::Field.new("cnt", Arrow::DataType.int64, nullable: false),
         ])
 
         src = Querious::Physical::MemorySourceExec.new(schema, [batch])
@@ -181,9 +181,9 @@ describe "Execution Optimizations" do
         begin
           results = {} of Int64 => Int64
           batches.each do |b|
-            dcol = b[0].as(Querious::Columnar::DictionaryArray)
-            dvals = dcol.values.as(Querious::Columnar::Int64Array)
-            ccol = b[1].as(Querious::Columnar::Int64Array)
+            dcol = b[0].as(Arrow::DictionaryArray)
+            dvals = dcol.values.as(Arrow::Int64Array)
+            ccol = b[1].as(Arrow::Int64Array)
             b.row_count.times do |r|
               results[dvals.raw_value(dcol.key_at(r))] = ccol.raw_value(r)
             end
@@ -200,14 +200,14 @@ describe "Execution Optimizations" do
   describe "2. Early-Termination LIMIT Pushdown into FilterExec + SIMD memmem PhysicalLike" do
     it "pushes LIMIT into FilterExec (including through ProjectionExec) and stops upstream early" do
       with_checked_pool do |pool|
-        schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("body", Querious::Columnar::DataType.utf8_view, nullable: true),
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("body", Arrow::DataType.utf8_view, nullable: true),
         ])
 
         # Build 5 batches of 200 rows each where every 5th row contains "error" (40 matches/batch).
         # LIMIT 10 must pull ONLY 1 batch and short-circuit mid-batch!
-        batches_in = Array(Querious::Columnar::RecordBatch).new(5) do |bidx|
+        batches_in = Array(Arrow::RecordBatch).new(5) do |bidx|
           ids = Array(Int64).new(200) { |r| (bidx * 200 + r).to_i64 }
           bodies = Array(String?).new(200) do |r|
             if r % 17 == 0
@@ -218,28 +218,28 @@ describe "Execution Optimizations" do
               "request ok #{r}"
             end
           end
-          Querious::Columnar::RecordBatch.new(
+          Arrow::RecordBatch.new(
             schema,
             [
-              Querious::Columnar::Int64Array.from_values(ids, pool: pool),
-              Querious::Columnar::Utf8ViewArray.from_nullable(bodies, pool: pool),
-            ] of Querious::Columnar::ColumnArray
+              Arrow::Int64Array.from_values(ids, pool: pool),
+              Arrow::Utf8ViewArray.from_nullable(bodies, pool: pool),
+            ] of Arrow::ColumnArray
           )
         end
 
         begin
           src = BatchCountingSourceExec.new(schema, batches_in)
           pred = Querious::PhysicalLike.new(
-            Querious::PhysicalColumn.new("body", 1, Querious::Columnar::DataType.utf8_view, true),
+            Querious::PhysicalColumn.new("body", 1, Arrow::DataType.utf8_view, true),
             Querious::PhysicalLiteral.new(Querious::ScalarValue.from("%error%")),
             case_insensitive: false,
             negated: false,
           )
           filter = Querious::Physical::FilterExec.new(src, pred)
-          proj_schema = Querious::Columnar::Schema.new([schema[0]])
+          proj_schema = Arrow::Schema.new([schema[0]])
           proj = Querious::Physical::ProjectionExec.new(
             filter,
-            [Querious::PhysicalColumn.new("id", 0, Querious::Columnar::DataType.int64, false)] of Querious::PhysicalExpr,
+            [Querious::PhysicalColumn.new("id", 0, Arrow::DataType.int64, false)] of Querious::PhysicalExpr,
             proj_schema
           )
           limit = Querious::Physical::LimitExec.new(proj, 0_i64, 10_i64)
@@ -253,7 +253,7 @@ describe "Execution Optimizations" do
           begin
             ids_out = [] of Int64
             res_batches.each do |b|
-              col = b[0].as(Querious::Columnar::Int64Array)
+              col = b[0].as(Arrow::Int64Array)
               b.row_count.times { |r| ids_out << col.raw_value(r) }
             end
             # Row 0 is nil (0 % 17 == 0), so first 10 matching rows are 5, 10, 15, 20, 25, 30, 35, 40, 45, 50
@@ -271,21 +271,21 @@ describe "Execution Optimizations" do
 
     it "handles nulls, SelectionVector, NOT LIKE, ILIKE, starts_with, ends_with, and exact with zero leaks" do
       with_checked_pool do |pool|
-        schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("body", Querious::Columnar::DataType.utf8_view, nullable: true),
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("body", Arrow::DataType.utf8_view, nullable: true),
         ])
 
-        ids = Querious::Columnar::Int64Array.from_values([0_i64, 1_i64, 2_i64, 3_i64, 4_i64, 5_i64, 6_i64, 7_i64], pool: pool)
-        bodies = Querious::Columnar::Utf8ViewArray.from_nullable(
+        ids = Arrow::Int64Array.from_values([0_i64, 1_i64, 2_i64, 3_i64, 4_i64, 5_i64, 6_i64, 7_i64], pool: pool)
+        bodies = Arrow::Utf8ViewArray.from_nullable(
           [nil, "ERROR: boom", "ok", "minor error here", "error", "all good", "ERR_END", nil], pool: pool
         )
         # Apply a SelectionVector excluding row 2 ("ok") and row 6 ("ERR_END")
-        sel = Querious::Columnar::SelectionVector.from_indices([0_u32, 1_u32, 3_u32, 4_u32, 5_u32, 7_u32], pool: pool)
-        batch = Querious::Columnar::RecordBatch.new(schema, [ids, bodies] of Querious::Columnar::ColumnArray, 8, sel)
+        sel = Arrow::SelectionVector.from_indices([0_u32, 1_u32, 3_u32, 4_u32, 5_u32, 7_u32], pool: pool)
+        batch = Arrow::RecordBatch.new(schema, [ids, bodies] of Arrow::ColumnArray, 8, sel)
 
         begin
-          col_expr = Querious::PhysicalColumn.new("body", 1, Querious::Columnar::DataType.utf8_view, true)
+          col_expr = Querious::PhysicalColumn.new("body", 1, Arrow::DataType.utf8_view, true)
           env = Querious::RuntimeEnv.new(memory_pool: pool)
 
           run_like = ->(pattern : String, ci : Bool, neg : Bool, limit_n : Int64) do
@@ -301,7 +301,7 @@ describe "Execution Optimizations" do
             res = [] of Int64
             begin
               res_batches.each do |b|
-                c = b[0].as(Querious::Columnar::Int64Array)
+                c = b[0].as(Arrow::Int64Array)
                 if bsel = b.selection
                   bsel.length.times { |k| res << c.raw_value(bsel[k].to_i32) }
                 else
@@ -337,39 +337,39 @@ describe "Execution Optimizations" do
   describe "3. Dense / Small-Key Int64 Direct-Indexed HashJoinExec" do
     it "handles 1-to-1, 1-to-many duplicates, out-of-range keys, nulls across Inner/Left/Right/Full/LeftSemi/LeftAnti with zero leaks" do
       with_checked_pool do |pool|
-        l_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: true),
-          Querious::Columnar::Field.new("lv", Querious::Columnar::DataType.int64, nullable: false),
+        l_schema = Arrow::Schema.new([
+          Arrow::Field.new("k", Arrow::DataType.int64, nullable: true),
+          Arrow::Field.new("lv", Arrow::DataType.int64, nullable: false),
         ])
-        r_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: true),
-          Querious::Columnar::Field.new("rv", Querious::Columnar::DataType.int64, nullable: false),
+        r_schema = Arrow::Schema.new([
+          Arrow::Field.new("k", Arrow::DataType.int64, nullable: true),
+          Arrow::Field.new("rv", Arrow::DataType.int64, nullable: false),
         ])
 
         # Probe keys include negative, in-range, out-of-range (below min, above max, Int64::MIN/MAX), and nil
-        l_batch = Querious::Columnar::RecordBatch.new(
+        l_batch = Arrow::RecordBatch.new(
           l_schema,
           [
-            Querious::Columnar::Int64Array.from_nullable(
+            Arrow::Int64Array.from_nullable(
               [-100_i64, -5_i64, 0_i64, 10_i64, nil, 50_i64, Int64::MIN, Int64::MAX], pool: pool
             ),
-            Querious::Columnar::Int64Array.from_values(
+            Arrow::Int64Array.from_values(
               [1_i64, 2_i64, 3_i64, 4_i64, 5_i64, 6_i64, 7_i64, 8_i64], pool: pool
             ),
-          ] of Querious::Columnar::ColumnArray
+          ] of Arrow::ColumnArray
         )
 
         # Build keys span [-5, 20] (dense span = 25 <= 65_536) with duplicate key 0, unmatched key 20, and nil
-        r_batch = Querious::Columnar::RecordBatch.new(
+        r_batch = Arrow::RecordBatch.new(
           r_schema,
           [
-            Querious::Columnar::Int64Array.from_nullable(
+            Arrow::Int64Array.from_nullable(
               [-5_i64, 0_i64, 0_i64, 20_i64, nil], pool: pool
             ),
-            Querious::Columnar::Int64Array.from_values(
+            Arrow::Int64Array.from_values(
               [100_i64, 200_i64, 201_i64, 300_i64, 400_i64], pool: pool
             ),
-          ] of Querious::Columnar::ColumnArray
+          ] of Arrow::ColumnArray
         )
 
         env = Querious::RuntimeEnv.new(memory_pool: pool)
@@ -385,8 +385,8 @@ describe "Execution Optimizations" do
           begin
             pairs = [] of {Int64, Int64}
             inner_rows.each do |b|
-              c0 = b[0].as(Querious::Columnar::Int64Array)
-              c1 = b[1].as(Querious::Columnar::Int64Array)
+              c0 = b[0].as(Arrow::Int64Array)
+              c1 = b[1].as(Arrow::Int64Array)
               b.row_count.times { |r| pairs << {c0.raw_value(r), c1.raw_value(r)} }
             end
             pairs.should eq([{2_i64, 100_i64}, {3_i64, 200_i64}, {3_i64, 201_i64}])
@@ -401,8 +401,8 @@ describe "Execution Optimizations" do
           begin
             pairs = [] of {Int64, Int64?}
             left_rows.each do |b|
-              c0 = b[0].as(Querious::Columnar::Int64Array)
-              c1 = b[1].as(Querious::Columnar::Int64Array)
+              c0 = b[0].as(Arrow::Int64Array)
+              c1 = b[1].as(Arrow::Int64Array)
               b.row_count.times { |r| pairs << {c0.raw_value(r), c1[r]} }
             end
             pairs.should eq([
@@ -427,8 +427,8 @@ describe "Execution Optimizations" do
           begin
             pairs = [] of {Int64?, Int64?}
             full_rows.each do |b|
-              c0 = b[0].as(Querious::Columnar::Int64Array)
-              c1 = b[1].as(Querious::Columnar::Int64Array)
+              c0 = b[0].as(Arrow::Int64Array)
+              c1 = b[1].as(Arrow::Int64Array)
               b.row_count.times { |r| pairs << {c0[r], c1[r]} }
             end
             pairs.size.should eq(11)
@@ -453,7 +453,7 @@ describe "Execution Optimizations" do
           begin
             lvs = [] of Int64
             semi_batches.each do |b|
-              c = b[1].as(Querious::Columnar::Int64Array)
+              c = b[1].as(Arrow::Int64Array)
               b.row_count.times { |r| lvs << c.raw_value(r) }
             end
             # Key 0 has duplicates on build side, but LeftSemi must emit lv=3 only ONCE
@@ -474,7 +474,7 @@ describe "Execution Optimizations" do
           begin
             lvs = [] of Int64
             anti_batches.each do |b|
-              c = b[1].as(Querious::Columnar::Int64Array)
+              c = b[1].as(Arrow::Int64Array)
               b.row_count.times { |r| lvs << c.raw_value(r) }
             end
             lvs.should eq([1_i64, 4_i64, 5_i64, 6_i64, 7_i64, 8_i64])
@@ -490,28 +490,28 @@ describe "Execution Optimizations" do
 
     it "handles 1-to-1 unique dense Int64 inner join with zero leaks (fast SelectionVector path)" do
       with_checked_pool do |pool|
-        l_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("lv", Querious::Columnar::DataType.int64, nullable: false),
+        l_schema = Arrow::Schema.new([
+          Arrow::Field.new("k", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("lv", Arrow::DataType.int64, nullable: false),
         ])
-        r_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("rv", Querious::Columnar::DataType.utf8_view, nullable: false),
+        r_schema = Arrow::Schema.new([
+          Arrow::Field.new("k", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("rv", Arrow::DataType.utf8_view, nullable: false),
         ])
 
-        l_batch = Querious::Columnar::RecordBatch.new(
+        l_batch = Arrow::RecordBatch.new(
           l_schema,
           [
-            Querious::Columnar::Int64Array.from_values([1000_i64, 1002_i64, 1005_i64, 99999_i64], pool: pool),
-            Querious::Columnar::Int64Array.from_values([10_i64, 20_i64, 30_i64, 40_i64], pool: pool),
-          ] of Querious::Columnar::ColumnArray
+            Arrow::Int64Array.from_values([1000_i64, 1002_i64, 1005_i64, 99999_i64], pool: pool),
+            Arrow::Int64Array.from_values([10_i64, 20_i64, 30_i64, 40_i64], pool: pool),
+          ] of Arrow::ColumnArray
         )
-        r_batch = Querious::Columnar::RecordBatch.new(
+        r_batch = Arrow::RecordBatch.new(
           r_schema,
           [
-            Querious::Columnar::Int64Array.from_values([1000_i64, 1001_i64, 1002_i64, 1005_i64], pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(["a", "b", "c", "d"], pool: pool),
-          ] of Querious::Columnar::ColumnArray
+            Arrow::Int64Array.from_values([1000_i64, 1001_i64, 1002_i64, 1005_i64], pool: pool),
+            Arrow::Utf8ViewArray.from_values(["a", "b", "c", "d"], pool: pool),
+          ] of Arrow::ColumnArray
         )
 
         env = Querious::RuntimeEnv.new(memory_pool: pool)
@@ -525,8 +525,8 @@ describe "Execution Optimizations" do
           begin
             rows_out = [] of {Int64, String}
             batches.each do |b|
-              c0 = b[0].as(Querious::Columnar::Int64Array)
-              c1 = b[1].as(Querious::Columnar::Utf8ViewArray)
+              c0 = b[0].as(Arrow::Int64Array)
+              c1 = b[1].as(Arrow::Utf8ViewArray)
               b.row_count.times { |r| rows_out << {c0.raw_value(r), String.new(c1.raw_bytes(r))} }
             end
             rows_out.should eq([{10_i64, "a"}, {20_i64, "c"}, {30_i64, "d"}])
@@ -544,23 +544,23 @@ describe "Execution Optimizations" do
   describe "4. Parameterized / Literal-Normalized SQL Plan Cache" do
     it "hits tier-2 param cache for varying trace_id literals with zero stale-literal leakage" do
       with_checked_pool do |pool|
-        schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("trace_id", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("span_id", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("duration_ms", Querious::Columnar::DataType.int64, nullable: false),
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("trace_id", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("span_id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("duration_ms", Arrow::DataType.int64, nullable: false),
         ])
 
         tids = ["0000000000000001", "0000000000000002", "0000000000000003", "0000000000000002", "0000000000000004"]
         sids = [101_i64, 102_i64, 103_i64, 104_i64, 105_i64]
         durs = [10_i64, 50_i64, 200_i64, 120_i64, 5_i64]
 
-        batch = Querious::Columnar::RecordBatch.new(
+        batch = Arrow::RecordBatch.new(
           schema,
           [
-            Querious::Columnar::Utf8ViewArray.from_values(tids, pool: pool),
-            Querious::Columnar::Int64Array.from_values(sids, pool: pool),
-            Querious::Columnar::Int64Array.from_values(durs, pool: pool),
-          ] of Querious::Columnar::ColumnArray
+            Arrow::Utf8ViewArray.from_values(tids, pool: pool),
+            Arrow::Int64Array.from_values(sids, pool: pool),
+            Arrow::Int64Array.from_values(durs, pool: pool),
+          ] of Arrow::ColumnArray
         )
 
         env = Querious::RuntimeEnv.new(memory_pool: pool)
@@ -573,7 +573,7 @@ describe "Execution Optimizations" do
             res = [] of Int64
             begin
               bs.each do |b|
-                c = b[1].as(Querious::Columnar::Int64Array)
+                c = b[1].as(Arrow::Int64Array)
                 if bsel = b.selection
                   bsel.length.times { |k| res << c.raw_value(bsel[k].to_i32) }
                 else
@@ -633,13 +633,13 @@ describe "Execution Optimizations" do
     it "joins sparse UInt32/UInt64/Int64/Int32 keys with duplicates, nulls, extremes across Inner/Left/Right/Full/LeftSemi/LeftAnti with zero leaks" do
       with_checked_pool do |pool|
         # Sparse UInt32 hashed resource_id keys (span >> 65_536 so DenseIntJoinIndex does not trigger, rows <= 256)
-        l_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("rid", Querious::Columnar::DataType.uint32, nullable: true),
-          Querious::Columnar::Field.new("lv", Querious::Columnar::DataType.int64, nullable: false),
+        l_schema = Arrow::Schema.new([
+          Arrow::Field.new("rid", Arrow::DataType.uint32, nullable: true),
+          Arrow::Field.new("lv", Arrow::DataType.int64, nullable: false),
         ])
-        r_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("rid", Querious::Columnar::DataType.uint32, nullable: true),
-          Querious::Columnar::Field.new("rv", Querious::Columnar::DataType.int64, nullable: false),
+        r_schema = Arrow::Schema.new([
+          Arrow::Field.new("rid", Arrow::DataType.uint32, nullable: true),
+          Arrow::Field.new("rv", Arrow::DataType.int64, nullable: false),
         ])
 
         k_a = 0x0000_0000_u32
@@ -648,29 +648,29 @@ describe "Execution Optimizations" do
         k_d = 0xFFFF_FFFF_u32
         k_miss = 0x5555_5555_u32
 
-        l_batch = Querious::Columnar::RecordBatch.new(
+        l_batch = Arrow::RecordBatch.new(
           l_schema,
           [
-            Querious::Columnar::UInt32Array.from_nullable(
+            Arrow::UInt32Array.from_nullable(
               [k_a, k_b, k_miss, nil, k_d, k_b], pool: pool
             ),
-            Querious::Columnar::Int64Array.from_values(
+            Arrow::Int64Array.from_values(
               [1_i64, 2_i64, 3_i64, 4_i64, 5_i64, 6_i64], pool: pool
             ),
-          ] of Querious::Columnar::ColumnArray
+          ] of Arrow::ColumnArray
         )
 
         # Duplicate key k_b (rows 1 & 2), unmatched key k_c, null key
-        r_batch = Querious::Columnar::RecordBatch.new(
+        r_batch = Arrow::RecordBatch.new(
           r_schema,
           [
-            Querious::Columnar::UInt32Array.from_nullable(
+            Arrow::UInt32Array.from_nullable(
               [k_a, k_b, k_b, k_c, k_d, nil], pool: pool
             ),
-            Querious::Columnar::Int64Array.from_values(
+            Arrow::Int64Array.from_values(
               [10_i64, 20_i64, 21_i64, 30_i64, 40_i64, 50_i64], pool: pool
             ),
-          ] of Querious::Columnar::ColumnArray
+          ] of Arrow::ColumnArray
         )
 
         env = Querious::RuntimeEnv.new(memory_pool: pool)
@@ -686,8 +686,8 @@ describe "Execution Optimizations" do
           begin
             pairs = [] of {Int64, Int64}
             inner_bs.each do |b|
-              c0 = b[0].as(Querious::Columnar::Int64Array)
-              c1 = b[1].as(Querious::Columnar::Int64Array)
+              c0 = b[0].as(Arrow::Int64Array)
+              c1 = b[1].as(Arrow::Int64Array)
               b.row_count.times { |r| pairs << {c0.raw_value(r), c1.raw_value(r)} }
             end
             pairs.should eq([
@@ -709,8 +709,8 @@ describe "Execution Optimizations" do
           begin
             pairs = [] of {Int64, Int64?}
             left_bs.each do |b|
-              c0 = b[0].as(Querious::Columnar::Int64Array)
-              c1 = b[1].as(Querious::Columnar::Int64Array)
+              c0 = b[0].as(Arrow::Int64Array)
+              c1 = b[1].as(Arrow::Int64Array)
               b.row_count.times { |r| pairs << {c0.raw_value(r), c1[r]} }
             end
             pairs.should eq([
@@ -740,7 +740,7 @@ describe "Execution Optimizations" do
           begin
             lvs = [] of Int64
             semi_bs.each do |b|
-              c = b[1].as(Querious::Columnar::Int64Array)
+              c = b[1].as(Arrow::Int64Array)
               b.row_count.times { |r| lvs << c.raw_value(r) }
             end
             lvs.should eq([1_i64, 2_i64, 5_i64, 6_i64])
@@ -760,7 +760,7 @@ describe "Execution Optimizations" do
           begin
             lvs = [] of Int64
             anti_bs.each do |b|
-              c = b[1].as(Querious::Columnar::Int64Array)
+              c = b[1].as(Arrow::Int64Array)
               b.row_count.times { |r| lvs << c.raw_value(r) }
             end
             lvs.should eq([3_i64, 4_i64])
@@ -776,40 +776,40 @@ describe "Execution Optimizations" do
 
     it "handles unique sparse UInt64 and Int64 keys on fast SelectionVector path and multi-partition SharedBuildCoordinator with zero leaks" do
       with_checked_pool do |pool|
-        p_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("mid", Querious::Columnar::DataType.uint64, nullable: false),
-          Querious::Columnar::Field.new("val", Querious::Columnar::DataType.int64, nullable: false),
+        p_schema = Arrow::Schema.new([
+          Arrow::Field.new("mid", Arrow::DataType.uint64, nullable: false),
+          Arrow::Field.new("val", Arrow::DataType.int64, nullable: false),
         ])
-        b_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("mid", Querious::Columnar::DataType.uint64, nullable: false),
-          Querious::Columnar::Field.new("name", Querious::Columnar::DataType.utf8_view, nullable: false),
+        b_schema = Arrow::Schema.new([
+          Arrow::Field.new("mid", Arrow::DataType.uint64, nullable: false),
+          Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: false),
         ])
 
         build_keys = Array(UInt64).new(64) { |i| (i.to_u64 &* 0x9E37_79B9_7F4A_7C15_u64) ^ 0xDEAD_BEEF_u64 }
         build_names = Array(String).new(64) { |i| "metric_name_long_prefix_#{i}" }
-        b_batch = Querious::Columnar::RecordBatch.new(
+        b_batch = Arrow::RecordBatch.new(
           b_schema,
           [
-            Querious::Columnar::UInt64Array.from_values(build_keys, pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(build_names, pool: pool),
-          ] of Querious::Columnar::ColumnArray
+            Arrow::UInt64Array.from_values(build_keys, pool: pool),
+            Arrow::Utf8ViewArray.from_values(build_names, pool: pool),
+          ] of Arrow::ColumnArray
         )
 
         # 4 probe batches (for multi-partition execution)
-        p_batches = Array(Querious::Columnar::RecordBatch).new(4) do |part|
+        p_batches = Array(Arrow::RecordBatch).new(4) do |part|
           mids = Array(UInt64).new(100) { |r| r % 5 == 0 ? 0x1111_2222_3333_4444_u64 : build_keys[(part * 13 + r) % 64] }
           vals = Array(Int64).new(100) { |r| (part * 100 + r).to_i64 }
-          Querious::Columnar::RecordBatch.new(
+          Arrow::RecordBatch.new(
             p_schema,
             [
-              Querious::Columnar::UInt64Array.from_values(mids, pool: pool),
-              Querious::Columnar::Int64Array.from_values(vals, pool: pool),
-            ] of Querious::Columnar::ColumnArray
+              Arrow::UInt64Array.from_values(mids, pool: pool),
+              Arrow::Int64Array.from_values(vals, pool: pool),
+            ] of Arrow::ColumnArray
           )
         end
 
         begin
-          out_schema = Querious::Columnar::Schema.new(p_schema.fields + b_schema.fields)
+          out_schema = Arrow::Schema.new(p_schema.fields + b_schema.fields)
           p_src = Querious::Physical::MemorySourceExec.new(p_schema, p_batches, partitions: 4)
           b_src = Querious::Physical::MemorySourceExec.new(b_schema, [b_batch])
           join = Querious::Physical::HashJoinExec.new(p_src, b_src, [0], [0], Querious::JoinType::Inner, out_schema)
@@ -821,8 +821,8 @@ describe "Execution Optimizations" do
             matched = 0
             res.each do |b|
               matched += b.row_count
-              m_col = b[0].as(Querious::Columnar::UInt64Array)
-              bm_col = b[2].as(Querious::Columnar::UInt64Array)
+              m_col = b[0].as(Arrow::UInt64Array)
+              bm_col = b[2].as(Arrow::UInt64Array)
               b.row_count.times { |r| m_col.raw_value(r).should eq(bm_col.raw_value(r)) }
             end
             # 80 of 100 rows match per partition * 4 partitions = 320
@@ -841,45 +841,45 @@ describe "Execution Optimizations" do
   describe "6. PushDictionaryPreservation + Zero-Copy HashJoinExec Dict + 2-Key Dict HashAggregateExec" do
     it "pushes preserve_dictionary through ProjectionExec/FilterExec into HashJoinExec and emits zero-copy DictionaryArray on build side" do
       with_checked_pool do |pool|
-        l_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("resource_id", Querious::Columnar::DataType.uint32, nullable: false),
-          Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("latency", Querious::Columnar::DataType.int64, nullable: false),
+        l_schema = Arrow::Schema.new([
+          Arrow::Field.new("resource_id", Arrow::DataType.uint32, nullable: false),
+          Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("latency", Arrow::DataType.int64, nullable: false),
         ])
-        r_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("id", Querious::Columnar::DataType.uint32, nullable: false),
-          Querious::Columnar::Field.new("service_name", Querious::Columnar::DataType.utf8_view, nullable: true),
-          Querious::Columnar::Field.new("env", Querious::Columnar::DataType.utf8_view, nullable: true),
+        r_schema = Arrow::Schema.new([
+          Arrow::Field.new("id", Arrow::DataType.uint32, nullable: false),
+          Arrow::Field.new("service_name", Arrow::DataType.utf8_view, nullable: true),
+          Arrow::Field.new("env", Arrow::DataType.utf8_view, nullable: true),
         ])
 
         # 8 resource rows (including one nullable service_name and one nullable env)
         r_ids = Array(UInt32).new(8) { |i| (i.to_u32 &* 0x1000_0003_u32) &+ 100_u32 }
         r_svcs = ["auth-service-prod", "payments-api-core", "checkout-worker-v2", "auth-service-prod", nil, "search-indexer-v1", "payments-api-core", "edge-gateway-long"]
         r_envs = ["prod", "prod", "staging", "staging", "prod", nil, "dev", "prod"]
-        r_batch = Querious::Columnar::RecordBatch.new(
+        r_batch = Arrow::RecordBatch.new(
           r_schema,
           [
-            Querious::Columnar::UInt32Array.from_values(r_ids, pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_nullable(r_svcs, pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_nullable(r_envs, pool: pool),
-          ] of Querious::Columnar::ColumnArray
+            Arrow::UInt32Array.from_values(r_ids, pool: pool),
+            Arrow::Utf8ViewArray.from_nullable(r_svcs, pool: pool),
+            Arrow::Utf8ViewArray.from_nullable(r_envs, pool: pool),
+          ] of Arrow::ColumnArray
         )
 
         # 400 log rows (>= 8 * 4 = 32 -> triggers zero-copy DictionaryArray build-side emission!)
         l_rids = Array(UInt32).new(400) { |i| r_ids[i % 8] }
         l_ts = Array(Int64).new(400) { |i| (1000 + i).to_i64 }
         l_lat = Array(Int64).new(400) { |i| ((i % 10) + 1).to_i64 }
-        l_batch = Querious::Columnar::RecordBatch.new(
+        l_batch = Arrow::RecordBatch.new(
           l_schema,
           [
-            Querious::Columnar::UInt32Array.from_values(l_rids, pool: pool),
-            Querious::Columnar::Int64Array.from_values(l_ts, pool: pool),
-            Querious::Columnar::Int64Array.from_values(l_lat, pool: pool),
-          ] of Querious::Columnar::ColumnArray
+            Arrow::UInt32Array.from_values(l_rids, pool: pool),
+            Arrow::Int64Array.from_values(l_ts, pool: pool),
+            Arrow::Int64Array.from_values(l_lat, pool: pool),
+          ] of Arrow::ColumnArray
         )
 
         begin
-          join_schema = Querious::Columnar::Schema.new(l_schema.fields + r_schema.fields)
+          join_schema = Arrow::Schema.new(l_schema.fields + r_schema.fields)
           join_plain = Querious::Physical::HashJoinExec.new(
             Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
             Querious::Physical::MemorySourceExec.new(r_schema, [r_batch]),
@@ -898,11 +898,11 @@ describe "Execution Optimizations" do
           begin
             j_batches.size.should eq(1)
             jb = j_batches[0]
-            jb[4].should be_a(Querious::Columnar::DictionaryArray)
-            jb[5].should be_a(Querious::Columnar::DictionaryArray)
+            jb[4].should be_a(Arrow::DictionaryArray)
+            jb[5].should be_a(Arrow::DictionaryArray)
             # Verify null validity on build-side DictionaryArray matches r_svcs/r_envs
-            d_svc = jb[4].as(Querious::Columnar::DictionaryArray)
-            d_env = jb[5].as(Querious::Columnar::DictionaryArray)
+            d_svc = jb[4].as(Arrow::DictionaryArray)
+            d_env = jb[5].as(Arrow::DictionaryArray)
             400.times do |i|
               d_svc.value_string_at?(i).should eq(r_svcs[i % 8])
               d_env.value_string_at?(i).should eq(r_envs[i % 8])
@@ -914,14 +914,14 @@ describe "Execution Optimizations" do
           # End-to-end optimizer pushdown through FilterExec(ts >= 1100) -> ProjectionExec -> HashJoinExec
           # into 2-key HashAggregateExec(GROUP BY service_name, env) with COUNT(*), COUNT(service_name), SUM(latency)
           filter_pred = Querious::PhysicalBinary.new(
-            Querious::PhysicalColumn.new("ts", 1, Querious::Columnar::DataType.int64, false),
+            Querious::PhysicalColumn.new("ts", 1, Arrow::DataType.int64, false),
             Querious::BinaryOp::Gte,
             Querious::PhysicalLiteral.new(Querious::ScalarValue.from(1100_i64)),
-            Querious::Columnar::DataType.boolean,
+            Arrow::DataType.boolean,
             false
           )
           filtered_join = Querious::Physical::FilterExec.new(join_plain, filter_pred)
-          proj_schema = Querious::Columnar::Schema.new([
+          proj_schema = Arrow::Schema.new([
             join_schema[4], # service_name
             join_schema[5], # env
             join_schema[2], # latency
@@ -929,35 +929,35 @@ describe "Execution Optimizations" do
           proj = Querious::Physical::ProjectionExec.new(
             filtered_join,
             [
-              Querious::PhysicalColumn.new("service_name", 4, Querious::Columnar::DataType.utf8_view, true),
-              Querious::PhysicalColumn.new("env", 5, Querious::Columnar::DataType.utf8_view, true),
-              Querious::PhysicalColumn.new("latency", 2, Querious::Columnar::DataType.int64, false),
+              Querious::PhysicalColumn.new("service_name", 4, Arrow::DataType.utf8_view, true),
+              Querious::PhysicalColumn.new("env", 5, Arrow::DataType.utf8_view, true),
+              Querious::PhysicalColumn.new("latency", 2, Arrow::DataType.int64, false),
             ] of Querious::PhysicalExpr,
             proj_schema
           )
-          agg_schema = Querious::Columnar::Schema.new([
-            Querious::Columnar::Field.new("service_name", Querious::Columnar::DataType.utf8_view, nullable: true),
-            Querious::Columnar::Field.new("env", Querious::Columnar::DataType.utf8_view, nullable: true),
-            Querious::Columnar::Field.new("cnt_all", Querious::Columnar::DataType.int64, nullable: false),
-            Querious::Columnar::Field.new("cnt_svc", Querious::Columnar::DataType.int64, nullable: false),
-            Querious::Columnar::Field.new("sum_lat", Querious::Columnar::DataType.int64, nullable: true),
+          agg_schema = Arrow::Schema.new([
+            Arrow::Field.new("service_name", Arrow::DataType.utf8_view, nullable: true),
+            Arrow::Field.new("env", Arrow::DataType.utf8_view, nullable: true),
+            Arrow::Field.new("cnt_all", Arrow::DataType.int64, nullable: false),
+            Arrow::Field.new("cnt_svc", Arrow::DataType.int64, nullable: false),
+            Arrow::Field.new("sum_lat", Arrow::DataType.int64, nullable: true),
           ])
           agg_unopt = Querious::Physical::HashAggregateExec.new(
             proj,
             [
-              Querious::PhysicalColumn.new("service_name", 0, Querious::Columnar::DataType.utf8_view, true),
-              Querious::PhysicalColumn.new("env", 1, Querious::Columnar::DataType.utf8_view, true),
+              Querious::PhysicalColumn.new("service_name", 0, Arrow::DataType.utf8_view, true),
+              Querious::PhysicalColumn.new("env", 1, Arrow::DataType.utf8_view, true),
             ] of Querious::PhysicalExpr,
             [
               Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::CountAll, nil, "cnt_all"),
               Querious::Physical::PhysicalAggregateSpec.new(
                 Querious::AggregateFunc::Count,
-                Querious::PhysicalColumn.new("service_name", 0, Querious::Columnar::DataType.utf8_view, true),
+                Querious::PhysicalColumn.new("service_name", 0, Arrow::DataType.utf8_view, true),
                 "cnt_svc"
               ),
               Querious::Physical::PhysicalAggregateSpec.new(
                 Querious::AggregateFunc::Sum,
-                Querious::PhysicalColumn.new("latency", 2, Querious::Columnar::DataType.int64, false),
+                Querious::PhysicalColumn.new("latency", 2, Arrow::DataType.int64, false),
                 "sum_lat"
               ),
             ],
@@ -973,13 +973,13 @@ describe "Execution Optimizations" do
             begin
               bs.each do |b|
                 # Output schema and actual columns MUST be Utf8ViewArray matching agg_schema!
-                b.schema[0].data_type.should eq(Querious::Columnar::DataType.utf8_view)
-                b.schema[1].data_type.should eq(Querious::Columnar::DataType.utf8_view)
-                c0 = b[0].as(Querious::Columnar::Utf8ViewArray)
-                c1 = b[1].as(Querious::Columnar::Utf8ViewArray)
-                c2 = b[2].as(Querious::Columnar::Int64Array)
-                c3 = b[3].as(Querious::Columnar::Int64Array)
-                c4 = b[4].as(Querious::Columnar::Int64Array)
+                b.schema[0].data_type.should eq(Arrow::DataType.utf8_view)
+                b.schema[1].data_type.should eq(Arrow::DataType.utf8_view)
+                c0 = b[0].as(Arrow::Utf8ViewArray)
+                c1 = b[1].as(Arrow::Utf8ViewArray)
+                c2 = b[2].as(Arrow::Int64Array)
+                c3 = b[3].as(Arrow::Int64Array)
+                c4 = b[4].as(Arrow::Int64Array)
                 b.row_count.times do |r|
                   out[{c0[r], c1[r]}] = {c2.raw_value(r), c3.raw_value(r), c4[r]}
                 end
@@ -996,17 +996,17 @@ describe "Execution Optimizations" do
           res_opt[{nil, "prod"}][1].should eq(0_i64) # COUNT(service_name) must be 0 for NULL service_name!
 
           # Verify safety: PushDictionaryPreservation does NOT push when an aggregate operates on string (MIN(service_name))
-          min_str_schema = Querious::Columnar::Schema.new([
-            Querious::Columnar::Field.new("env", Querious::Columnar::DataType.utf8_view, nullable: true),
-            Querious::Columnar::Field.new("min_svc", Querious::Columnar::DataType.utf8_view, nullable: true),
+          min_str_schema = Arrow::Schema.new([
+            Arrow::Field.new("env", Arrow::DataType.utf8_view, nullable: true),
+            Arrow::Field.new("min_svc", Arrow::DataType.utf8_view, nullable: true),
           ])
           agg_min_str = Querious::Physical::HashAggregateExec.new(
             proj,
-            [Querious::PhysicalColumn.new("env", 1, Querious::Columnar::DataType.utf8_view, true)] of Querious::PhysicalExpr,
+            [Querious::PhysicalColumn.new("env", 1, Arrow::DataType.utf8_view, true)] of Querious::PhysicalExpr,
             [
               Querious::Physical::PhysicalAggregateSpec.new(
                 Querious::AggregateFunc::Min,
-                Querious::PhysicalColumn.new("service_name", 0, Querious::Columnar::DataType.utf8_view, true),
+                Querious::PhysicalColumn.new("service_name", 0, Arrow::DataType.utf8_view, true),
                 "min_svc"
               ),
             ],
@@ -1023,45 +1023,45 @@ describe "Execution Optimizations" do
 
     it "aggregates 2-key mixed (DictionaryArray + Utf8ViewArray) and (DictionaryArray + Int64Array) with nulls and SelectionVector with zero leaks" do
       with_checked_pool do |pool|
-        dict_dt = Querious::Columnar::DataType.dictionary(
-          Querious::Columnar::DataType.int32,
-          Querious::Columnar::DataType.utf8_view
+        dict_dt = Arrow::DataType.dictionary(
+          Arrow::DataType.int32,
+          Arrow::DataType.utf8_view
         )
-        schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("svc", dict_dt, nullable: true),
-          Querious::Columnar::Field.new("sev", Querious::Columnar::DataType.utf8_view, nullable: true),
-          Querious::Columnar::Field.new("code", Querious::Columnar::DataType.int64, nullable: true),
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("svc", dict_dt, nullable: true),
+          Arrow::Field.new("sev", Arrow::DataType.utf8_view, nullable: true),
+          Arrow::Field.new("code", Arrow::DataType.int64, nullable: true),
         ])
 
-        raw_svcs = Querious::Columnar::Utf8ViewArray.from_nullable(
+        raw_svcs = Arrow::Utf8ViewArray.from_nullable(
           ["auth", "pay", nil, "auth", "pay", "auth", "cart", "auth"], pool: pool
         )
-        dict_svcs = Querious::Columnar::DictionaryArray.encode(raw_svcs, pool)
+        dict_svcs = Arrow::DictionaryArray.encode(raw_svcs, pool)
         raw_svcs.release
-        sevs = Querious::Columnar::Utf8ViewArray.from_nullable(
+        sevs = Arrow::Utf8ViewArray.from_nullable(
           ["INFO", "ERROR", "ERROR", "ERROR", nil, "INFO", "WARN", "INFO"], pool: pool
         )
-        codes = Querious::Columnar::Int64Array.from_nullable(
+        codes = Arrow::Int64Array.from_nullable(
           [200_i64, 500_i64, 500_i64, 500_i64, nil, 200_i64, 404_i64, 200_i64], pool: pool
         )
         # Select rows [0, 1, 2, 3, 4, 5, 7] (exclude row 6 "cart")
-        sel = Querious::Columnar::SelectionVector.from_indices([0_u32, 1_u32, 2_u32, 3_u32, 4_u32, 5_u32, 7_u32], pool: pool)
-        batch = Querious::Columnar::RecordBatch.new(schema, [dict_svcs, sevs, codes] of Querious::Columnar::ColumnArray, 8, sel)
+        sel = Arrow::SelectionVector.from_indices([0_u32, 1_u32, 2_u32, 3_u32, 4_u32, 5_u32, 7_u32], pool: pool)
+        batch = Arrow::RecordBatch.new(schema, [dict_svcs, sevs, codes] of Arrow::ColumnArray, 8, sel)
 
         begin
           env = Querious::RuntimeEnv.new(memory_pool: pool)
 
           # (DictionaryArray, Utf8ViewArray) outputting Utf8ViewArray!
-          out_s1 = Querious::Columnar::Schema.new([
-            Querious::Columnar::Field.new("svc", Querious::Columnar::DataType.utf8_view, nullable: true),
-            Querious::Columnar::Field.new("sev", Querious::Columnar::DataType.utf8_view, nullable: true),
-            Querious::Columnar::Field.new("cnt", Querious::Columnar::DataType.int64, nullable: false),
+          out_s1 = Arrow::Schema.new([
+            Arrow::Field.new("svc", Arrow::DataType.utf8_view, nullable: true),
+            Arrow::Field.new("sev", Arrow::DataType.utf8_view, nullable: true),
+            Arrow::Field.new("cnt", Arrow::DataType.int64, nullable: false),
           ])
           agg1 = Querious::Physical::HashAggregateExec.new(
             Querious::Physical::MemorySourceExec.new(schema, [batch]),
             [
-              Querious::PhysicalColumn.new("svc", 0, Querious::Columnar::DataType.utf8_view, true),
-              Querious::PhysicalColumn.new("sev", 1, Querious::Columnar::DataType.utf8_view, true),
+              Querious::PhysicalColumn.new("svc", 0, Arrow::DataType.utf8_view, true),
+              Querious::PhysicalColumn.new("sev", 1, Arrow::DataType.utf8_view, true),
             ] of Querious::PhysicalExpr,
             [Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::CountAll, nil, "cnt")],
             out_s1
@@ -1070,9 +1070,9 @@ describe "Execution Optimizations" do
           begin
             m1 = {} of {String?, String?} => Int64
             bs1.each do |b|
-              c0 = b[0].as(Querious::Columnar::Utf8ViewArray)
-              c1 = b[1].as(Querious::Columnar::Utf8ViewArray)
-              c2 = b[2].as(Querious::Columnar::Int64Array)
+              c0 = b[0].as(Arrow::Utf8ViewArray)
+              c1 = b[1].as(Arrow::Utf8ViewArray)
+              c2 = b[2].as(Arrow::Int64Array)
               b.row_count.times { |r| m1[{c0[r], c1[r]}] = c2.raw_value(r) }
             end
             m1.should eq({
@@ -1087,16 +1087,16 @@ describe "Execution Optimizations" do
           end
 
           # (Int64Array, DictionaryArray) reversed order!
-          out_s2 = Querious::Columnar::Schema.new([
-            Querious::Columnar::Field.new("code", Querious::Columnar::DataType.int64, nullable: true),
-            Querious::Columnar::Field.new("svc", Querious::Columnar::DataType.utf8_view, nullable: true),
-            Querious::Columnar::Field.new("cnt", Querious::Columnar::DataType.int64, nullable: false),
+          out_s2 = Arrow::Schema.new([
+            Arrow::Field.new("code", Arrow::DataType.int64, nullable: true),
+            Arrow::Field.new("svc", Arrow::DataType.utf8_view, nullable: true),
+            Arrow::Field.new("cnt", Arrow::DataType.int64, nullable: false),
           ])
           agg2 = Querious::Physical::HashAggregateExec.new(
             Querious::Physical::MemorySourceExec.new(schema, [batch]),
             [
-              Querious::PhysicalColumn.new("code", 2, Querious::Columnar::DataType.int64, true),
-              Querious::PhysicalColumn.new("svc", 0, Querious::Columnar::DataType.utf8_view, true),
+              Querious::PhysicalColumn.new("code", 2, Arrow::DataType.int64, true),
+              Querious::PhysicalColumn.new("svc", 0, Arrow::DataType.utf8_view, true),
             ] of Querious::PhysicalExpr,
             [Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::CountAll, nil, "cnt")],
             out_s2
@@ -1105,9 +1105,9 @@ describe "Execution Optimizations" do
           begin
             m2 = {} of {Int64?, String?} => Int64
             bs2.each do |b|
-              c0 = b[0].as(Querious::Columnar::Int64Array)
-              c1 = b[1].as(Querious::Columnar::Utf8ViewArray)
-              c2 = b[2].as(Querious::Columnar::Int64Array)
+              c0 = b[0].as(Arrow::Int64Array)
+              c1 = b[1].as(Arrow::Utf8ViewArray)
+              c2 = b[2].as(Arrow::Int64Array)
               b.row_count.times { |r| m2[{c0[r], c1[r]}] = c2.raw_value(r) }
             end
             m2.should eq({
@@ -1136,13 +1136,13 @@ describe "Execution Optimizations" do
         rng = Random.new(42)
 
         # Helper to compare SortExec output against expected sorted row_ids
-        verify_sort = ->(col : Querious::Columnar::ColumnArray, dt : Querious::Columnar::DataType, asc : Bool, nulls_first : Bool, fetch : Int64?, expected_ids : Array(Int32)) do
-          schema = Querious::Columnar::Schema.new([
-            Querious::Columnar::Field.new("k", dt, nullable: true),
-            Querious::Columnar::Field.new("rid", Querious::Columnar::DataType.int32, nullable: false),
+        verify_sort = ->(col : Arrow::ColumnArray, dt : Arrow::DataType, asc : Bool, nulls_first : Bool, fetch : Int64?, expected_ids : Array(Int32)) do
+          schema = Arrow::Schema.new([
+            Arrow::Field.new("k", dt, nullable: true),
+            Arrow::Field.new("rid", Arrow::DataType.int32, nullable: false),
           ])
-          rid_col = Querious::Columnar::Int32Array.from_values(row_ids, pool: pool)
-          batch = Querious::Columnar::RecordBatch.new(schema, [col.retain, rid_col] of Querious::Columnar::ColumnArray)
+          rid_col = Arrow::Int32Array.from_values(row_ids, pool: pool)
+          batch = Arrow::RecordBatch.new(schema, [col.retain, rid_col] of Arrow::ColumnArray)
           begin
             src = Querious::Physical::MemorySourceExec.new(schema, [batch])
             sort_exec = Querious::Physical::SortExec.new(
@@ -1154,7 +1154,7 @@ describe "Execution Optimizations" do
             begin
               actual_ids = [] of Int32
               res.each do |b|
-                rc = b[1].as(Querious::Columnar::Int32Array)
+                rc = b[1].as(Arrow::Int32Array)
                 b.row_count.times { |r| actual_ids << rc.raw_value(r) }
               end
               actual_ids.should eq(expected_ids)
@@ -1179,7 +1179,7 @@ describe "Execution Optimizations" do
           else         rng.rand(-100_000..100_000)
           end
         end
-        i32_col = Querious::Columnar::Int32Array.from_nullable(i32_vals, pool: pool)
+        i32_col = Arrow::Int32Array.from_nullable(i32_vals, pool: pool)
         begin
           [{true, false}, {true, true}, {false, false}, {false, true}].each do |asc, nf|
             expected = row_ids.sort do |a, b|
@@ -1192,8 +1192,8 @@ describe "Execution Optimizations" do
                 c == 0 ? (a <=> b) : (asc ? c : -c)
               end
             end
-            verify_sort.call(i32_col, Querious::Columnar::DataType.int32, asc, nf, nil, expected)
-            verify_sort.call(i32_col, Querious::Columnar::DataType.int32, asc, nf, 1000_i64, expected)
+            verify_sort.call(i32_col, Arrow::DataType.int32, asc, nf, nil, expected)
+            verify_sort.call(i32_col, Arrow::DataType.int32, asc, nf, 1000_i64, expected)
           end
         ensure
           i32_col.release
@@ -1201,14 +1201,14 @@ describe "Execution Optimizations" do
 
         # 2. UInt32 (non-null, exercises pass-skipping when high bytes match + extremes)
         u32_vals = Array(UInt32).new(n) { |i| i == 0 ? 0_u32 : (i == 1 ? UInt32::MAX : rng.rand(0_u32..50_000_u32)) }
-        u32_col = Querious::Columnar::UInt32Array.from_values(u32_vals, pool: pool)
+        u32_col = Arrow::UInt32Array.from_values(u32_vals, pool: pool)
         begin
           [true, false].each do |asc|
             expected = row_ids.sort do |a, b|
               c = u32_vals[a] <=> u32_vals[b]
               c == 0 ? (a <=> b) : (asc ? c : -c)
             end
-            verify_sort.call(u32_col, Querious::Columnar::DataType.uint32, asc, false, nil, expected)
+            verify_sort.call(u32_col, Arrow::DataType.uint32, asc, false, nil, expected)
           end
         ensure
           u32_col.release
@@ -1217,8 +1217,8 @@ describe "Execution Optimizations" do
         # 3. Timestamp (Int64 with uniform upper 4 bytes -> exercises O(1) pass-skipping!)
         base_ts = 1_700_000_000_000_000_000_i64
         ts_vals = Array(Int64?).new(n) { |i| i % 37 == 0 ? nil : base_ts + rng.rand(0_i64..10_000_000_i64) }
-        ts_dt = Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond)
-        ts_col = Querious::Columnar::Int64Array.from_nullable(ts_vals, pool: pool, data_type: ts_dt)
+        ts_dt = Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond)
+        ts_col = Arrow::Int64Array.from_nullable(ts_vals, pool: pool, data_type: ts_dt)
         begin
           [{true, false}, {false, true}].each do |asc, nf|
             expected = row_ids.sort do |a, b|
@@ -1239,14 +1239,14 @@ describe "Execution Optimizations" do
 
         # 4. Int64 extremes & UInt64 extremes
         i64_vals = Array(Int64).new(n) { |i| i == 0 ? Int64::MIN : (i == 1 ? Int64::MAX : rng.rand(-1_000_000_000_000_i64..1_000_000_000_000_i64)) }
-        i64_col = Querious::Columnar::Int64Array.from_values(i64_vals, pool: pool)
+        i64_col = Arrow::Int64Array.from_values(i64_vals, pool: pool)
         u64_vals = Array(UInt64).new(n) { |i| i == 0 ? 0_u64 : (i == 1 ? UInt64::MAX : rng.rand(UInt64)) }
-        u64_col = Querious::Columnar::UInt64Array.from_values(u64_vals, pool: pool)
+        u64_col = Arrow::UInt64Array.from_values(u64_vals, pool: pool)
         begin
           expected_i64 = row_ids.sort { |a, b| c = i64_vals[a] <=> i64_vals[b]; c == 0 ? (a <=> b) : c }
-          verify_sort.call(i64_col, Querious::Columnar::DataType.int64, true, false, nil, expected_i64)
+          verify_sort.call(i64_col, Arrow::DataType.int64, true, false, nil, expected_i64)
           expected_u64 = row_ids.sort { |a, b| c = u64_vals[a] <=> u64_vals[b]; c == 0 ? (a <=> b) : -c }
-          verify_sort.call(u64_col, Querious::Columnar::DataType.uint64, false, false, nil, expected_u64)
+          verify_sort.call(u64_col, Arrow::DataType.uint64, false, false, nil, expected_u64)
         ensure
           i64_col.release
           u64_col.release
@@ -1268,9 +1268,9 @@ describe "Execution Optimizations" do
           else        (rng.rand - 0.5) * 1000.0
           end
         end
-        f64_col = Querious::Columnar::Float64Array.from_nullable(f64_vals, pool: pool)
+        f64_col = Arrow::Float64Array.from_nullable(f64_vals, pool: pool)
         f32_vals = f64_vals.map { |v| v.try(&.to_f32) }
-        f32_col = Querious::Columnar::Float32Array.from_nullable(f32_vals, pool: pool)
+        f32_col = Arrow::Float32Array.from_nullable(f32_vals, pool: pool)
         begin
           [{true, false}, {true, true}, {false, false}, {false, true}].each do |asc, nf|
             expected_f64 = row_ids.sort do |a, b|
@@ -1287,7 +1287,7 @@ describe "Execution Optimizations" do
                 c == 0 ? (a <=> b) : (asc ? c : -c)
               end
             end
-            verify_sort.call(f64_col, Querious::Columnar::DataType.float64, asc, nf, nil, expected_f64)
+            verify_sort.call(f64_col, Arrow::DataType.float64, asc, nf, nil, expected_f64)
 
             expected_f32 = row_ids.sort do |a, b|
               va = f32_vals[a]
@@ -1303,7 +1303,7 @@ describe "Execution Optimizations" do
                 c == 0 ? (a <=> b) : (asc ? c : -c)
               end
             end
-            verify_sort.call(f32_col, Querious::Columnar::DataType.float32, asc, nf, nil, expected_f32)
+            verify_sort.call(f32_col, Arrow::DataType.float32, asc, nf, nil, expected_f32)
           end
         ensure
           f64_col.release
@@ -1316,21 +1316,21 @@ describe "Execution Optimizations" do
   describe "8. Zero-Copy UTF-8 WindowExec" do
     it "evaluates UTF-8 FIRST_VALUE, LAST_VALUE, NTH_VALUE, LAG, LEAD, MIN, MAX with inline/outline strings and nulls with zero leaks" do
       with_checked_pool do |pool|
-        schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("grp", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("ord", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("msg", Querious::Columnar::DataType.utf8_view, nullable: true),
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("grp", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("ord", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("msg", Arrow::DataType.utf8_view, nullable: true),
         ])
 
-        batch = Querious::Columnar::RecordBatch.new(
+        batch = Arrow::RecordBatch.new(
           schema,
           [
-            Querious::Columnar::Utf8ViewArray.from_values(["a", "a", "a", "a", "b", "b"], pool: pool),
-            Querious::Columnar::Int64Array.from_values([1_i64, 2_i64, 3_i64, 4_i64, 1_i64, 2_i64], pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_nullable(
+            Arrow::Utf8ViewArray.from_values(["a", "a", "a", "a", "b", "b"], pool: pool),
+            Arrow::Int64Array.from_values([1_i64, 2_i64, 3_i64, 4_i64, 1_i64, 2_i64], pool: pool),
+            Arrow::Utf8ViewArray.from_nullable(
               ["delta-long-outline-string", nil, "alpha", "zeta-long-outline-payload", nil, "short"], pool: pool
             ),
-          ] of Querious::Columnar::ColumnArray
+          ] of Arrow::ColumnArray
         )
 
         env = Querious::RuntimeEnv.new(memory_pool: pool)
@@ -1357,15 +1357,15 @@ describe "Execution Optimizations" do
           begin
             rows = [] of {String, Int64, String?, String?, String?, String?, String?, String?, String?}
             res.each do |b|
-              c_grp = b[0].as(Querious::Columnar::Utf8ViewArray)
-              c_ord = b[1].as(Querious::Columnar::Int64Array)
-              c_fv = b[2].as(Querious::Columnar::Utf8ViewArray)
-              c_lv = b[3].as(Querious::Columnar::Utf8ViewArray)
-              c_lg = b[4].as(Querious::Columnar::Utf8ViewArray)
-              c_ld = b[5].as(Querious::Columnar::Utf8ViewArray)
-              c_mn = b[6].as(Querious::Columnar::Utf8ViewArray)
-              c_mx = b[7].as(Querious::Columnar::Utf8ViewArray)
-              c_pmn = b[8].as(Querious::Columnar::Utf8ViewArray)
+              c_grp = b[0].as(Arrow::Utf8ViewArray)
+              c_ord = b[1].as(Arrow::Int64Array)
+              c_fv = b[2].as(Arrow::Utf8ViewArray)
+              c_lv = b[3].as(Arrow::Utf8ViewArray)
+              c_lg = b[4].as(Arrow::Utf8ViewArray)
+              c_ld = b[5].as(Arrow::Utf8ViewArray)
+              c_mn = b[6].as(Arrow::Utf8ViewArray)
+              c_mx = b[7].as(Arrow::Utf8ViewArray)
+              c_pmn = b[8].as(Arrow::Utf8ViewArray)
               b.row_count.times do |r|
                 rows << {c_grp[r].not_nil!, c_ord.raw_value(r), c_fv[r], c_lv[r], c_lg[r], c_ld[r], c_mn[r], c_mx[r], c_pmn[r]}
               end
@@ -1424,39 +1424,39 @@ describe "Execution Optimizations" do
         end
         ids = Array(Int64).new(n) { |i| i.to_i64 }
 
-        schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("s", Querious::Columnar::DataType.utf8_view, nullable: true),
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("s", Arrow::DataType.utf8_view, nullable: true),
         ])
-        batch = Querious::Columnar::RecordBatch.new(
+        batch = Arrow::RecordBatch.new(
           schema,
           [
-            Querious::Columnar::Int64Array.from_values(ids, pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_nullable(vals, pool: pool),
-          ] of Querious::Columnar::ColumnArray
+            Arrow::Int64Array.from_values(ids, pool: pool),
+            Arrow::Utf8ViewArray.from_nullable(vals, pool: pool),
+          ] of Arrow::ColumnArray
         )
         # Also test a pre-selected batch skipping every 3rd row
         sel_indices = Array(UInt32).new
         n.times { |i| sel_indices << i.to_u32 unless i % 3 == 2 }
-        sel_batch = Querious::Columnar::RecordBatch.new(
+        sel_batch = Arrow::RecordBatch.new(
           schema,
-          [batch[0].retain, batch[1].retain] of Querious::Columnar::ColumnArray,
+          [batch[0].retain, batch[1].retain] of Arrow::ColumnArray,
           n,
-          Querious::Columnar::SelectionVector.from_indices(sel_indices, pool: pool)
+          Arrow::SelectionVector.from_indices(sel_indices, pool: pool)
         )
 
         # All-inline column (empty data_buffers) to exercise outline-against-all-inline O(1) path
         inline_vals = Array(String?).new(70) { |i| i % 11 == 0 ? nil : "short_#{i}" }
-        inline_batch = Querious::Columnar::RecordBatch.new(
+        inline_batch = Arrow::RecordBatch.new(
           schema,
           [
-            Querious::Columnar::Int64Array.from_values(Array(Int64).new(70, &.to_i64), pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_nullable(inline_vals, pool: pool),
-          ] of Querious::Columnar::ColumnArray
+            Arrow::Int64Array.from_values(Array(Int64).new(70, &.to_i64), pool: pool),
+            Arrow::Utf8ViewArray.from_nullable(inline_vals, pool: pool),
+          ] of Arrow::ColumnArray
         )
 
         begin
-          col_expr = Querious::PhysicalColumn.new("s", 1, Querious::Columnar::DataType.utf8_view, true)
+          col_expr = Querious::PhysicalColumn.new("s", 1, Arrow::DataType.utf8_view, true)
           env = Querious::RuntimeEnv.new(memory_pool: pool)
 
           targets = [
@@ -1476,10 +1476,10 @@ describe "Execution Optimizations" do
             lit = Querious::PhysicalLiteral.new(Querious::ScalarValue.from(target))
             [Querious::BinaryOp::Eq, Querious::BinaryOp::Neq].each do |op|
               [false, true].each do |flipped|
-                pred = flipped ? Querious::PhysicalBinary.new(lit, op, col_expr, Querious::Columnar::DataType.boolean, true) : Querious::PhysicalBinary.new(col_expr, op, lit, Querious::Columnar::DataType.boolean, true)
+                pred = flipped ? Querious::PhysicalBinary.new(lit, op, col_expr, Arrow::DataType.boolean, true) : Querious::PhysicalBinary.new(col_expr, op, lit, Arrow::DataType.boolean, true)
 
                 # 1. Verify evaluate() BooleanArray (3VL + nulls + trailing bits)
-                res_arr = pred.evaluate(batch, pool).as(Querious::Columnar::BooleanArray)
+                res_arr = pred.evaluate(batch, pool).as(Arrow::BooleanArray)
                 begin
                   expected_bools = vals.map do |v|
                     if v.nil?
@@ -1508,7 +1508,7 @@ describe "Execution Optimizations" do
                 begin
                   actual_ids = [] of Int64
                   fbs.each do |b|
-                    c = b[0].as(Querious::Columnar::Int64Array)
+                    c = b[0].as(Arrow::Int64Array)
                     if bsel = b.selection
                       bsel.length.times { |k| actual_ids << c.raw_value(bsel[k].to_i32) }
                     else
@@ -1535,7 +1535,7 @@ describe "Execution Optimizations" do
                 begin
                   actual_sel_ids = [] of Int64
                   sbs.each do |b|
-                    c = b[0].as(Querious::Columnar::Int64Array)
+                    c = b[0].as(Arrow::Int64Array)
                     if bsel = b.selection
                       bsel.length.times { |k| actual_sel_ids << c.raw_value(bsel[k].to_i32) }
                     else
@@ -1553,8 +1553,8 @@ describe "Execution Optimizations" do
           # Outline literal against all-inline column (empty data_buffers)
           outline_lit = Querious::PhysicalLiteral.new(Querious::ScalarValue.from("long_outline_literal_not_in_inline_col"))
           [Querious::BinaryOp::Eq, Querious::BinaryOp::Neq].each do |op|
-            pred = Querious::PhysicalBinary.new(col_expr, op, outline_lit, Querious::Columnar::DataType.boolean, true)
-            arr = pred.evaluate(inline_batch, pool).as(Querious::Columnar::BooleanArray)
+            pred = Querious::PhysicalBinary.new(col_expr, op, outline_lit, Arrow::DataType.boolean, true)
+            arr = pred.evaluate(inline_batch, pool).as(Arrow::BooleanArray)
             begin
               expected = inline_vals.map { |v| v.nil? ? nil : op.neq? }
               arr.to_a.should eq(expected)
@@ -1567,7 +1567,7 @@ describe "Execution Optimizations" do
             begin
               actual = [] of Int64
               bs.each do |b|
-                c = b[0].as(Querious::Columnar::Int64Array)
+                c = b[0].as(Arrow::Int64Array)
                 if bsel = b.selection
                   bsel.length.times { |k| actual << c.raw_value(bsel[k].to_i32) }
                 else
@@ -1604,16 +1604,16 @@ describe "Execution Optimizations" do
         ]
         # Repeat to > 64 rows (72 rows)
         full_b_vals = Array(Bytes?).new(72) { |i| b_vals[i % b_vals.size] }
-        b_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("bin", Querious::Columnar::DataType.binary_view, nullable: true),
+        b_schema = Arrow::Schema.new([
+          Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("bin", Arrow::DataType.binary_view, nullable: true),
         ])
-        b_batch = Querious::Columnar::RecordBatch.new(
+        b_batch = Arrow::RecordBatch.new(
           b_schema,
           [
-            Querious::Columnar::Int64Array.from_values(Array(Int64).new(72, &.to_i64), pool: pool),
-            Querious::Columnar::BinaryViewArray.from_nullable(full_b_vals, pool: pool),
-          ] of Querious::Columnar::ColumnArray
+            Arrow::Int64Array.from_values(Array(Int64).new(72, &.to_i64), pool: pool),
+            Arrow::BinaryViewArray.from_nullable(full_b_vals, pool: pool),
+          ] of Arrow::ColumnArray
         )
 
         # Utf8ViewArray for IN list tests (small <=4 inline, mixed <=16, large >16 with prefix collisions, and NULL in list)
@@ -1631,28 +1631,28 @@ describe "Execution Optimizations" do
           else        "trace_aaaa_outline_#{sprintf("%02d", i % 25)}"
           end
         end
-        s_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("s", Querious::Columnar::DataType.utf8_view, nullable: true),
+        s_schema = Arrow::Schema.new([
+          Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("s", Arrow::DataType.utf8_view, nullable: true),
         ])
-        s_batch = Querious::Columnar::RecordBatch.new(
+        s_batch = Arrow::RecordBatch.new(
           s_schema,
           [
-            Querious::Columnar::Int64Array.from_values(Array(Int64).new(75, &.to_i64), pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_nullable(s_vals, pool: pool),
-          ] of Querious::Columnar::ColumnArray
+            Arrow::Int64Array.from_values(Array(Int64).new(75, &.to_i64), pool: pool),
+            Arrow::Utf8ViewArray.from_nullable(s_vals, pool: pool),
+          ] of Arrow::ColumnArray
         )
 
         begin
           env = Querious::RuntimeEnv.new(memory_pool: pool)
-          b_col = Querious::PhysicalColumn.new("bin", 1, Querious::Columnar::DataType.binary_view, true)
+          b_col = Querious::PhysicalColumn.new("bin", 1, Arrow::DataType.binary_view, true)
 
           # BinaryView = / !=
           [Bytes.empty, b_vals[3].not_nil!, b_vals[5].not_nil!].each do |target|
             lit = Querious::PhysicalLiteral.new(Querious::ScalarValue.from(target))
             [Querious::BinaryOp::Eq, Querious::BinaryOp::Neq].each do |op|
-              pred = Querious::PhysicalBinary.new(b_col, op, lit, Querious::Columnar::DataType.boolean, true)
-              res = pred.evaluate(b_batch, pool).as(Querious::Columnar::BooleanArray)
+              pred = Querious::PhysicalBinary.new(b_col, op, lit, Arrow::DataType.boolean, true)
+              res = pred.evaluate(b_batch, pool).as(Arrow::BooleanArray)
               begin
                 res.to_a.should eq(full_b_vals.map { |v| v.nil? ? nil : (op.eq? ? (v == target) : (v != target)) })
               ensure
@@ -1664,7 +1664,7 @@ describe "Execution Optimizations" do
               begin
                 got = [] of Int64
                 fbs.each do |b|
-                  c = b[0].as(Querious::Columnar::Int64Array)
+                  c = b[0].as(Arrow::Int64Array)
                   if bsel = b.selection
                     bsel.length.times { |k| got << c.raw_value(bsel[k].to_i32) }
                   else
@@ -1689,7 +1689,7 @@ describe "Execution Optimizations" do
           b_target_set = [Bytes.empty, b_vals[3].not_nil!, b_vals[5].not_nil!]
           [false, true].each do |neg|
             in_expr = Querious::PhysicalInList.new(b_col, b_list, negated: neg, nullable: true)
-            arr = in_expr.evaluate(b_batch, pool).as(Querious::Columnar::BooleanArray)
+            arr = in_expr.evaluate(b_batch, pool).as(Arrow::BooleanArray)
             begin
               arr.to_a.should eq(full_b_vals.map { |v| v.nil? ? nil : (neg ? !b_target_set.includes?(v) : b_target_set.includes?(v)) })
             ensure
@@ -1698,7 +1698,7 @@ describe "Execution Optimizations" do
           end
 
           # Utf8View IN / NOT IN: (a) small <= 4 inline, (b) large > 16 with prefix collisions, (c) list containing NULL
-          s_col = Querious::PhysicalColumn.new("s", 1, Querious::Columnar::DataType.utf8_view, true)
+          s_col = Querious::PhysicalColumn.new("s", 1, Arrow::DataType.utf8_view, true)
           small_inline_lits = ["", "auth", "123456789012"]
           large_lits = Array(String).new(22) { |k| "trace_aaaa_outline_#{sprintf("%02d", k)}" } + ["auth", ""]
 
@@ -1708,14 +1708,14 @@ describe "Execution Optimizations" do
             {small_inline_lits, true}, # list includes NULL!
           ].each do |lits, with_null|
             exprs = lits.map { |s| Querious::PhysicalLiteral.new(Querious::ScalarValue.from(s)).as(Querious::PhysicalExpr) }
-            exprs << Querious::PhysicalLiteral.new(Querious::ScalarValue.null(Querious::Columnar::DataType.utf8_view)) if with_null
+            exprs << Querious::PhysicalLiteral.new(Querious::ScalarValue.null(Arrow::DataType.utf8_view)) if with_null
             lset = lits.to_set
 
             [false, true].each do |neg|
               in_expr = Querious::PhysicalInList.new(s_col, exprs, negated: neg, nullable: true)
 
               # Check evaluate() exact SQL 3VL
-              arr = in_expr.evaluate(s_batch, pool).as(Querious::Columnar::BooleanArray)
+              arr = in_expr.evaluate(s_batch, pool).as(Arrow::BooleanArray)
               begin
                 expected_bools = s_vals.map do |v|
                   if v.nil?
@@ -1739,7 +1739,7 @@ describe "Execution Optimizations" do
               begin
                 got = [] of Int64
                 fbs.each do |b|
-                  c = b[0].as(Querious::Columnar::Int64Array)
+                  c = b[0].as(Arrow::Int64Array)
                   if bsel = b.selection
                     bsel.length.times { |k| got << c.raw_value(bsel[k].to_i32) }
                   else
@@ -1785,33 +1785,33 @@ describe "Execution Optimizations" do
         env = Querious::RuntimeEnv.new(memory_pool: pool)
 
         # Helper to verify evaluate() + FilterExec (dense + pre-selected) for any typed column
-        verify_num = ->(dt : Querious::Columnar::DataType, col : Querious::Columnar::ColumnArray, sv : Querious::ScalarValue, expected_fn : Proc(Querious::BinaryOp, Array(Bool?))) do
-          schema = Querious::Columnar::Schema.new([
-            Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-            Querious::Columnar::Field.new("v", dt, nullable: true),
+        verify_num = ->(dt : Arrow::DataType, col : Arrow::ColumnArray, sv : Querious::ScalarValue, expected_fn : Proc(Querious::BinaryOp, Array(Bool?))) do
+          schema = Arrow::Schema.new([
+            Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+            Arrow::Field.new("v", dt, nullable: true),
           ])
-          batch = Querious::Columnar::RecordBatch.new(
+          batch = Arrow::RecordBatch.new(
             schema,
             [
-              Querious::Columnar::Int64Array.from_values(Array(Int64).new(n, &.to_i64), pool: pool),
+              Arrow::Int64Array.from_values(Array(Int64).new(n, &.to_i64), pool: pool),
               col.retain,
-            ] of Querious::Columnar::ColumnArray
+            ] of Arrow::ColumnArray
           )
           sel_idx = Array(UInt32).new
           n.times { |i| sel_idx << i.to_u32 if i.even? }
-          sel_batch = Querious::Columnar::RecordBatch.new(
+          sel_batch = Arrow::RecordBatch.new(
             schema,
-            [batch[0].retain, batch[1].retain] of Querious::Columnar::ColumnArray,
+            [batch[0].retain, batch[1].retain] of Arrow::ColumnArray,
             n,
-            Querious::Columnar::SelectionVector.from_indices(sel_idx, pool: pool)
+            Arrow::SelectionVector.from_indices(sel_idx, pool: pool)
           )
           begin
             col_expr = Querious::PhysicalColumn.new("v", 1, dt, true)
             lit_expr = Querious::PhysicalLiteral.new(sv)
             ops.each do |op|
               expected = expected_fn.call(op)
-              pred = Querious::PhysicalBinary.new(col_expr, op, lit_expr, Querious::Columnar::DataType.boolean, true)
-              res = pred.evaluate(batch, pool).as(Querious::Columnar::BooleanArray)
+              pred = Querious::PhysicalBinary.new(col_expr, op, lit_expr, Arrow::DataType.boolean, true)
+              res = pred.evaluate(batch, pool).as(Arrow::BooleanArray)
               begin
                 res.to_a.should eq(expected)
                 res.true_count.should eq(expected.count { |b| b == true })
@@ -1825,7 +1825,7 @@ describe "Execution Optimizations" do
               begin
                 got = [] of Int64
                 fbs.each do |b|
-                  c = b[0].as(Querious::Columnar::Int64Array)
+                  c = b[0].as(Arrow::Int64Array)
                   if bsel = b.selection
                     bsel.length.times { |k| got << c.raw_value(bsel[k].to_i32) }
                   else
@@ -1845,7 +1845,7 @@ describe "Execution Optimizations" do
               begin
                 got_s = [] of Int64
                 sbs.each do |b|
-                  c = b[0].as(Querious::Columnar::Int64Array)
+                  c = b[0].as(Arrow::Int64Array)
                   if bsel = b.selection
                     bsel.length.times { |k| got_s << c.raw_value(bsel[k].to_i32) }
                   else
@@ -1877,9 +1877,9 @@ describe "Execution Optimizations" do
 
         # 1. Int32
         i32_vals = Array(Int32?).new(n) { |i| i % 13 == 0 ? nil : (i == 63 ? 50 : (i == 64 ? 50 : rng.rand(-100..100))) }
-        i32_col = Querious::Columnar::Int32Array.from_nullable(i32_vals, pool: pool)
+        i32_col = Arrow::Int32Array.from_nullable(i32_vals, pool: pool)
         begin
-          verify_num.call(Querious::Columnar::DataType.int32, i32_col, Querious::ScalarValue.from(50_i32), ->(op : Querious::BinaryOp) {
+          verify_num.call(Arrow::DataType.int32, i32_col, Querious::ScalarValue.from(50_i32), ->(op : Querious::BinaryOp) {
             i32_vals.map { |v| v.nil? ? nil : cmp_scalar.call(v, 50_i32, op) }
           })
         ensure
@@ -1889,8 +1889,8 @@ describe "Execution Optimizations" do
         # 2. Int64 + Timestamp(Nanosecond)
         base_ts = 1_700_000_000_000_000_000_i64
         ts_vals = Array(Int64?).new(n) { |i| i % 17 == 0 ? nil : base_ts + (i - 64).to_i64 * 1_000_i64 }
-        ts_dt = Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond)
-        ts_col = Querious::Columnar::Int64Array.from_nullable(ts_vals, pool: pool, data_type: ts_dt)
+        ts_dt = Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond)
+        ts_col = Arrow::Int64Array.from_nullable(ts_vals, pool: pool, data_type: ts_dt)
         begin
           verify_num.call(ts_dt, ts_col, Querious::ScalarValue.new(ts_dt, base_ts), ->(op : Querious::BinaryOp) {
             ts_vals.map { |v| v.nil? ? nil : cmp_scalar.call(v, base_ts, op) }
@@ -1901,14 +1901,14 @@ describe "Execution Optimizations" do
 
         # 3. UInt32 & UInt64 (including high bit > Int64::MAX)
         u32_vals = Array(UInt32?).new(n) { |i| i % 19 == 0 ? nil : (i == 1 ? UInt32::MAX : (i.to_u32 * 1_000_000_u32)) }
-        u32_col = Querious::Columnar::UInt32Array.from_nullable(u32_vals, pool: pool)
+        u32_col = Arrow::UInt32Array.from_nullable(u32_vals, pool: pool)
         u64_vals = Array(UInt64?).new(n) { |i| i % 23 == 0 ? nil : (i == 2 ? UInt64::MAX : (i.to_u64 * 100_000_000_000_u64)) }
-        u64_col = Querious::Columnar::UInt64Array.from_nullable(u64_vals, pool: pool)
+        u64_col = Arrow::UInt64Array.from_nullable(u64_vals, pool: pool)
         begin
-          verify_num.call(Querious::Columnar::DataType.uint32, u32_col, Querious::ScalarValue.from(64_000_000_u32), ->(op : Querious::BinaryOp) {
+          verify_num.call(Arrow::DataType.uint32, u32_col, Querious::ScalarValue.from(64_000_000_u32), ->(op : Querious::BinaryOp) {
             u32_vals.map { |v| v.nil? ? nil : cmp_scalar.call(v, 64_000_000_u32, op) }
           })
-          verify_num.call(Querious::Columnar::DataType.uint64, u64_col, Querious::ScalarValue.from(6_400_000_000_000_u64), ->(op : Querious::BinaryOp) {
+          verify_num.call(Arrow::DataType.uint64, u64_col, Querious::ScalarValue.from(6_400_000_000_000_u64), ->(op : Querious::BinaryOp) {
             u64_vals.map { |v| v.nil? ? nil : cmp_scalar.call(v, 6_400_000_000_000_u64, op) }
           })
         ensure
@@ -1933,19 +1933,19 @@ describe "Execution Optimizations" do
           else          (i - 68).to_f64 * 0.5
           end
         end
-        f64_col = Querious::Columnar::Float64Array.from_nullable(f64_vals, pool: pool)
+        f64_col = Arrow::Float64Array.from_nullable(f64_vals, pool: pool)
         f32_vals = f64_vals.map { |v| v.try(&.to_f32) }
-        f32_col = Querious::Columnar::Float32Array.from_nullable(f32_vals, pool: pool)
+        f32_col = Arrow::Float32Array.from_nullable(f32_vals, pool: pool)
         begin
           # Against 0.0 (checks -0.0 == 0.0 and NaN != 0.0, NaN < 0.0 == false, etc.)
-          verify_num.call(Querious::Columnar::DataType.float64, f64_col, Querious::ScalarValue.from(0.0_f64), ->(op : Querious::BinaryOp) {
+          verify_num.call(Arrow::DataType.float64, f64_col, Querious::ScalarValue.from(0.0_f64), ->(op : Querious::BinaryOp) {
             f64_vals.map { |v| v.nil? ? nil : cmp_scalar.call(v, 0.0_f64, op) }
           })
-          verify_num.call(Querious::Columnar::DataType.float32, f32_col, Querious::ScalarValue.from(0.0_f32), ->(op : Querious::BinaryOp) {
+          verify_num.call(Arrow::DataType.float32, f32_col, Querious::ScalarValue.from(0.0_f32), ->(op : Querious::BinaryOp) {
             f32_vals.map { |v| v.nil? ? nil : cmp_scalar.call(v, 0.0_f32, op) }
           })
           # Against NaN literal (NaN == NaN is false, NaN != NaN is true)
-          verify_num.call(Querious::Columnar::DataType.float64, f64_col, Querious::ScalarValue.from(Float64::NAN), ->(op : Querious::BinaryOp) {
+          verify_num.call(Arrow::DataType.float64, f64_col, Querious::ScalarValue.from(Float64::NAN), ->(op : Querious::BinaryOp) {
             f64_vals.map { |v| v.nil? ? nil : cmp_scalar.call(v, Float64::NAN, op) }
           })
         ensure
@@ -1954,25 +1954,25 @@ describe "Execution Optimizations" do
         end
 
         # 5. Column-vs-column primitive comparison (with nulls on left and right)
-        pair_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("a", Querious::Columnar::DataType.int64, nullable: true),
-          Querious::Columnar::Field.new("b", Querious::Columnar::DataType.int64, nullable: true),
+        pair_schema = Arrow::Schema.new([
+          Arrow::Field.new("a", Arrow::DataType.int64, nullable: true),
+          Arrow::Field.new("b", Arrow::DataType.int64, nullable: true),
         ])
         a_vals = Array(Int64?).new(n) { |i| i % 11 == 0 ? nil : i.to_i64 }
         b_vals = Array(Int64?).new(n) { |i| i % 13 == 0 ? nil : (n - i).to_i64 }
-        pair_batch = Querious::Columnar::RecordBatch.new(
+        pair_batch = Arrow::RecordBatch.new(
           pair_schema,
           [
-            Querious::Columnar::Int64Array.from_nullable(a_vals, pool: pool),
-            Querious::Columnar::Int64Array.from_nullable(b_vals, pool: pool),
-          ] of Querious::Columnar::ColumnArray
+            Arrow::Int64Array.from_nullable(a_vals, pool: pool),
+            Arrow::Int64Array.from_nullable(b_vals, pool: pool),
+          ] of Arrow::ColumnArray
         )
         begin
-          ca = Querious::PhysicalColumn.new("a", 0, Querious::Columnar::DataType.int64, true)
-          cb = Querious::PhysicalColumn.new("b", 1, Querious::Columnar::DataType.int64, true)
+          ca = Querious::PhysicalColumn.new("a", 0, Arrow::DataType.int64, true)
+          cb = Querious::PhysicalColumn.new("b", 1, Arrow::DataType.int64, true)
           ops.each do |op|
-            pred = Querious::PhysicalBinary.new(ca, op, cb, Querious::Columnar::DataType.boolean, true)
-            res = pred.evaluate(pair_batch, pool).as(Querious::Columnar::BooleanArray)
+            pred = Querious::PhysicalBinary.new(ca, op, cb, Arrow::DataType.boolean, true)
+            res = pred.evaluate(pair_batch, pool).as(Arrow::BooleanArray)
             begin
               expected = a_vals.zip(b_vals).map { |av, bv| (av.nil? || bv.nil?) ? nil : cmp_scalar.call(av, bv, op) }
               res.to_a.should eq(expected)
@@ -1988,16 +1988,16 @@ describe "Execution Optimizations" do
 
     it "fuses FilterExec AND conjuncts (same-column range, cross-column, nested AND, AND + non-fused) and stops upstream early on LIMIT with zero leaks" do
       with_checked_pool do |pool|
-        ts_dt = Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond)
-        schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("svc", Querious::Columnar::DataType.utf8_view, nullable: true),
-          Querious::Columnar::Field.new("dur", Querious::Columnar::DataType.int64, nullable: true),
-          Querious::Columnar::Field.new("ts", ts_dt, nullable: true),
+        ts_dt = Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond)
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("svc", Arrow::DataType.utf8_view, nullable: true),
+          Arrow::Field.new("dur", Arrow::DataType.int64, nullable: true),
+          Arrow::Field.new("ts", ts_dt, nullable: true),
         ])
 
         # 5 batches x 150 rows each -> verify LIMIT stops pulling after batch 1!
-        batches_in = Array(Querious::Columnar::RecordBatch).new(5) do |bidx|
+        batches_in = Array(Arrow::RecordBatch).new(5) do |bidx|
           ids = Array(Int64).new(150) { |r| (bidx * 150 + r).to_i64 }
           svcs = Array(String?).new(150) do |r|
             if r % 23 == 0
@@ -2010,21 +2010,21 @@ describe "Execution Optimizations" do
           end
           durs = Array(Int64?).new(150) { |r| r % 19 == 0 ? nil : (r * 10).to_i64 }
           tss = Array(Int64?).new(150) { |r| r % 29 == 0 ? nil : (1000 + bidx * 150 + r).to_i64 }
-          Querious::Columnar::RecordBatch.new(
+          Arrow::RecordBatch.new(
             schema,
             [
-              Querious::Columnar::Int64Array.from_values(ids, pool: pool),
-              Querious::Columnar::Utf8ViewArray.from_nullable(svcs, pool: pool),
-              Querious::Columnar::Int64Array.from_nullable(durs, pool: pool),
-              Querious::Columnar::Int64Array.from_nullable(tss, pool: pool, data_type: ts_dt),
-            ] of Querious::Columnar::ColumnArray
+              Arrow::Int64Array.from_values(ids, pool: pool),
+              Arrow::Utf8ViewArray.from_nullable(svcs, pool: pool),
+              Arrow::Int64Array.from_nullable(durs, pool: pool),
+              Arrow::Int64Array.from_nullable(tss, pool: pool, data_type: ts_dt),
+            ] of Arrow::ColumnArray
           )
         end
 
         begin
           env = Querious::RuntimeEnv.new(memory_pool: pool)
-          col_svc = Querious::PhysicalColumn.new("svc", 1, Querious::Columnar::DataType.utf8_view, true)
-          col_dur = Querious::PhysicalColumn.new("dur", 2, Querious::Columnar::DataType.int64, true)
+          col_svc = Querious::PhysicalColumn.new("svc", 1, Arrow::DataType.utf8_view, true)
+          col_dur = Querious::PhysicalColumn.new("dur", 2, Arrow::DataType.int64, true)
           col_ts = Querious::PhysicalColumn.new("ts", 3, ts_dt, true)
 
           collect_ids = ->(plan : Querious::ExecutionPlan) do
@@ -2032,7 +2032,7 @@ describe "Execution Optimizations" do
             res = [] of Int64
             begin
               bs.each do |b|
-                c = b[0].as(Querious::Columnar::Int64Array)
+                c = b[0].as(Arrow::Int64Array)
                 if bsel = b.selection
                   bsel.length.times { |k| res << c.raw_value(bsel[k].to_i32) }
                 else
@@ -2047,10 +2047,10 @@ describe "Execution Optimizations" do
 
           # 1. Same-column Timestamp range `ts >= 1020 AND ts < 1060` with fetch=5 -> pulls only 1 batch!
           p_range = Querious::PhysicalBinary.new(
-            Querious::PhysicalBinary.new(col_ts, Querious::BinaryOp::Gte, Querious::PhysicalLiteral.new(Querious::ScalarValue.new(ts_dt, 1020_i64)), Querious::Columnar::DataType.boolean, true),
+            Querious::PhysicalBinary.new(col_ts, Querious::BinaryOp::Gte, Querious::PhysicalLiteral.new(Querious::ScalarValue.new(ts_dt, 1020_i64)), Arrow::DataType.boolean, true),
             Querious::BinaryOp::And,
-            Querious::PhysicalBinary.new(col_ts, Querious::BinaryOp::Lt, Querious::PhysicalLiteral.new(Querious::ScalarValue.new(ts_dt, 1060_i64)), Querious::Columnar::DataType.boolean, true),
-            Querious::Columnar::DataType.boolean, true
+            Querious::PhysicalBinary.new(col_ts, Querious::BinaryOp::Lt, Querious::PhysicalLiteral.new(Querious::ScalarValue.new(ts_dt, 1060_i64)), Arrow::DataType.boolean, true),
+            Arrow::DataType.boolean, true
           )
           src1 = BatchCountingSourceExec.new(schema, batches_in)
           f1 = Querious::Physical::FilterExec.new(src1, p_range, fetch: 5_i64)
@@ -2059,9 +2059,9 @@ describe "Execution Optimizations" do
           src1.batches_pulled.should eq(1)
 
           # 2. Cross-column `svc = 'auth-svc' AND dur >= 300` with fetch=7 -> pulls only 1 batch!
-          p_svc = Querious::PhysicalBinary.new(col_svc, Querious::BinaryOp::Eq, Querious::PhysicalLiteral.new(Querious::ScalarValue.from("auth-svc")), Querious::Columnar::DataType.boolean, true)
-          p_dur = Querious::PhysicalBinary.new(col_dur, Querious::BinaryOp::Gte, Querious::PhysicalLiteral.new(Querious::ScalarValue.from(300_i64)), Querious::Columnar::DataType.boolean, true)
-          p_cross = Querious::PhysicalBinary.new(p_svc, Querious::BinaryOp::And, p_dur, Querious::Columnar::DataType.boolean, true)
+          p_svc = Querious::PhysicalBinary.new(col_svc, Querious::BinaryOp::Eq, Querious::PhysicalLiteral.new(Querious::ScalarValue.from("auth-svc")), Arrow::DataType.boolean, true)
+          p_dur = Querious::PhysicalBinary.new(col_dur, Querious::BinaryOp::Gte, Querious::PhysicalLiteral.new(Querious::ScalarValue.from(300_i64)), Arrow::DataType.boolean, true)
+          p_cross = Querious::PhysicalBinary.new(p_svc, Querious::BinaryOp::And, p_dur, Arrow::DataType.boolean, true)
           src2 = BatchCountingSourceExec.new(schema, batches_in)
           f2 = Querious::Physical::FilterExec.new(src2, p_cross, fetch: 7_i64)
           expected_r2 = (0...150).select { |r| r % 23 != 0 && r % 3 == 0 && r % 19 != 0 && r * 10 >= 300 }.first(7).map(&.to_i64)
@@ -2069,15 +2069,15 @@ describe "Execution Optimizations" do
           src2.batches_pulled.should eq(1)
 
           # 3. Nested AND + non-fused arithmetic predicate: `(svc = 'auth-svc' AND dur >= 300) AND (dur + 50 < 1000)`
-          dur_plus = Querious::PhysicalBinary.new(col_dur, Querious::BinaryOp::Add, Querious::PhysicalLiteral.new(Querious::ScalarValue.from(50_i64)), Querious::Columnar::DataType.int64, true)
-          p_non_fused = Querious::PhysicalBinary.new(dur_plus, Querious::BinaryOp::Lt, Querious::PhysicalLiteral.new(Querious::ScalarValue.from(1000_i64)), Querious::Columnar::DataType.boolean, true)
-          p_nested = Querious::PhysicalBinary.new(p_cross, Querious::BinaryOp::And, p_non_fused, Querious::Columnar::DataType.boolean, true)
+          dur_plus = Querious::PhysicalBinary.new(col_dur, Querious::BinaryOp::Add, Querious::PhysicalLiteral.new(Querious::ScalarValue.from(50_i64)), Arrow::DataType.int64, true)
+          p_non_fused = Querious::PhysicalBinary.new(dur_plus, Querious::BinaryOp::Lt, Querious::PhysicalLiteral.new(Querious::ScalarValue.from(1000_i64)), Arrow::DataType.boolean, true)
+          p_nested = Querious::PhysicalBinary.new(p_cross, Querious::BinaryOp::And, p_non_fused, Arrow::DataType.boolean, true)
           f3 = Querious::Physical::FilterExec.new(Querious::Physical::MemorySourceExec.new(schema, [batches_in[0]]), p_nested)
           expected_r3 = (0...150).select { |r| r % 23 != 0 && r % 3 == 0 && r % 19 != 0 && r * 10 >= 300 && (r * 10 + 50) < 1000 }.map(&.to_i64)
           collect_ids.call(f3).should eq(expected_r3)
 
           # 4. Comparison against SQL NULL literal must return 0 rows
-          p_null = Querious::PhysicalBinary.new(col_dur, Querious::BinaryOp::Neq, Querious::PhysicalLiteral.new(Querious::ScalarValue.null(Querious::Columnar::DataType.int64)), Querious::Columnar::DataType.boolean, true)
+          p_null = Querious::PhysicalBinary.new(col_dur, Querious::BinaryOp::Neq, Querious::PhysicalLiteral.new(Querious::ScalarValue.null(Arrow::DataType.int64)), Arrow::DataType.boolean, true)
           f4 = Querious::Physical::FilterExec.new(Querious::Physical::MemorySourceExec.new(schema, [batches_in[0]]), p_null)
           collect_ids.call(f4).should eq([] of Int64)
         ensure
@@ -2090,45 +2090,45 @@ describe "Execution Optimizations" do
   describe "11. Join Output Projection Pushdown (HashJoinExec#output_projection)" do
     it "pushes aggregate projection into HashJoinExec alongside dict=preserve and matches unprojected join exactly (single & multi-partition)" do
       with_checked_pool do |pool|
-        spans_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("resource_id", Querious::Columnar::DataType.uint32, nullable: false),
-          Querious::Columnar::Field.new("duration_ns", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("status_code", Querious::Columnar::DataType.int32, nullable: false),
-          Querious::Columnar::Field.new("extra_payload", Querious::Columnar::DataType.utf8_view, nullable: true),
+        spans_schema = Arrow::Schema.new([
+          Arrow::Field.new("resource_id", Arrow::DataType.uint32, nullable: false),
+          Arrow::Field.new("duration_ns", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("status_code", Arrow::DataType.int32, nullable: false),
+          Arrow::Field.new("extra_payload", Arrow::DataType.utf8_view, nullable: true),
         ])
-        res_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("resource_id", Querious::Columnar::DataType.uint32, nullable: false),
-          Querious::Columnar::Field.new("service_name", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
+        res_schema = Arrow::Schema.new([
+          Arrow::Field.new("resource_id", Arrow::DataType.uint32, nullable: false),
+          Arrow::Field.new("service_name", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
         ])
 
         services = ["api-gateway", "auth-service", "billing-worker", "checkout-svc", "search-engine"]
         res_rids = Array(UInt32).new(services.size) { |i| (0x1000_0000_u32 + i.to_u32 * 0x0100_0001_u32) }
         res_regions = Array(String).new(services.size) { |i| "us-east-#{i}" }
-        res_batch = Querious::Columnar::RecordBatch.new(
+        res_batch = Arrow::RecordBatch.new(
           res_schema,
           [
-            Querious::Columnar::UInt32Array.from_values(res_rids, pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(services, pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(res_regions, pool: pool),
-          ] of Querious::Columnar::ColumnArray
+            Arrow::UInt32Array.from_values(res_rids, pool: pool),
+            Arrow::Utf8ViewArray.from_values(services, pool: pool),
+            Arrow::Utf8ViewArray.from_values(res_regions, pool: pool),
+          ] of Arrow::ColumnArray
         )
 
         # Build 4 span batches (200 rows total) so dict-preservation (out_n >= build.row_count * 4) and multi-partition both exercise
-        span_batches = Array(Querious::Columnar::RecordBatch).new(4) do |bidx|
+        span_batches = Array(Arrow::RecordBatch).new(4) do |bidx|
           n = 50
           rids = Array(UInt32).new(n) { |r| res_rids[(bidx * 7 + r) % services.size] }
           durs = Array(Int64).new(n) { |r| ((bidx * n + r + 1) * 100).to_i64 }
           codes = Array(Int32).new(n) { |r| r % 5 == 0 ? 2 : 0 }
           payloads = Array(String?).new(n) { |r| r % 3 == 0 ? nil : "unused_payload_#{bidx}_#{r}" }
-          Querious::Columnar::RecordBatch.new(
+          Arrow::RecordBatch.new(
             spans_schema,
             [
-              Querious::Columnar::UInt32Array.from_values(rids, pool: pool),
-              Querious::Columnar::Int64Array.from_values(durs, pool: pool),
-              Querious::Columnar::Int32Array.from_values(codes, pool: pool),
-              Querious::Columnar::Utf8ViewArray.from_nullable(payloads, pool: pool),
-            ] of Querious::Columnar::ColumnArray
+              Arrow::UInt32Array.from_values(rids, pool: pool),
+              Arrow::Int64Array.from_values(durs, pool: pool),
+              Arrow::Int32Array.from_values(codes, pool: pool),
+              Arrow::Utf8ViewArray.from_nullable(payloads, pool: pool),
+            ] of Arrow::ColumnArray
           )
         end
 
@@ -2154,9 +2154,9 @@ describe "Execution Optimizations" do
             bs = session.execute_sql_stream(sql).collect_batches
             begin
               bs.each do |b|
-                sc = b[0].as(Querious::Columnar::Utf8ViewArray)
-                cc = b[1].as(Querious::Columnar::Int64Array)
-                ac = b[2].as(Querious::Columnar::Float64Array)
+                sc = b[0].as(Arrow::Utf8ViewArray)
+                cc = b[1].as(Arrow::Int64Array)
+                ac = b[2].as(Arrow::Float64Array)
                 b.row_count.times do |r|
                   opt_rows[String.new(sc.raw_bytes(r))] = {cc.raw_value(r), ac.raw_value(r)}
                 end
@@ -2181,9 +2181,9 @@ describe "Execution Optimizations" do
             rbs = unproj_plan.execute(0, ctx).collect_batches
             begin
               rbs.each do |b|
-                sc = b[0].as(Querious::Columnar::Utf8ViewArray)
-                cc = b[1].as(Querious::Columnar::Int64Array)
-                ac = b[2].as(Querious::Columnar::Float64Array)
+                sc = b[0].as(Arrow::Utf8ViewArray)
+                cc = b[1].as(Arrow::Int64Array)
+                ac = b[2].as(Arrow::Float64Array)
                 b.row_count.times do |r|
                   ref_rows[String.new(sc.raw_bytes(r))] = {cc.raw_value(r), ac.raw_value(r)}
                 end
@@ -2202,7 +2202,7 @@ describe "Execution Optimizations" do
             begin
               total = 0_i64
               cnt_bs.each do |b|
-                c = b[0].as(Querious::Columnar::Int64Array)
+                c = b[0].as(Arrow::Int64Array)
                 b.row_count.times { |r| total += c.raw_value(r) }
               end
               total.should eq(200_i64)
@@ -2216,7 +2216,7 @@ describe "Execution Optimizations" do
             begin
               err_sum = 0_i64
               flt_bs.each do |b|
-                c = b[1].as(Querious::Columnar::Int64Array)
+                c = b[1].as(Arrow::Int64Array)
                 b.row_count.times { |r| err_sum += c.raw_value(r) }
               end
               err_sum.should eq(40_i64) # 10 per batch * 4 batches
@@ -2235,9 +2235,9 @@ describe "Execution Optimizations" do
             fbs = session.execute_sql_stream(flipped_sql).collect_batches
             begin
               fbs.each do |b|
-                sc = b[0].as(Querious::Columnar::Utf8ViewArray)
-                cc = b[1].as(Querious::Columnar::Int64Array)
-                ac = b[2].as(Querious::Columnar::Float64Array)
+                sc = b[0].as(Arrow::Utf8ViewArray)
+                cc = b[1].as(Arrow::Int64Array)
+                ac = b[2].as(Arrow::Float64Array)
                 b.row_count.times do |r|
                   flip_rows[String.new(sc.raw_bytes(r))] = {cc.raw_value(r), ac.raw_value(r)}
                 end
@@ -2259,32 +2259,32 @@ describe "Execution Optimizations" do
 
     it "elides pure ProjectionExec over HashJoinExec and remaps computed expressions (e.g. s.duration_ns * 2)" do
       with_checked_pool do |pool|
-        l_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("resource_id", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("duration_ns", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("drop_l", Querious::Columnar::DataType.utf8_view, nullable: false),
+        l_schema = Arrow::Schema.new([
+          Arrow::Field.new("resource_id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("duration_ns", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("drop_l", Arrow::DataType.utf8_view, nullable: false),
         ])
-        r_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("resource_id", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("service_name", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("drop_r", Querious::Columnar::DataType.utf8_view, nullable: false),
+        r_schema = Arrow::Schema.new([
+          Arrow::Field.new("resource_id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("service_name", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("drop_r", Arrow::DataType.utf8_view, nullable: false),
         ])
 
-        l_batch = Querious::Columnar::RecordBatch.new(
+        l_batch = Arrow::RecordBatch.new(
           l_schema,
           [
-            Querious::Columnar::Int64Array.from_values([1_i64, 2_i64, 1_i64, 3_i64], pool: pool),
-            Querious::Columnar::Int64Array.from_values([10_i64, 25_i64, 40_i64, 99_i64], pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(["dl0", "dl1", "dl2", "dl3"], pool: pool),
-          ] of Querious::Columnar::ColumnArray
+            Arrow::Int64Array.from_values([1_i64, 2_i64, 1_i64, 3_i64], pool: pool),
+            Arrow::Int64Array.from_values([10_i64, 25_i64, 40_i64, 99_i64], pool: pool),
+            Arrow::Utf8ViewArray.from_values(["dl0", "dl1", "dl2", "dl3"], pool: pool),
+          ] of Arrow::ColumnArray
         )
-        r_batch = Querious::Columnar::RecordBatch.new(
+        r_batch = Arrow::RecordBatch.new(
           r_schema,
           [
-            Querious::Columnar::Int64Array.from_values([1_i64, 2_i64], pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(["svc-a", "svc-b"], pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values(["dr0", "dr1"], pool: pool),
-          ] of Querious::Columnar::ColumnArray
+            Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+            Arrow::Utf8ViewArray.from_values(["svc-a", "svc-b"], pool: pool),
+            Arrow::Utf8ViewArray.from_values(["dr0", "dr1"], pool: pool),
+          ] of Arrow::ColumnArray
         )
 
         env = Querious::RuntimeEnv.new(memory_pool: pool)
@@ -2304,8 +2304,8 @@ describe "Execution Optimizations" do
           begin
             rows = [] of {String, Int64}
             bs.each do |b|
-              sc = b[0].as(Querious::Columnar::Utf8ViewArray)
-              dc = b[1].as(Querious::Columnar::Int64Array)
+              sc = b[0].as(Arrow::Utf8ViewArray)
+              dc = b[1].as(Arrow::Int64Array)
               b.row_count.times { |r| rows << {String.new(sc.raw_bytes(r)), dc.raw_value(r)} }
             end
             rows.sort!.should eq([{"svc-a", 10_i64}, {"svc-a", 40_i64}, {"svc-b", 25_i64}])
@@ -2325,8 +2325,8 @@ describe "Execution Optimizations" do
           begin
             rows = [] of {String, Int64}
             ebs.each do |b|
-              sc = b[0].as(Querious::Columnar::Utf8ViewArray)
-              dc = b[1].as(Querious::Columnar::Int64Array)
+              sc = b[0].as(Arrow::Utf8ViewArray)
+              dc = b[1].as(Arrow::Int64Array)
               b.row_count.times { |r| rows << {String.new(sc.raw_bytes(r)), dc.raw_value(r)} }
             end
             rows.sort!.should eq([{"svc-a", 20_i64}, {"svc-a", 80_i64}, {"svc-b", 50_i64}])
@@ -2342,40 +2342,40 @@ describe "Execution Optimizations" do
 
     it "supports output_projection across Inner/Left/Right/Full/LeftSemi/LeftAnti with nulls, build_left true/false, and Grace spill with zero leaks" do
       with_checked_pool do |pool|
-        l_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: true),
-          Querious::Columnar::Field.new("lv", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("lstr", Querious::Columnar::DataType.utf8_view, nullable: true),
+        l_schema = Arrow::Schema.new([
+          Arrow::Field.new("k", Arrow::DataType.int64, nullable: true),
+          Arrow::Field.new("lv", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("lstr", Arrow::DataType.utf8_view, nullable: true),
         ])
-        r_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: true),
-          Querious::Columnar::Field.new("rv", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("rstr", Querious::Columnar::DataType.utf8_view, nullable: true),
+        r_schema = Arrow::Schema.new([
+          Arrow::Field.new("k", Arrow::DataType.int64, nullable: true),
+          Arrow::Field.new("rv", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("rstr", Arrow::DataType.utf8_view, nullable: true),
         ])
 
-        l_batch = Querious::Columnar::RecordBatch.new(
+        l_batch = Arrow::RecordBatch.new(
           l_schema,
           [
-            Querious::Columnar::Int64Array.from_nullable([1_i64, 2_i64, nil, 4_i64], pool: pool),
-            Querious::Columnar::Int64Array.from_values([10_i64, 20_i64, 30_i64, 40_i64], pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_nullable(["l1", "l2", nil, "l4"], pool: pool),
-          ] of Querious::Columnar::ColumnArray
+            Arrow::Int64Array.from_nullable([1_i64, 2_i64, nil, 4_i64], pool: pool),
+            Arrow::Int64Array.from_values([10_i64, 20_i64, 30_i64, 40_i64], pool: pool),
+            Arrow::Utf8ViewArray.from_nullable(["l1", "l2", nil, "l4"], pool: pool),
+          ] of Arrow::ColumnArray
         )
-        r_batch = Querious::Columnar::RecordBatch.new(
+        r_batch = Arrow::RecordBatch.new(
           r_schema,
           [
-            Querious::Columnar::Int64Array.from_nullable([1_i64, 2_i64, 2_i64, 5_i64, nil], pool: pool),
-            Querious::Columnar::Int64Array.from_values([100_i64, 200_i64, 201_i64, 500_i64, 600_i64], pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_nullable(["r1", "r2a", nil, "r5", "rnull"], pool: pool),
-          ] of Querious::Columnar::ColumnArray
+            Arrow::Int64Array.from_nullable([1_i64, 2_i64, 2_i64, 5_i64, nil], pool: pool),
+            Arrow::Int64Array.from_values([100_i64, 200_i64, 201_i64, 500_i64, 600_i64], pool: pool),
+            Arrow::Utf8ViewArray.from_nullable(["r1", "r2a", nil, "r5", "rnull"], pool: pool),
+          ] of Arrow::ColumnArray
         )
-        empty_r_batch = Querious::Columnar::RecordBatch.new(
+        empty_r_batch = Arrow::RecordBatch.new(
           r_schema,
           [
-            Querious::Columnar::Int64Array.from_nullable([] of Int64?, pool: pool),
-            Querious::Columnar::Int64Array.from_values([] of Int64, pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_nullable([] of String?, pool: pool),
-          ] of Querious::Columnar::ColumnArray
+            Arrow::Int64Array.from_nullable([] of Int64?, pool: pool),
+            Arrow::Int64Array.from_values([] of Int64, pool: pool),
+            Arrow::Utf8ViewArray.from_nullable([] of String?, pool: pool),
+          ] of Arrow::ColumnArray
         )
 
         full_schema_for = ->(jt : Querious::JoinType) do
@@ -2385,18 +2385,18 @@ describe "Execution Optimizations" do
           unless jt.left_semi? || jt.left_anti?
             r_schema.fields.each_with_index do |f, i|
               name = i == 0 ? "k_right" : f.name
-              fields << Querious::Columnar::Field.new(name, f.data_type, nullable: r_null || f.nullable?)
+              fields << Arrow::Field.new(name, f.data_type, nullable: r_null || f.nullable?)
             end
           end
-          Querious::Columnar::Schema.new(fields)
+          Arrow::Schema.new(fields)
         end
 
-        collect_i64_str = ->(batches : Array(Querious::Columnar::RecordBatch)) do
+        collect_i64_str = ->(batches : Array(Arrow::RecordBatch)) do
           rows = [] of {Int64?, String?, Int64?}
           batches.each do |b|
-            c0 = b[0].as(Querious::Columnar::Int64Array)
-            c1 = b[1].as(Querious::Columnar::Utf8ViewArray)
-            c2 = b[2].as(Querious::Columnar::Int64Array)
+            c0 = b[0].as(Arrow::Int64Array)
+            c1 = b[1].as(Arrow::Utf8ViewArray)
+            c2 = b[2].as(Arrow::Int64Array)
             b.row_count.times { |r| rows << {c0[r], c1[r], c2[r]} }
           end
           rows.sort_by! { |x| {x[0] || Int64::MIN, x[1] || "", x[2] || Int64::MIN} }
@@ -2431,13 +2431,13 @@ describe "Execution Optimizations" do
           end
 
           # 2. Inner join with unique build keys (fast SelectionVector path) for build_left = false AND build_left = true
-          uniq_r = Querious::Columnar::RecordBatch.new(
+          uniq_r = Arrow::RecordBatch.new(
             r_schema,
             [
-              Querious::Columnar::Int64Array.from_nullable([1_i64, 2_i64, 5_i64], pool: pool),
-              Querious::Columnar::Int64Array.from_values([100_i64, 200_i64, 500_i64], pool: pool),
-              Querious::Columnar::Utf8ViewArray.from_nullable(["r1", "r2a", "r5"], pool: pool),
-            ] of Querious::Columnar::ColumnArray
+              Arrow::Int64Array.from_nullable([1_i64, 2_i64, 5_i64], pool: pool),
+              Arrow::Int64Array.from_values([100_i64, 200_i64, 500_i64], pool: pool),
+              Arrow::Utf8ViewArray.from_nullable(["r1", "r2a", "r5"], pool: pool),
+            ] of Arrow::ColumnArray
           )
           begin
             [false, true].each do |bl|
@@ -2557,7 +2557,7 @@ describe "Execution Optimizations" do
           begin
             vals = [] of String?
             bs.each do |b|
-              c = b[0].as(Querious::Columnar::Utf8ViewArray)
+              c = b[0].as(Arrow::Utf8ViewArray)
               b.row_count.times { |r| vals << c[r] }
             end
             vals.should eq(["l1", "l2"])
@@ -2576,7 +2576,7 @@ describe "Execution Optimizations" do
           begin
             vals = [] of String?
             bs.each do |b|
-              c = b[0].as(Querious::Columnar::Utf8ViewArray)
+              c = b[0].as(Arrow::Utf8ViewArray)
               b.row_count.times { |r| vals << c[r] }
             end
             vals.should eq([nil, "l4"])

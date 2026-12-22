@@ -1,5 +1,5 @@
 require "file_utils"
-require "querious-columnar"
+require "querious-common"
 
 module Querious
   # Fast binary columnar codec for spilling `RecordBatch`es to temporary disk
@@ -12,7 +12,7 @@ module Querious
     # Accurate memory-size estimator for a `RecordBatch`, accounting for
     # actual string outline buffers, nested `ListArray` / `StructArray` / `DictionaryArray`,
     # and validity bitmaps.
-    def estimate_batch_bytes(batch : Columnar::RecordBatch) : Int64
+    def estimate_batch_bytes(batch : Arrow::RecordBatch) : Int64
       total = 0_i64
       rows = batch.row_count
       batch.columns.each do |col|
@@ -21,14 +21,14 @@ module Querious
       total
     end
 
-    def estimate_column_bytes(col : Columnar::ColumnArray, rows : Int32) : Int64
+    def estimate_column_bytes(col : Arrow::ColumnArray, rows : Int32) : Int64
       return 0_i64 if rows <= 0
       bytes = 0_i64
-      bytes += Columnar::ValidityBitmap.words_for_bits(rows).to_i64 * 8 if col.validity
+      bytes += Arrow::ValidityBitmap.words_for_bits(rows).to_i64 * 8 if col.validity
       case col
-      when Columnar::ConstantArray
+      when Arrow::ConstantArray
         bytes += estimate_column_bytes(col.value, 1)
-      when Columnar::Utf8ViewArray
+      when Arrow::Utf8ViewArray
         bytes += rows.to_i64 * 16_i64
         # Account for actual string buffer bytes (sum of outline bytes or data buffers)
         if col.data_buffers.size > 0
@@ -40,21 +40,21 @@ module Querious
             rows.times do |i|
               next if col.null?(i)
               sz = col.raw_bytes(i).size
-              str_bytes += sz if sz > Columnar::StringView::INLINE_MAX_LEN
+              str_bytes += sz if sz > Arrow::StringView::INLINE_MAX_LEN
             end
             bytes += Math.min(buf_total, str_bytes)
           else
             bytes += buf_total
           end
         end
-      when Columnar::BooleanArray
-        bytes += Columnar::ValidityBitmap.words_for_bits(rows).to_i64 * 8
-      when Columnar::ListArray
+      when Arrow::BooleanArray
+        bytes += Arrow::ValidityBitmap.words_for_bits(rows).to_i64 * 8
+      when Arrow::ListArray
         bytes += (rows.to_i64 + 1_i64) * sizeof(Int32)
         bytes += estimate_column_bytes(col.values, col.values.length)
-      when Columnar::StructArray
+      when Arrow::StructArray
         col.children.each { |c| bytes += estimate_column_bytes(c, rows) }
-      when Columnar::DictionaryArray
+      when Arrow::DictionaryArray
         bytes += rows.to_i64 * sizeof(Int32)
         bytes += estimate_column_bytes(col.values, col.values.length)
       else
@@ -64,8 +64,8 @@ module Querious
       bytes
     end
 
-    def write_batch(io : IO, raw_batch : Columnar::RecordBatch, pool : Columnar::MemoryPool) : Int64
-      batch = raw_batch.filtered? ? Columnar::Kernels.compact(raw_batch, pool) : raw_batch.retain
+    def write_batch(io : IO, raw_batch : Arrow::RecordBatch, pool : Arrow::MemoryPool) : Int64
+      batch = raw_batch.filtered? ? Arrow::Kernels.compact(raw_batch, pool) : raw_batch.retain
       start_pos = io.pos
       begin
         io.write_bytes(MAGIC, IO::ByteFormat::LittleEndian)
@@ -81,9 +81,9 @@ module Querious
 
     def read_batch(
       io : IO,
-      schema : Columnar::Schema,
-      pool : Columnar::MemoryPool,
-    ) : Columnar::RecordBatch?
+      schema : Arrow::Schema,
+      pool : Arrow::MemoryPool,
+    ) : Arrow::RecordBatch?
       magic_bytes = uninitialized UInt8[4]
       n = io.read(magic_bytes.to_slice)
       return nil if n == 0
@@ -93,23 +93,23 @@ module Querious
       raise Error.new("Corrupt spill file magic: 0x#{magic.to_s(16)}") unless magic == MAGIC
 
       row_count = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
-      cols = Array(Columnar::ColumnArray).new(schema.size)
+      cols = Array(Arrow::ColumnArray).new(schema.size)
       begin
         schema.fields.each do |field|
           cols << read_column(io, field.data_type, row_count, pool)
         end
-        Columnar::RecordBatch.new(schema, cols, row_count, nil)
+        Arrow::RecordBatch.new(schema, cols, row_count, nil)
       rescue ex
         cols.each(&.release)
         raise ex
       end
     end
 
-    private def write_validity(io : IO, validity : Columnar::ValidityBitmap?, row_count : Int32) : Nil
+    private def write_validity(io : IO, validity : Arrow::ValidityBitmap?, row_count : Int32) : Nil
       if v = validity
         if v.null_count > 0
           io.write_byte(1_u8)
-          words = Columnar::ValidityBitmap.words_for_bits(row_count)
+          words = Arrow::ValidityBitmap.words_for_bits(row_count)
           if v.bit_offset == 0
             io.write(Bytes.new(v.buffer.data_ptr, words * 8))
           else
@@ -126,27 +126,27 @@ module Querious
       io.write_byte(0_u8)
     end
 
-    private def read_validity(io : IO, row_count : Int32, pool : Columnar::MemoryPool) : Columnar::ValidityBitmap?
+    private def read_validity(io : IO, row_count : Int32, pool : Arrow::MemoryPool) : Arrow::ValidityBitmap?
       flag = io.read_byte || raise Error.new("Unexpected EOF reading validity flag")
       return nil if flag == 0_u8
 
-      words = Columnar::ValidityBitmap.words_for_bits(row_count)
+      words = Arrow::ValidityBitmap.words_for_bits(row_count)
       byte_len = words * 8
-      buf = Columnar::AlignedBuffer.allocate(byte_len, pool: pool, zero: true)
+      buf = Arrow::AlignedBuffer.allocate(byte_len, pool: pool, zero: true)
       begin
         io.read_fully(buf.to_slice) if byte_len > 0
-        Columnar::ValidityBitmap.new(buf, 0, row_count)
+        Arrow::ValidityBitmap.new(buf, 0, row_count)
       rescue ex
         buf.release
         raise ex
       end
     end
 
-    private def write_column(io : IO, col : Columnar::ColumnArray, row_count : Int32) : Nil
-      if col.is_a?(Columnar::ConstantArray)
-        sel = Columnar::SelectionVector.from_indices(Array(UInt32).new(row_count, 0_u32))
+    private def write_column(io : IO, col : Arrow::ColumnArray, row_count : Int32) : Nil
+      if col.is_a?(Arrow::ConstantArray)
+        sel = Arrow::SelectionVector.from_indices(Array(UInt32).new(row_count, 0_u32))
         begin
-          dense = Columnar::Kernels.take(col.value, sel)
+          dense = Arrow::Kernels.take(col.value, sel)
           begin
             write_column(io, dense, row_count)
           ensure
@@ -159,18 +159,18 @@ module Querious
       end
       write_validity(io, col.validity, row_count)
       case col
-      when Columnar::Int8Array    then write_primitive(io, col, row_count)
-      when Columnar::Int16Array   then write_primitive(io, col, row_count)
-      when Columnar::Int32Array   then write_primitive(io, col, row_count)
-      when Columnar::Int64Array   then write_primitive(io, col, row_count)
-      when Columnar::UInt8Array   then write_primitive(io, col, row_count)
-      when Columnar::UInt16Array  then write_primitive(io, col, row_count)
-      when Columnar::UInt32Array  then write_primitive(io, col, row_count)
-      when Columnar::UInt64Array  then write_primitive(io, col, row_count)
-      when Columnar::Float32Array then write_primitive(io, col, row_count)
-      when Columnar::Float64Array then write_primitive(io, col, row_count)
-      when Columnar::BooleanArray
-        words = Columnar::ValidityBitmap.words_for_bits(row_count)
+      when Arrow::Int8Array    then write_primitive(io, col, row_count)
+      when Arrow::Int16Array   then write_primitive(io, col, row_count)
+      when Arrow::Int32Array   then write_primitive(io, col, row_count)
+      when Arrow::Int64Array   then write_primitive(io, col, row_count)
+      when Arrow::UInt8Array   then write_primitive(io, col, row_count)
+      when Arrow::UInt16Array  then write_primitive(io, col, row_count)
+      when Arrow::UInt32Array  then write_primitive(io, col, row_count)
+      when Arrow::UInt64Array  then write_primitive(io, col, row_count)
+      when Arrow::Float32Array then write_primitive(io, col, row_count)
+      when Arrow::Float64Array then write_primitive(io, col, row_count)
+      when Arrow::BooleanArray
+        words = Arrow::ValidityBitmap.words_for_bits(row_count)
         if col.values.bit_offset == 0
           io.write(Bytes.new(col.values.buffer.data_ptr, words * 8))
         else
@@ -178,7 +178,7 @@ module Querious
           row_count.times { |i| tmp[i >> 3] |= (1_u8 << (i & 7)) if col.values.valid?(i) }
           io.write(tmp)
         end
-      when Columnar::Utf8ViewArray
+      when Arrow::Utf8ViewArray
         row_count.times do |i|
           if col.null?(i)
             io.write_bytes(0_i32, IO::ByteFormat::LittleEndian)
@@ -188,7 +188,7 @@ module Querious
             io.write(bytes) if bytes.size > 0
           end
         end
-      when Columnar::BinaryViewArray
+      when Arrow::BinaryViewArray
         row_count.times do |i|
           if col.null?(i)
             io.write_bytes(0_i32, IO::ByteFormat::LittleEndian)
@@ -198,15 +198,15 @@ module Querious
             io.write(bytes) if bytes.size > 0
           end
         end
-      when Columnar::Decimal128Array
-        byte_len = row_count.to_i64 * Columnar::Decimal128Array::BYTE_WIDTH
+      when Arrow::Decimal128Array
+        byte_len = row_count.to_i64 * Arrow::Decimal128Array::BYTE_WIDTH
         io.write(Bytes.new(col.values.data_ptr, byte_len)) if byte_len > 0
-      when Columnar::IntervalArray
+      when Arrow::IntervalArray
         byte_len = row_count.to_i64 * col.byte_width
         io.write(Bytes.new(col.values.data_ptr, byte_len)) if byte_len > 0
-      when Columnar::NullColumnArray
+      when Arrow::NullColumnArray
         # No payload bytes needed for NullColumnArray
-      when Columnar::MapArray
+      when Arrow::MapArray
         total_entries = 0_i32
         row_count.times do |i|
           if col.null?(i)
@@ -230,9 +230,9 @@ module Querious
               k += 1
             end
           end
-          sel = Columnar::SelectionVector.from_indices(elem_indices)
+          sel = Arrow::SelectionVector.from_indices(elem_indices)
           begin
-            flat_entries = Columnar::Kernels.take(col.entries, sel)
+            flat_entries = Arrow::Kernels.take(col.entries, sel)
             begin
               write_column(io, flat_entries, total_entries)
             ensure
@@ -242,7 +242,7 @@ module Querious
             sel.release
           end
         end
-      when Columnar::ListArray
+      when Arrow::ListArray
         # Write per-row list lengths, then write flattened child values slice
         total_elems = 0_i32
         row_count.times do |i|
@@ -268,9 +268,9 @@ module Querious
               k += 1
             end
           end
-          sel = Columnar::SelectionVector.from_indices(elem_indices)
+          sel = Arrow::SelectionVector.from_indices(elem_indices)
           begin
-            flat_vals = Columnar::Kernels.take(col.values, sel)
+            flat_vals = Arrow::Kernels.take(col.values, sel)
             begin
               write_column(io, flat_vals, total_elems)
             ensure
@@ -280,11 +280,11 @@ module Querious
             sel.release
           end
         end
-      when Columnar::StructArray
+      when Arrow::StructArray
         col.children.each do |child|
           write_column(io, child, row_count)
         end
-      when Columnar::DictionaryArray
+      when Arrow::DictionaryArray
         write_column(io, col.keys, row_count)
         io.write_bytes(col.values.length, IO::ByteFormat::LittleEndian)
         write_column(io, col.values, col.values.length)
@@ -293,17 +293,17 @@ module Querious
       end
     end
 
-    private def write_primitive(io : IO, col : Columnar::PrimitiveArray(T), row_count : Int32) : Nil forall T
+    private def write_primitive(io : IO, col : Arrow::PrimitiveArray(T), row_count : Int32) : Nil forall T
       byte_len = row_count * sizeof(T)
       io.write(Bytes.new(col.values.data_ptr, byte_len)) if byte_len > 0
     end
 
     private def read_column(
       io : IO,
-      dt : Columnar::DataType,
+      dt : Arrow::DataType,
       row_count : Int32,
-      pool : Columnar::MemoryPool,
-    ) : Columnar::ColumnArray
+      pool : Arrow::MemoryPool,
+    ) : Arrow::ColumnArray
       validity = read_validity(io, row_count, pool)
       begin
         case dt.kind
@@ -320,17 +320,17 @@ module Querious
         when .float32? then read_primitive(io, Float32, dt, row_count, validity, pool)
         when .float64? then read_primitive(io, Float64, dt, row_count, validity, pool)
         when .boolean?
-          words = Columnar::ValidityBitmap.words_for_bits(row_count)
-          buf = Columnar::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
+          words = Arrow::ValidityBitmap.words_for_bits(row_count)
+          buf = Arrow::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
           begin
             io.read_fully(buf.to_slice) if words > 0
-            Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(buf, 0, row_count), validity, row_count)
+            Arrow::BooleanArray.new(Arrow::ValidityBitmap.new(buf, 0, row_count), validity, row_count)
           rescue ex
             buf.release
             raise ex
           end
         when .utf8_view?
-          builder = Columnar::Utf8ViewArrayBuilder.new(row_count, pool: pool)
+          builder = Arrow::Utf8ViewArrayBuilder.new(row_count, pool: pool)
           begin
             row_count.times do |i|
               str_len = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
@@ -353,7 +353,7 @@ module Querious
             raise ex
           end
         when .binary_view?
-          builder = Columnar::BinaryViewArrayBuilder.new(row_count, pool: pool)
+          builder = Arrow::BinaryViewArrayBuilder.new(row_count, pool: pool)
           begin
             row_count.times do |i|
               str_len = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
@@ -376,11 +376,11 @@ module Querious
             raise ex
           end
         when .decimal128?
-          byte_len = row_count.to_i64 * Columnar::Decimal128Array::BYTE_WIDTH
-          buf = Columnar::AlignedBuffer.allocate(byte_len, pool: pool, zero: false)
+          byte_len = row_count.to_i64 * Arrow::Decimal128Array::BYTE_WIDTH
+          buf = Arrow::AlignedBuffer.allocate(byte_len, pool: pool, zero: false)
           begin
             io.read_fully(buf.to_slice) if byte_len > 0
-            Columnar::Decimal128Array.new(buf, row_count, validity, dt)
+            Arrow::Decimal128Array.new(buf, row_count, validity, dt)
           rescue ex
             buf.release
             raise ex
@@ -388,19 +388,19 @@ module Querious
         when .interval?
           bw = dt.primitive_byte_width.not_nil!.to_i64
           byte_len = row_count.to_i64 * bw
-          buf = Columnar::AlignedBuffer.allocate(byte_len, pool: pool, zero: false)
+          buf = Arrow::AlignedBuffer.allocate(byte_len, pool: pool, zero: false)
           begin
             io.read_fully(buf.to_slice) if byte_len > 0
-            Columnar::IntervalArray.new(buf, row_count, validity, dt)
+            Arrow::IntervalArray.new(buf, row_count, validity, dt)
           rescue ex
             buf.release
             raise ex
           end
         when .null?
           validity.try(&.release)
-          Columnar::NullColumnArray.new(row_count)
+          Arrow::NullColumnArray.new(row_count)
         when .map?
-          offsets_buf = Columnar::AlignedBuffer.allocate((row_count.to_i64 + 1) * sizeof(Int32), pool: pool, zero: false)
+          offsets_buf = Arrow::AlignedBuffer.allocate((row_count.to_i64 + 1) * sizeof(Int32), pool: pool, zero: false)
           begin
             off_ptr = offsets_buf.as_ptr(Int32)
             cur = 0_i32
@@ -411,17 +411,17 @@ module Querious
               off_ptr[i + 1] = cur
             end
             total_entries = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
-            entry_dt = Columnar::DataType.struct_type([
+            entry_dt = Arrow::DataType.struct_type([
               {dt.map_key_name, dt.map_key_type},
               {dt.map_value_name, dt.map_value_type},
             ])
             entries = if total_entries > 0
-                        read_column(io, entry_dt, total_entries, pool).as(Columnar::StructArray)
+                        read_column(io, entry_dt, total_entries, pool).as(Arrow::StructArray)
                       else
-                        ScalarValue.null(entry_dt).to_array(0, pool).as(Columnar::StructArray)
+                        ScalarValue.null(entry_dt).to_array(0, pool).as(Arrow::StructArray)
                       end
             begin
-              Columnar::MapArray.new(offsets_buf, entries, row_count, validity, 0, dt)
+              Arrow::MapArray.new(offsets_buf, entries, row_count, validity, 0, dt)
             rescue ex
               entries.release
               raise ex
@@ -432,7 +432,7 @@ module Querious
           end
         when .list?
           elem_dt = dt.list_element_type
-          lb = Columnar::ListArrayBuilder.new(row_count, pool: pool)
+          lb = Arrow::ListArrayBuilder.new(row_count, pool: pool)
           begin
             row_count.times do |i|
               cnt = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
@@ -462,23 +462,23 @@ module Querious
         when .struct?
           sfields = dt.struct_fields
           names = sfields.map(&.[0])
-          children = Array(Columnar::ColumnArray).new(sfields.size)
+          children = Array(Arrow::ColumnArray).new(sfields.size)
           begin
             sfields.each do |_, cdt|
               children << read_column(io, cdt, row_count, pool)
             end
-            Columnar::StructArray.new(names, children, row_count, validity, dt)
+            Arrow::StructArray.new(names, children, row_count, validity, dt)
           rescue ex
             children.each(&.release)
             raise ex
           end
         when .dictionary?
-          keys = read_column(io, Columnar::DataType.int32, row_count, pool).as(Columnar::Int32Array)
+          keys = read_column(io, Arrow::DataType.int32, row_count, pool).as(Arrow::Int32Array)
           begin
             dict_len = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
             vals = read_column(io, dt.dict_value_type, dict_len, pool)
             begin
-              Columnar::DictionaryArray.new(keys, vals, validity, dt)
+              Arrow::DictionaryArray.new(keys, vals, validity, dt)
             rescue ex
               vals.release
               raise ex
@@ -496,22 +496,22 @@ module Querious
       end
     end
 
-    private def empty_column_for(dt : Columnar::DataType, pool : Columnar::MemoryPool) : Columnar::ColumnArray
+    private def empty_column_for(dt : Arrow::DataType, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       case dt.kind
-      when .int8?  then Columnar::Int8Array.from_values([] of Int8, pool: pool)
-      when .int16? then Columnar::Int16Array.from_values([] of Int16, pool: pool)
+      when .int8?  then Arrow::Int8Array.from_values([] of Int8, pool: pool)
+      when .int16? then Arrow::Int16Array.from_values([] of Int16, pool: pool)
       when .int32?, .date32?
-        Columnar::Int32Array.from_values([] of Int32, pool: pool, data_type: dt)
+        Arrow::Int32Array.from_values([] of Int32, pool: pool, data_type: dt)
       when .int64?, .timestamp?, .duration?
-        Columnar::Int64Array.from_values([] of Int64, pool: pool, data_type: dt)
-      when .uint8?     then Columnar::UInt8Array.from_values([] of UInt8, pool: pool)
-      when .uint16?    then Columnar::UInt16Array.from_values([] of UInt16, pool: pool)
-      when .uint32?    then Columnar::UInt32Array.from_values([] of UInt32, pool: pool)
-      when .uint64?    then Columnar::UInt64Array.from_values([] of UInt64, pool: pool)
-      when .float32?   then Columnar::Float32Array.from_values([] of Float32, pool: pool)
-      when .float64?   then Columnar::Float64Array.from_values([] of Float64, pool: pool)
-      when .boolean?   then Columnar::BooleanArray.from_values([] of Bool, pool: pool)
-      when .utf8_view? then Columnar::Utf8ViewArray.from_values([] of String, pool: pool)
+        Arrow::Int64Array.from_values([] of Int64, pool: pool, data_type: dt)
+      when .uint8?     then Arrow::UInt8Array.from_values([] of UInt8, pool: pool)
+      when .uint16?    then Arrow::UInt16Array.from_values([] of UInt16, pool: pool)
+      when .uint32?    then Arrow::UInt32Array.from_values([] of UInt32, pool: pool)
+      when .uint64?    then Arrow::UInt64Array.from_values([] of UInt64, pool: pool)
+      when .float32?   then Arrow::Float32Array.from_values([] of Float32, pool: pool)
+      when .float64?   then Arrow::Float64Array.from_values([] of Float64, pool: pool)
+      when .boolean?   then Arrow::BooleanArray.from_values([] of Bool, pool: pool)
+      when .utf8_view? then Arrow::Utf8ViewArray.from_values([] of String, pool: pool)
       else                  raise UnsupportedError.new("Cannot construct empty column for #{dt}")
       end
     end
@@ -519,16 +519,16 @@ module Querious
     private def read_primitive(
       io : IO,
       type : T.class,
-      dt : Columnar::DataType,
+      dt : Arrow::DataType,
       row_count : Int32,
-      validity : Columnar::ValidityBitmap?,
-      pool : Columnar::MemoryPool,
-    ) : Columnar::PrimitiveArray(T) forall T
+      validity : Arrow::ValidityBitmap?,
+      pool : Arrow::MemoryPool,
+    ) : Arrow::PrimitiveArray(T) forall T
       byte_len = row_count * sizeof(T)
-      buf = Columnar::AlignedBuffer.allocate(byte_len, pool: pool, zero: false)
+      buf = Arrow::AlignedBuffer.allocate(byte_len, pool: pool, zero: false)
       begin
         io.read_fully(buf.to_slice) if byte_len > 0
-        Columnar::PrimitiveArray(T).new(buf, row_count, validity, dt)
+        Arrow::PrimitiveArray(T).new(buf, row_count, validity, dt)
       rescue ex
         buf.release
         raise ex
@@ -551,17 +551,17 @@ module Querious
   class SpillReader
     @disk : DiskManager
     @spill : SpillFile
-    @schema : Columnar::Schema
-    @pool : Columnar::MemoryPool
+    @schema : Arrow::Schema
+    @pool : Arrow::MemoryPool
     @file : File? = nil
     @closed = false
     @eof = false
 
-    def initialize(@disk : DiskManager, @spill : SpillFile, @schema : Columnar::Schema, @pool : Columnar::MemoryPool)
+    def initialize(@disk : DiskManager, @spill : SpillFile, @schema : Arrow::Schema, @pool : Arrow::MemoryPool)
     end
 
     # Reads and returns the next `RecordBatch` from the spill file, or `nil` at EOF.
-    def next_batch : Columnar::RecordBatch?
+    def next_batch : Arrow::RecordBatch?
       return nil if @closed || @eof
 
       batch = @disk.run_on_io_internal do
@@ -642,8 +642,8 @@ module Querious
 
     # Spills one or more `RecordBatch`es to a new temporary file on the isolated I/O context.
     def spill_batches(
-      batches : Array(Columnar::RecordBatch),
-      pool : Columnar::MemoryPool,
+      batches : Array(Arrow::RecordBatch),
+      pool : Arrow::MemoryPool,
     ) : SpillFile
       id = @next_id.add(1)
       path = File.join(@base_dir, "spill_#{id}.qbin")
@@ -674,8 +674,8 @@ module Querious
     # Opens a streaming `SpillReader` that reads one `RecordBatch` at a time from `spill`.
     def open_spill_reader(
       spill : SpillFile,
-      schema : Columnar::Schema,
-      pool : Columnar::MemoryPool,
+      schema : Arrow::Schema,
+      pool : Arrow::MemoryPool,
     ) : SpillReader
       SpillReader.new(self, spill, schema, pool)
     end
@@ -687,11 +687,11 @@ module Querious
     # Reads all batches back from a `SpillFile` on the isolated I/O context.
     def read_spill(
       spill : SpillFile,
-      schema : Columnar::Schema,
-      pool : Columnar::MemoryPool,
-    ) : Array(Columnar::RecordBatch)
+      schema : Arrow::Schema,
+      pool : Arrow::MemoryPool,
+    ) : Array(Arrow::RecordBatch)
       run_on_io do
-        out = [] of Columnar::RecordBatch
+        out = [] of Arrow::RecordBatch
         begin
           File.open(spill.path, "rb") do |file|
             while (batch = ColumnarSpillCodec.read_batch(file, schema, pool))

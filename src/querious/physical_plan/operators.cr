@@ -1,7 +1,7 @@
 require "./execution_plan"
 require "./channel_stream"
 require "../physical_expr/physical_expr"
-require "querious-columnar"
+require "querious-common"
 
 module Querious
   # Returns true iff `expr` is guaranteed to only reference non-string,
@@ -51,7 +51,7 @@ module Querious
       )
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @input.schema
       end
 
@@ -192,7 +192,7 @@ module Querious
       private class FilterStream < RecordBatchStream
         @input : RecordBatchStream
         @predicate : PhysicalExpr
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
         @compact_threshold : Float64
         @fetch : Int64?
         @emitted = 0_i64
@@ -201,7 +201,7 @@ module Querious
         def initialize(@input, @predicate, @pool, @compact_threshold, @fetch = nil)
         end
 
-        def schema : Columnar::Schema
+        def schema : Arrow::Schema
           @input.schema
         end
 
@@ -215,14 +215,14 @@ module Querious
 
           loop do
             msg = @input.next_message
-            unless msg.is_a?(Columnar::RecordBatch)
+            unless msg.is_a?(Arrow::RecordBatch)
               @done = true if msg.is_a?(EndOfStream)
               return msg
             end
 
             batch = msg
             remaining = @fetch.try { |f| f - @emitted }
-            filtered : Columnar::RecordBatch? = nil
+            filtered : Arrow::RecordBatch? = nil
 
             max_matches = remaining.try do |r|
               r >= batch.row_count.to_i64 ? nil : Math.max(0_i64, r).to_i32
@@ -239,7 +239,7 @@ module Querious
                   attached = batch.with_selection(sel, @pool)
                   filtered = if attached.selection.try(&.selectivity(attached.physical_row_count)).try { |s| s < @compact_threshold }
                                begin
-                                 Columnar::Kernels.compact(attached, @pool)
+                                 Arrow::Kernels.compact(attached, @pool)
                                ensure
                                  attached.release
                                end
@@ -259,9 +259,9 @@ module Querious
                 begin
                   dense_mask = Querious.materialize_if_constant(mask_arr, @pool)
                   begin
-                    filtered = Columnar::Kernels.filter_batch(
+                    filtered = Arrow::Kernels.filter_batch(
                       batch,
-                      dense_mask.as(Columnar::BooleanArray),
+                      dense_mask.as(Arrow::BooleanArray),
                       @pool,
                       compact_threshold: @compact_threshold
                     )
@@ -312,13 +312,13 @@ module Querious
     class ProjectionExec < ExecutionPlan
       getter input : ExecutionPlan
       getter exprs : Array(PhysicalExpr)
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter pure_column_indices : Array(Int32)?
 
       def initialize(
         @input : ExecutionPlan,
         @exprs : Array(PhysicalExpr),
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
       )
         if @exprs.all?(&.is_a?(PhysicalColumn))
           @pure_column_indices = @exprs.map(&.as(PhysicalColumn).index)
@@ -376,16 +376,16 @@ module Querious
       private class ProjectionStream < RecordBatchStream
         @input : RecordBatchStream
         @exprs : Array(PhysicalExpr)
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
         @pure_indices : Array(Int32)?
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
 
         def initialize(@input, @exprs, @schema, @pure_indices, @pool)
         end
 
         def next_message : StreamMessage
           msg = @input.next_message
-          return msg unless msg.is_a?(Columnar::RecordBatch)
+          return msg unless msg.is_a?(Arrow::RecordBatch)
 
           batch = msg
           if indices = @pure_indices
@@ -397,12 +397,12 @@ module Querious
             end
           end
 
-          cols = Array(Columnar::ColumnArray).new(@exprs.size)
-          out_ops : Columnar::Int8Array? = nil
+          cols = Array(Arrow::ColumnArray).new(@exprs.size)
+          out_ops : Arrow::Int8Array? = nil
           begin
             @exprs.each do |expr|
               raw = expr.evaluate(batch, @pool)
-              if raw.is_a?(Columnar::ConstantArray)
+              if raw.is_a?(Arrow::ConstantArray)
                 begin
                   cols << Querious.materialize_if_constant(raw, @pool)
                 ensure
@@ -414,12 +414,12 @@ module Querious
             end
             if o = batch.ops
               out_ops = if sel = batch.selection
-                          Columnar::Kernels.take_primitive(o, sel, @pool)
+                          Arrow::Kernels.take_primitive(o, sel, @pool)
                         else
                           o.retain
                         end
             end
-            Columnar::RecordBatch.new(@schema, cols, batch.row_count, nil, out_ops)
+            Arrow::RecordBatch.new(@schema, cols, batch.row_count, nil, out_ops)
           rescue ex
             cols.each(&.release)
             out_ops.try(&.release)
@@ -446,7 +446,7 @@ module Querious
       def initialize(@input : ExecutionPlan, @skip : Int64 = 0_i64, @fetch : Int64? = nil)
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @input.schema
       end
 
@@ -500,7 +500,7 @@ module Querious
         def initialize(@input, @skip, @fetch)
         end
 
-        def schema : Columnar::Schema
+        def schema : Arrow::Schema
           @input.schema
         end
 
@@ -518,7 +518,7 @@ module Querious
             when EndOfStream
               @done = true
               return msg
-            when Columnar::RecordBatch
+            when Arrow::RecordBatch
               batch = msg
               rows = batch.row_count.to_i64
 
@@ -587,7 +587,7 @@ module Querious
       )
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @input.schema
       end
 
@@ -626,7 +626,7 @@ module Querious
         def initialize(@input, @column_index, @lateness_ns)
         end
 
-        def schema : Columnar::Schema
+        def schema : Arrow::Schema
           @input.schema
         end
 
@@ -639,9 +639,9 @@ module Querious
           loop do
             msg = @input.next_message
             case msg
-            when Columnar::RecordBatch
-              ts_col = msg[@column_index].as(Columnar::Int64Array)
-              if max_ts = Columnar::Kernels.max(ts_col, msg.selection)
+            when Arrow::RecordBatch
+              ts_col = msg[@column_index].as(Arrow::Int64Array)
+              if max_ts = Arrow::Kernels.max(ts_col, msg.selection)
                 candidate = max_ts &- @lateness_ns
                 if candidate > @current_watermark
                   @current_watermark = candidate
@@ -686,7 +686,7 @@ module Querious
       )
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @input.schema
       end
 
@@ -755,7 +755,7 @@ module Querious
         end
 
         ChannelBatchStream.spawn(out_schema, context) do |sender|
-          buffered = [] of Columnar::RecordBatch
+          buffered = [] of Arrow::RecordBatch
           buffered_rows = 0
 
           begin
@@ -768,7 +768,7 @@ module Querious
                 when m = raw_ch.receive?
                   m
                 when timeout(latency)
-                  flushed = Columnar::Kernels.concat_batches(buffered, out_schema, pool)
+                  flushed = Arrow::Kernels.concat_batches(buffered, out_schema, pool)
                   buffered.each(&.release)
                   buffered.clear
                   buffered_rows = 0
@@ -781,7 +781,7 @@ module Querious
               case msg
               when StreamError
                 raise msg.exception
-              when Columnar::RecordBatch
+              when Arrow::RecordBatch
                 if msg.empty?
                   msg.release
                   next
@@ -789,7 +789,7 @@ module Querious
                 buffered << msg
                 buffered_rows += msg.row_count
                 if buffered_rows >= target
-                  flushed = Columnar::Kernels.concat_batches(buffered, out_schema, pool)
+                  flushed = Arrow::Kernels.concat_batches(buffered, out_schema, pool)
                   buffered.each(&.release)
                   buffered.clear
                   buffered_rows = 0
@@ -797,7 +797,7 @@ module Querious
                 end
               when EndOfStream
                 unless buffered.empty?
-                  flushed = Columnar::Kernels.concat_batches(buffered, out_schema, pool)
+                  flushed = Arrow::Kernels.concat_batches(buffered, out_schema, pool)
                   buffered.each(&.release)
                   buffered.clear
                   buffered_rows = 0
@@ -807,7 +807,7 @@ module Querious
               else
                 # Watermark or CheckpointBarrier: flush buffered rows first!
                 unless buffered.empty?
-                  flushed = Columnar::Kernels.concat_batches(buffered, out_schema, pool)
+                  flushed = Arrow::Kernels.concat_batches(buffered, out_schema, pool)
                   buffered.each(&.release)
                   buffered.clear
                   buffered_rows = 0
@@ -821,7 +821,7 @@ module Querious
             buffered.clear
             raw_ch.close
             while (rem = raw_ch.receive?)
-              rem.release if rem.is_a?(Columnar::RecordBatch)
+              rem.release if rem.is_a?(Arrow::RecordBatch)
             end
             upstream.close
           end
@@ -832,8 +832,8 @@ module Querious
       private class SyncCoalesceStream < RecordBatchStream
         @input : RecordBatchStream
         @target : Int32
-        @pool : Columnar::MemoryPool
-        @buffered = [] of Columnar::RecordBatch
+        @pool : Arrow::MemoryPool
+        @buffered = [] of Arrow::RecordBatch
         @buffered_rows = 0
         @pending_control : StreamMessage? = nil
         @done = false
@@ -841,7 +841,7 @@ module Querious
         def initialize(@input, @target, @pool)
         end
 
-        def schema : Columnar::Schema
+        def schema : Arrow::Schema
           @input.schema
         end
 
@@ -856,7 +856,7 @@ module Querious
           loop do
             msg = @input.next_message
             case msg
-            when Columnar::RecordBatch
+            when Arrow::RecordBatch
               if msg.empty?
                 msg.release
                 next
@@ -895,8 +895,8 @@ module Querious
           @input.close
         end
 
-        private def flush_buffered : Columnar::RecordBatch
-          batch = Columnar::Kernels.concat_batches(@buffered, @input.schema, @pool)
+        private def flush_buffered : Arrow::RecordBatch
+          batch = Arrow::Kernels.concat_batches(@buffered, @input.schema, @pool)
           @buffered.each(&.release)
           @buffered.clear
           @buffered_rows = 0

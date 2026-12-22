@@ -1,5 +1,5 @@
-require "querious-columnar"
-require "querious-columnar"
+require "sync"
+require "querious-common"
 require "../physical_plan/execution_plan"
 
 module Querious
@@ -9,23 +9,23 @@ module Querious
   # Thread-safe: a background fiber can continuously feed `#apply_batch` while
   # readers call `#rows` / `#row_count`.
   class MaterializedView
-    getter schema : Columnar::Schema
+    getter schema : Arrow::Schema
 
-    @mutex = Mutex.new
+    @mutex = Sync::RWLock.new
     @zset = {} of Array(ScalarValue) => Int64
 
-    def initialize(@schema : Columnar::Schema)
+    def initialize(@schema : Arrow::Schema)
     end
 
     # Applies a single changelog (or append-only) `RecordBatch` to the live view.
     # Does NOT release `batch`; caller retains ownership.
-    def apply_batch(batch : Columnar::RecordBatch) : Nil
+    def apply_batch(batch : Arrow::RecordBatch) : Nil
       return if batch.empty?
 
       ops = batch.ops
       sel = batch.selection
 
-      @mutex.synchronize do
+      @mutex.write do
         if sel
           sel_ptr = sel.indices_ptr
           sel.length.times do |k|
@@ -55,7 +55,7 @@ module Querious
     end
 
     def row_count : Int64
-      @mutex.synchronize do
+      @mutex.read do
         total = 0_i64
         @zset.each_value { |w| total += w if w > 0 }
         total
@@ -64,7 +64,7 @@ module Querious
 
     # Returns a snapshot of all currently active rows as name-keyed hashes.
     def rows : Array(Hash(String, ScalarValue::RawValue))
-      @mutex.synchronize do
+      @mutex.read do
         out = [] of Hash(String, ScalarValue::RawValue)
         @zset.each do |tuple, weight|
           next if weight <= 0
@@ -89,25 +89,25 @@ module Querious
       end
     end
 
-    private def extract_row(batch : Columnar::RecordBatch, r : Int32) : Array(ScalarValue)
+    private def extract_row(batch : Arrow::RecordBatch, r : Int32) : Array(ScalarValue)
       Array(ScalarValue).new(batch.column_count) do |c_idx|
         col = batch[c_idx]
         if col.null?(r)
           ScalarValue.null(col.data_type)
         else
           case col
-          when Columnar::Int8Array    then ScalarValue.from(col.raw_value(r))
-          when Columnar::Int16Array   then ScalarValue.from(col.raw_value(r))
-          when Columnar::Int32Array   then ScalarValue.from(col.raw_value(r))
-          when Columnar::Int64Array   then ScalarValue.new(col.data_type, col.raw_value(r))
-          when Columnar::UInt8Array   then ScalarValue.from(col.raw_value(r))
-          when Columnar::UInt16Array  then ScalarValue.from(col.raw_value(r))
-          when Columnar::UInt32Array  then ScalarValue.from(col.raw_value(r))
-          when Columnar::UInt64Array  then ScalarValue.from(col.raw_value(r))
-          when Columnar::Float32Array then ScalarValue.from(col.raw_value(r))
-          when Columnar::Float64Array then ScalarValue.from(col.raw_value(r))
-          when Columnar::BooleanArray then ScalarValue.from(col.raw_value(r))
-          when Columnar::Utf8ViewArray
+          when Arrow::Int8Array    then ScalarValue.from(col.raw_value(r))
+          when Arrow::Int16Array   then ScalarValue.from(col.raw_value(r))
+          when Arrow::Int32Array   then ScalarValue.from(col.raw_value(r))
+          when Arrow::Int64Array   then ScalarValue.new(col.data_type, col.raw_value(r))
+          when Arrow::UInt8Array   then ScalarValue.from(col.raw_value(r))
+          when Arrow::UInt16Array  then ScalarValue.from(col.raw_value(r))
+          when Arrow::UInt32Array  then ScalarValue.from(col.raw_value(r))
+          when Arrow::UInt64Array  then ScalarValue.from(col.raw_value(r))
+          when Arrow::Float32Array then ScalarValue.from(col.raw_value(r))
+          when Arrow::Float64Array then ScalarValue.from(col.raw_value(r))
+          when Arrow::BooleanArray then ScalarValue.from(col.raw_value(r))
+          when Arrow::Utf8ViewArray
             ScalarValue.from(String.new(col.raw_bytes(r)))
           else
             raise UnsupportedError.new("MaterializedView cannot extract #{col.class}")

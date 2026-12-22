@@ -1,5 +1,5 @@
 require "../common/stream_message"
-require "querious-columnar"
+require "querious-common"
 require "../expr/logical_expr"
 require "../physical_plan/execution_plan"
 
@@ -55,7 +55,7 @@ module Querious
   # Implement this module to plug in in-memory tables, streaming channels,
   # Kafka/NATS topics, Parquet datasets, or custom storage engines.
   module TableProvider
-    abstract def schema : Columnar::Schema
+    abstract def schema : Arrow::Schema
 
     def boundedness : Boundedness
       Boundedness::Bounded
@@ -81,8 +81,8 @@ module Querious
 
     # Optional DML write hook (`INSERT INTO ...`). Returns number of inserted rows.
     def insert_batches(
-      batches : Array(Columnar::RecordBatch),
-      pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+      batches : Array(Arrow::RecordBatch),
+      pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
     ) : Int64
       raise UnsupportedError.new("#{self.class} does not support INSERT")
     end
@@ -91,23 +91,23 @@ module Querious
   # User-Defined Table Function (UDTF) contract (`SELECT * FROM my_udtf(arg1, arg2)`).
   module TableFunction
     abstract def name : String
-    abstract def call(args : Array(ScalarValue), pool : Columnar::MemoryPool) : TableProvider
+    abstract def call(args : Array(ScalarValue), pool : Arrow::MemoryPool) : TableProvider
   end
 
   class BlockTableFunction
     include TableFunction
 
     getter name : String
-    @fn : Proc(Array(ScalarValue), Columnar::MemoryPool, TableProvider)
+    @fn : Proc(Array(ScalarValue), Arrow::MemoryPool, TableProvider)
 
     def initialize(
       @name : String,
-      &block : Array(ScalarValue), Columnar::MemoryPool -> TableProvider
+      &block : Array(ScalarValue), Arrow::MemoryPool -> TableProvider
     )
       @fn = block
     end
 
-    def call(args : Array(ScalarValue), pool : Columnar::MemoryPool) : TableProvider
+    def call(args : Array(ScalarValue), pool : Arrow::MemoryPool) : TableProvider
       @fn.call(args, pool)
     end
   end

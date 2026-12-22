@@ -1,4 +1,4 @@
-require "querious-sqlparser"
+require "sql-parser"
 require "../expr/plan_builder"
 require "../expr/udf"
 require "../expr/window_expr"
@@ -6,15 +6,80 @@ require "../physical_plan/sort"
 
 module Querious
   module SQL
-    # Translates a parsed `SQL::Statement` into a `Querious::LogicalPlan`
+    # Translates a parsed `SqlParser::Statement` into a `Querious::LogicalPlan`
     # using the active `Session`'s catalogs, schemas, and UDF registry.
     class SqlToRel
+      private alias Span = SqlParser::Span
+      private alias ParseError = SqlParser::ParseError
+      private alias SqlExpr = SqlParser::SqlExpr
+      private alias SqlIdent = SqlParser::SqlIdent
+      private alias SqlLiteral = SqlParser::SqlLiteral
+      private alias SqlInterval = SqlParser::SqlInterval
+      private alias SqlExtendedOp = SqlParser::SqlExtendedOp
+      private alias SqlExtendedBinary = SqlParser::SqlExtendedBinary
+      private alias SqlIsBool = SqlParser::SqlIsBool
+      private alias SqlArrayLiteral = SqlParser::SqlArrayLiteral
+      private alias SqlSubscript = SqlParser::SqlSubscript
+      private alias SqlGroupingSetsKind = SqlParser::SqlGroupingSetsKind
+      private alias SqlGroupingSets = SqlParser::SqlGroupingSets
+      private alias SqlUnaryOp = SqlParser::SqlUnaryOp
+      private alias SqlUnary = SqlParser::SqlUnary
+      private alias SqlBinary = SqlParser::SqlBinary
+      private alias SqlIsNull = SqlParser::SqlIsNull
+      private alias SqlBetween = SqlParser::SqlBetween
+      private alias SqlLike = SqlParser::SqlLike
+      private alias SqlInList = SqlParser::SqlInList
+      private alias SqlInSubquery = SqlParser::SqlInSubquery
+      private alias SqlExists = SqlParser::SqlExists
+      private alias SqlSubquery = SqlParser::SqlSubquery
+      private alias SqlCast = SqlParser::SqlCast
+      private alias SqlCase = SqlParser::SqlCase
+      private alias WindowFrameUnits = SqlParser::WindowFrameUnits
+      private alias WindowFrameBoundKind = SqlParser::WindowFrameBoundKind
+      private alias WindowFrameBound = SqlParser::WindowFrameBound
+      private alias SqlWindowFrame = SqlParser::SqlWindowFrame
+      private alias SqlWindowSpec = SqlParser::SqlWindowSpec
+      private alias SqlFunction = SqlParser::SqlFunction
+      private alias SelectItem = SqlParser::SelectItem
+      private alias WildcardItem = SqlParser::WildcardItem
+      private alias ExprItem = SqlParser::ExprItem
+      private alias TableFactor = SqlParser::TableFactor
+      private alias NamedTable = SqlParser::NamedTable
+      private alias WindowTvfKind = SqlParser::WindowTvfKind
+      private alias WindowTvf = SqlParser::WindowTvf
+      private alias SubqueryTable = SqlParser::SubqueryTable
+      private alias ValuesTable = SqlParser::ValuesTable
+      private alias TableFunctionFactor = SqlParser::TableFunctionFactor
+      private alias UnnestTable = SqlParser::UnnestTable
+      private alias JoinClause = SqlParser::JoinClause
+      private alias OrderByItem = SqlParser::OrderByItem
+      private alias Cte = SqlParser::Cte
+      private alias SetOpKind = SqlParser::SetOpKind
+      private alias SetOpBranch = SqlParser::SetOpBranch
+      private alias Select = SqlParser::Select
+      private alias Query = SqlParser::Query
+      private alias Statement = SqlParser::Statement
+      private alias QueryStatement = SqlParser::QueryStatement
+      private alias ExplainStatement = SqlParser::ExplainStatement
+      private alias ColumnDef = SqlParser::ColumnDef
+      private alias CreateTableStatement = SqlParser::CreateTableStatement
+      private alias CreateViewStatement = SqlParser::CreateViewStatement
+      private alias DropTableStatement = SqlParser::DropTableStatement
+      private alias DropViewStatement = SqlParser::DropViewStatement
+      private alias InsertStatement = SqlParser::InsertStatement
+      private alias DeleteStatement = SqlParser::DeleteStatement
+      private alias CopyStatement = SqlParser::CopyStatement
+      private alias ShowKind = SqlParser::ShowKind
+      private alias ShowStatement = SqlParser::ShowStatement
+      private alias DescribeStatement = SqlParser::DescribeStatement
+      private alias SetStatement = SqlParser::SetStatement
+
       # Tracks table aliases -> available column names & remapping after joins.
       private class RelationScope
         # Maps alias (e.g. "o") -> Hash(original_col_name -> resolved_col_name_in_plan_schema)
         getter aliases = {} of String => Hash(String, String)
 
-        def register(alias_name : String, schema : Columnar::Schema, name_map : Hash(String, String)? = nil) : Nil
+        def register(alias_name : String, schema : Arrow::Schema, name_map : Hash(String, String)? = nil) : Nil
           map = {} of String => String
           schema.fields.each do |f|
             map[f.name] = name_map ? (name_map[f.name]? || f.name) : f.name
@@ -125,8 +190,94 @@ module Querious
         (@session.config.enable_ident_normalization? && !quoted) ? name.downcase : name
       end
 
-      private def norm_ref(ref : TableReference) : TableReference
-        return ref unless @session.config.enable_ident_normalization?
+      private def map_table_ref(ref : SqlParser::TableReference) : TableReference
+        TableReference.new(ref.table, ref.schema, ref.catalog)
+      end
+
+      private def map_binary_op(op : SqlParser::BinaryOp) : BinaryOp
+        case op
+        when .add? then BinaryOp::Add
+        when .sub? then BinaryOp::Sub
+        when .mul? then BinaryOp::Mul
+        when .div? then BinaryOp::Div
+        when .eq?  then BinaryOp::Eq
+        when .neq? then BinaryOp::Neq
+        when .lt?  then BinaryOp::Lt
+        when .lte? then BinaryOp::Lte
+        when .gt?  then BinaryOp::Gt
+        when .gte? then BinaryOp::Gte
+        when .and? then BinaryOp::And
+        when .or?  then BinaryOp::Or
+        else
+          raise UnsupportedError.new("Unsupported binary operator #{op}")
+        end
+      end
+
+      private def map_join_type(jt : SqlParser::JoinType) : JoinType
+        case jt
+        when .inner?     then JoinType::Inner
+        when .left?      then JoinType::Left
+        when .right?     then JoinType::Right
+        when .full?      then JoinType::Full
+        when .left_semi? then JoinType::LeftSemi
+        when .left_anti? then JoinType::LeftAnti
+        else
+          raise UnsupportedError.new("Unsupported join type #{jt}")
+        end
+      end
+
+      private def map_emit_mode(em : SqlParser::EmitMode?) : EmitMode?
+        return nil unless em
+        case em
+        when .final?        then EmitMode::Final
+        when .on_watermark? then EmitMode::OnWatermark
+        when .changes?      then EmitMode::Changes
+        else
+          raise UnsupportedError.new("Unsupported emit mode #{em}")
+        end
+      end
+
+      private def map_time_unit(unit : SqlParser::TimeUnit) : Arrow::TimeUnit
+        case unit
+        when .second?      then Arrow::TimeUnit::Second
+        when .millisecond? then Arrow::TimeUnit::Millisecond
+        when .microsecond? then Arrow::TimeUnit::Microsecond
+        when .nanosecond?  then Arrow::TimeUnit::Nanosecond
+        else                    Arrow::TimeUnit::Nanosecond
+        end
+      end
+
+      private def map_data_type(dt : SqlParser::DataType) : Arrow::DataType
+        case dt.kind
+        when .boolean?   then Arrow::DataType.boolean
+        when .int8?      then Arrow::DataType.int8
+        when .int16?     then Arrow::DataType.int16
+        when .int32?     then Arrow::DataType.int32
+        when .int64?     then Arrow::DataType.int64
+        when .u_int8?    then Arrow::DataType.uint8
+        when .u_int16?   then Arrow::DataType.uint16
+        when .u_int32?   then Arrow::DataType.uint32
+        when .u_int64?   then Arrow::DataType.uint64
+        when .float32?   then Arrow::DataType.float32
+        when .float64?   then Arrow::DataType.float64
+        when .utf8?      then Arrow::DataType.utf8_view
+        when .binary?    then Arrow::DataType.binary_view
+        when .date?      then Arrow::DataType.date32
+        when .timestamp? then Arrow::DataType.timestamp(map_time_unit(dt.time_unit || SqlParser::TimeUnit::Nanosecond), dt.timezone)
+        when .interval?  then Arrow::DataType.interval(Arrow::IntervalUnit::MonthDayNano)
+        when .decimal?   then Arrow::DataType.decimal128((dt.precision || 38_u8).to_i32, (dt.scale || 0_i8).to_i32)
+        when .list?      then Arrow::DataType.list(map_data_type(dt.element_type.not_nil!))
+        else
+          raise UnsupportedError.new("Unsupported SQL data type #{dt}")
+        end
+      end
+
+      private def map_interval(iv : SqlInterval) : Arrow::IntervalMonthDayNano
+        Arrow::IntervalMonthDayNano.new(iv.months, iv.days, iv.nanoseconds)
+      end
+
+      private def norm_ref(ref : SqlParser::TableReference) : TableReference
+        return map_table_ref(ref) unless @session.config.enable_ident_normalization?
         TableReference.new(
           ref.table.downcase,
           ref.schema.try(&.downcase),
@@ -134,18 +285,19 @@ module Querious
         )
       end
 
-      private def resolve_table_with_norm(ref : TableReference) : TableProvider
+      private def resolve_table_with_norm(ref : SqlParser::TableReference) : TableProvider
+        qref = map_table_ref(ref)
         if @session.config.enable_ident_normalization?
           begin
-            return @session.resolve_table(ref)
+            return @session.resolve_table(qref)
           rescue SchemaError
             return @session.resolve_table(norm_ref(ref))
           end
         end
-        @session.resolve_table(ref)
+        @session.resolve_table(qref)
       end
 
-      private def lookup_schema_column(schema : Columnar::Schema, name : String, quoted : Bool = false) : String?
+      private def lookup_schema_column(schema : Arrow::Schema, name : String, quoted : Bool = false) : String?
         return name if schema.index_of?(name)
         if @session.config.enable_ident_normalization? && !quoted
           dn = name.downcase
@@ -157,9 +309,9 @@ module Querious
       end
 
       private def plan_create_table(stmt : CreateTableStatement) : LogicalPlan
-        ref = stmt.name_quoted? ? stmt.name : norm_ref(stmt.name)
+        ref = stmt.name_quoted? ? map_table_ref(stmt.name) : norm_ref(stmt.name)
         if @session.table_exists?(ref)
-          return Plan::EmptyRelation.new(Columnar::Schema.new([] of Columnar::Field)) if stmt.if_not_exists?
+          return Plan::EmptyRelation.new(Arrow::Schema.new([] of Arrow::Field)) if stmt.if_not_exists?
           raise SchemaError.new("Table #{ref} already exists")
         end
 
@@ -171,7 +323,7 @@ module Querious
           explicit_schema = if stmt.columns.empty?
                               nil
                             else
-                              Columnar::Schema.new(stmt.columns.map { |c| Columnar::Field.new(norm_name(c.name, c.quoted?), c.data_type, nullable: c.nullable?) })
+                              Arrow::Schema.new(stmt.columns.map { |c| Arrow::Field.new(norm_name(c.name, c.quoted?), map_data_type(c.data_type), nullable: c.nullable?) })
                             end
           provider = handler.call(@session, ref.to_s, loc, explicit_schema, stmt.options)
           @session.register_table(ref.to_s, provider)
@@ -185,42 +337,42 @@ module Querious
           tbl = MemoryTable.new(q_plan.schema, batches)
           @session.register_table(ref.to_s, tbl)
         else
-          fields = stmt.columns.map { |c| Columnar::Field.new(norm_name(c.name, c.quoted?), c.data_type, nullable: c.nullable?) }
-          tbl = MemoryTable.new(Columnar::Schema.new(fields), [] of Columnar::RecordBatch)
+          fields = stmt.columns.map { |c| Arrow::Field.new(norm_name(c.name, c.quoted?), map_data_type(c.data_type), nullable: c.nullable?) }
+          tbl = MemoryTable.new(Arrow::Schema.new(fields), [] of Arrow::RecordBatch)
           @session.register_table(ref.to_s, tbl)
         end
-        Plan::EmptyRelation.new(Columnar::Schema.new([] of Columnar::Field))
+        Plan::EmptyRelation.new(Arrow::Schema.new([] of Arrow::Field))
       end
 
       private def plan_create_view(stmt : CreateViewStatement) : LogicalPlan
-        ref = stmt.name_quoted? ? stmt.name : norm_ref(stmt.name)
+        ref = stmt.name_quoted? ? map_table_ref(stmt.name) : norm_ref(stmt.name)
         if @session.table_exists?(ref) && !stmt.or_replace?
           raise SchemaError.new("View #{ref} already exists")
         end
         col_aliases = stmt.columns.map { |c| norm_name(c) }
         view = ViewTable.new(@session, stmt.query, col_aliases)
         @session.register_table(ref.to_s, view)
-        Plan::EmptyRelation.new(Columnar::Schema.new([] of Columnar::Field))
+        Plan::EmptyRelation.new(Arrow::Schema.new([] of Arrow::Field))
       end
 
       private def plan_drop_table(stmt : DropTableStatement) : LogicalPlan
-        ref = stmt.name_quoted? ? stmt.name : norm_ref(stmt.name)
+        ref = stmt.name_quoted? ? map_table_ref(stmt.name) : norm_ref(stmt.name)
         unless @session.table_exists?(ref)
-          return Plan::EmptyRelation.new(Columnar::Schema.new([] of Columnar::Field)) if stmt.if_exists?
+          return Plan::EmptyRelation.new(Arrow::Schema.new([] of Arrow::Field)) if stmt.if_exists?
           raise SchemaError.new("Table #{ref} does not exist")
         end
         @session.deregister_table(ref.to_s, release_memory: true)
-        Plan::EmptyRelation.new(Columnar::Schema.new([] of Columnar::Field))
+        Plan::EmptyRelation.new(Arrow::Schema.new([] of Arrow::Field))
       end
 
       private def plan_drop_view(stmt : DropViewStatement) : LogicalPlan
-        ref = stmt.name_quoted? ? stmt.name : norm_ref(stmt.name)
+        ref = stmt.name_quoted? ? map_table_ref(stmt.name) : norm_ref(stmt.name)
         unless @session.table_exists?(ref)
-          return Plan::EmptyRelation.new(Columnar::Schema.new([] of Columnar::Field)) if stmt.if_exists?
+          return Plan::EmptyRelation.new(Arrow::Schema.new([] of Arrow::Field)) if stmt.if_exists?
           raise SchemaError.new("View #{ref} does not exist")
         end
         @session.deregister_table(ref.to_s, release_memory: false)
-        Plan::EmptyRelation.new(Columnar::Schema.new([] of Columnar::Field))
+        Plan::EmptyRelation.new(Arrow::Schema.new([] of Arrow::Field))
       end
 
       private def plan_insert(stmt : InsertStatement) : LogicalPlan
@@ -277,7 +429,7 @@ module Querious
           batches.each(&.release)
         end
 
-        count_schema = Columnar::Schema.new([Columnar::Field.new("count", Columnar::DataType.int64, nullable: false)])
+        count_schema = Arrow::Schema.new([Arrow::Field.new("count", Arrow::DataType.int64, nullable: false)])
         Plan::Values.new([[LiteralExpr.new(ScalarValue.from(inserted)).as(LogicalExpr)]], count_schema)
       end
 
@@ -314,7 +466,7 @@ module Querious
           end
         end
 
-        count_schema = Columnar::Schema.new([Columnar::Field.new("count", Columnar::DataType.int64, nullable: false)])
+        count_schema = Arrow::Schema.new([Arrow::Field.new("count", Arrow::DataType.int64, nullable: false)])
         Plan::Values.new([[LiteralExpr.new(ScalarValue.from(written)).as(LogicalExpr)]], count_schema)
       end
 
@@ -330,11 +482,11 @@ module Querious
       private def plan_show(stmt : ShowStatement) : LogicalPlan
         case stmt.kind
         when .tables?
-          schema = Columnar::Schema.new([
-            Columnar::Field.new("table_catalog", Columnar::DataType.utf8_view, nullable: false),
-            Columnar::Field.new("table_schema", Columnar::DataType.utf8_view, nullable: false),
-            Columnar::Field.new("table_name", Columnar::DataType.utf8_view, nullable: false),
-            Columnar::Field.new("table_type", Columnar::DataType.utf8_view, nullable: false),
+          schema = Arrow::Schema.new([
+            Arrow::Field.new("table_catalog", Arrow::DataType.utf8_view, nullable: false),
+            Arrow::Field.new("table_schema", Arrow::DataType.utf8_view, nullable: false),
+            Arrow::Field.new("table_name", Arrow::DataType.utf8_view, nullable: false),
+            Arrow::Field.new("table_type", Arrow::DataType.utf8_view, nullable: false),
           ])
           rows = [] of Array(LogicalExpr)
           @session.catalog_names.sort.each do |cat_name|
@@ -357,9 +509,9 @@ module Querious
         when .columns?
           plan_describe_schema(resolve_table_with_norm(stmt.target.not_nil!).schema)
         when .functions?
-          schema = Columnar::Schema.new([
-            Columnar::Field.new("name", Columnar::DataType.utf8_view, nullable: false),
-            Columnar::Field.new("function_type", Columnar::DataType.utf8_view, nullable: false),
+          schema = Arrow::Schema.new([
+            Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: false),
+            Arrow::Field.new("function_type", Arrow::DataType.utf8_view, nullable: false),
           ])
           rows = [] of Array(LogicalExpr)
           %w[count sum avg min max first last any_value bool_and bool_or bit_and bit_or bit_xor
@@ -385,9 +537,9 @@ module Querious
           end
           Plan::Values.new(rows, schema)
         when .all?
-          schema = Columnar::Schema.new([
-            Columnar::Field.new("name", Columnar::DataType.utf8_view, nullable: false),
-            Columnar::Field.new("value", Columnar::DataType.utf8_view, nullable: false),
+          schema = Arrow::Schema.new([
+            Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: false),
+            Arrow::Field.new("value", Arrow::DataType.utf8_view, nullable: false),
           ])
           rows = config_entries(@session.config).map do |k, v|
             [LiteralExpr.new(ScalarValue.from(k)).as(LogicalExpr), LiteralExpr.new(ScalarValue.from(v)).as(LogicalExpr)]
@@ -398,9 +550,9 @@ module Querious
           key = raw_key.lchop("querious.")
           entries = config_entries(@session.config)
           val = entries[key]? || raise SchemaError.new("Unknown configuration setting #{raw_key.inspect}")
-          schema = Columnar::Schema.new([
-            Columnar::Field.new("name", Columnar::DataType.utf8_view, nullable: false),
-            Columnar::Field.new("value", Columnar::DataType.utf8_view, nullable: false),
+          schema = Arrow::Schema.new([
+            Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: false),
+            Arrow::Field.new("value", Arrow::DataType.utf8_view, nullable: false),
           ])
           Plan::Values.new([[LiteralExpr.new(ScalarValue.from(raw_key)).as(LogicalExpr), LiteralExpr.new(ScalarValue.from(val)).as(LogicalExpr)]], schema)
         else
@@ -427,11 +579,11 @@ module Querious
         plan_describe_schema(resolve_table_with_norm(stmt.target).schema)
       end
 
-      private def plan_describe_schema(sch : Columnar::Schema) : LogicalPlan
-        out_schema = Columnar::Schema.new([
-          Columnar::Field.new("column_name", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("data_type", Columnar::DataType.utf8_view, nullable: false),
-          Columnar::Field.new("is_nullable", Columnar::DataType.utf8_view, nullable: false),
+      private def plan_describe_schema(sch : Arrow::Schema) : LogicalPlan
+        out_schema = Arrow::Schema.new([
+          Arrow::Field.new("column_name", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("data_type", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("is_nullable", Arrow::DataType.utf8_view, nullable: false),
         ])
         rows = sch.fields.map do |f|
           [
@@ -495,7 +647,7 @@ module Querious
           coalesce_batches: coalesce,
           max_recursive_cte_iterations: max_rec,
         )
-        Plan::EmptyRelation.new(Columnar::Schema.new([] of Columnar::Field))
+        Plan::EmptyRelation.new(Arrow::Schema.new([] of Arrow::Field))
       end
 
       private def apply_column_aliases(plan : LogicalPlan, aliases : Array(String)) : LogicalPlan
@@ -510,7 +662,7 @@ module Querious
       end
 
       private def plan_values(rows : Array(Array(SqlExpr)), column_aliases : Array(String) = [] of String) : Plan::Values
-        empty_schema = Columnar::Schema.new([] of Columnar::Field)
+        empty_schema = Arrow::Schema.new([] of Arrow::Field)
         empty_scope = RelationScope.new
         planned_rows = rows.map do |row|
           row.map { |e| plan_expr(e, empty_schema, empty_scope) }
@@ -762,7 +914,7 @@ module Querious
                                      plan_table_factor(from_factor)
                                    else
                                      {
-                                       Plan::EmptyRelation.new(Columnar::Schema.new([] of Columnar::Field), produce_one_row: true).as(LogicalPlan),
+                                       Plan::EmptyRelation.new(Arrow::Schema.new([] of Arrow::Field), produce_one_row: true).as(LogicalPlan),
                                        RelationScope.new,
                                        nil.as(WindowSpec?),
                                      }
@@ -845,7 +997,7 @@ module Querious
 
         pre_proj_plan = plan
         if is_aggregate
-          plan = plan_aggregate_select(plan, scope, effective_sel, window_spec, query.emit_mode)
+          plan = plan_aggregate_select(plan, scope, effective_sel, window_spec, map_emit_mode(query.emit_mode))
         elsif effective_sel.projection.any? { |item| item.is_a?(ExprItem) && contains_window?(item.expr) }
           plan = plan_window_select(plan, scope, effective_sel)
         else
@@ -1201,9 +1353,9 @@ module Querious
 
       private def references_outer_only?(
         expr : SqlExpr,
-        outer_schema : Columnar::Schema,
+        outer_schema : Arrow::Schema,
         outer_scope : RelationScope,
-        inner_schema : Columnar::Schema,
+        inner_schema : Arrow::Schema,
         inner_scope : RelationScope,
       ) : Bool
         case expr
@@ -1486,7 +1638,7 @@ module Querious
       private def eval_const_scalar(expr : SqlExpr) : ScalarValue
         case expr
         when SqlLiteral
-          expr.value
+          ScalarValue.from(expr.value)
         when SqlUnary
           if expr.op.neg?
             v = eval_const_scalar(expr.expr).value
@@ -1501,7 +1653,7 @@ module Querious
             ScalarValue.from(!v.as(Bool))
           end
         when SqlInterval
-          ScalarValue.interval(expr.to_interval)
+          ScalarValue.interval(map_interval(expr))
         else
           raise UnsupportedError.new("Table function arguments must be constant expressions, got #{expr.class}")
         end
@@ -1538,7 +1690,7 @@ module Querious
             {lc, rc}
           end
           work_left, work_right, coerced_equi, temp_cols = coerce_join_keys(left, right, equi)
-          join_plan = Plan::Join.new(work_left, work_right, coerced_equi, jc.join_type)
+          join_plan = Plan::Join.new(work_left, work_right, coerced_equi, map_join_type(jc.join_type))
           merged_scope = RelationScope.new
           merged_scope.merge_join(left_scope, right_scope, join_plan)
 
@@ -1597,8 +1749,8 @@ module Querious
           # Expand `a BETWEEN lo AND hi` into `a >= lo` and `a <= hi` for interval detection
           expanded = if c.is_a?(SqlBetween) && !c.negated?
                        [
-                         SqlBinary.new(c.expr, BinaryOp::Gte, c.low),
-                         SqlBinary.new(c.expr, BinaryOp::Lte, c.high),
+                         SqlBinary.new(c.expr, SqlParser::BinaryOp::Gte, c.low),
+                         SqlBinary.new(c.expr, SqlParser::BinaryOp::Lte, c.high),
                        ] of SqlExpr
                      else
                        [c] of SqlExpr
@@ -1636,19 +1788,20 @@ module Querious
 
         work_left, work_right, coerced_equi, temp_cols = coerce_join_keys(left, right, equi_keys)
 
+        q_join_type = map_join_type(jc.join_type)
         if !residual.empty? && (!jc.join_type.inner? || coerced_equi.empty?)
           # Non-equi join or outer join with residual ON filter -> Plan::Join(filter: ...) -> NestedLoopJoinExec!
-          temp_join = Plan::Join.new(work_left, work_right, coerced_equi, jc.join_type, interval, filter: LiteralExpr.new(ScalarValue.from(true)))
+          temp_join = Plan::Join.new(work_left, work_right, coerced_equi, q_join_type, interval, filter: LiteralExpr.new(ScalarValue.from(true)))
           merged_scope = RelationScope.new
           merged_scope.merge_join(left_scope, right_scope, temp_join)
           res_exprs = residual.map { |r| plan_expr(r, temp_join.schema, merged_scope) }
           combined = LogicalExpr.combine_conjuncts(res_exprs)
-          result : LogicalPlan = Plan::Join.new(work_left, work_right, coerced_equi, jc.join_type, interval, filter: combined)
+          result : LogicalPlan = Plan::Join.new(work_left, work_right, coerced_equi, q_join_type, interval, filter: combined)
           result = trim_temp_columns(result, temp_cols) unless temp_cols.empty?
           return {result, merged_scope}
         end
 
-        join_plan = Plan::Join.new(work_left, work_right, coerced_equi, jc.join_type, interval)
+        join_plan = Plan::Join.new(work_left, work_right, coerced_equi, q_join_type, interval)
         merged_scope = RelationScope.new
         merged_scope.merge_join(left_scope, right_scope, join_plan)
 
@@ -1736,9 +1889,9 @@ module Querious
 
       private def try_extract_equi_pair(
         expr : SqlExpr,
-        left_schema : Columnar::Schema,
+        left_schema : Arrow::Schema,
         left_scope : RelationScope,
-        right_schema : Columnar::Schema,
+        right_schema : Arrow::Schema,
         right_scope : RelationScope,
       ) : {String, String}?
         return nil unless expr.is_a?(SqlBinary) && expr.op.eq?
@@ -1763,9 +1916,9 @@ module Querious
       #   `left_ts <= right_ts [+|- INTERVAL]` -> `{left_col, right_col, false, offset_ns}`
       private def try_extract_interval_bound(
         expr : SqlExpr,
-        left_schema : Columnar::Schema,
+        left_schema : Arrow::Schema,
         left_scope : RelationScope,
-        right_schema : Columnar::Schema,
+        right_schema : Arrow::Schema,
         right_scope : RelationScope,
       ) : {String, String, Bool, Int64}?
         return nil unless expr.is_a?(SqlBinary) && (expr.op.gte? || expr.op.lte?)
@@ -1784,7 +1937,7 @@ module Querious
 
       private def extract_col_plus_interval(
         expr : SqlExpr,
-        schema : Columnar::Schema,
+        schema : Arrow::Schema,
         scope : RelationScope,
       ) : {String?, Int64}
         case expr
@@ -1805,7 +1958,7 @@ module Querious
 
       private def resolve_ident_in_side(
         ident : SqlIdent,
-        schema : Columnar::Schema,
+        schema : Arrow::Schema,
         scope : RelationScope,
       ) : String?
         if ident.parts.size == 2
@@ -1826,9 +1979,9 @@ module Querious
         end
       end
 
-      private def resolve_ordinal_column(expr : SqlExpr, schema : Columnar::Schema) : LogicalExpr?
+      private def resolve_ordinal_column(expr : SqlExpr, schema : Arrow::Schema) : LogicalExpr?
         return nil unless expr.is_a?(SqlLiteral)
-        v = expr.value.value
+        v = expr.value
         ord = case v
               when Int64 then v
               when Int32 then v.to_i64
@@ -1881,7 +2034,7 @@ module Querious
           resolved_sql : SqlExpr = g
 
           if g.is_a?(SqlLiteral)
-            v = g.value.value
+            v = g.value
             ord = case v
                   when Int64 then v
                   when Int32 then v.to_i64
@@ -2047,7 +2200,7 @@ module Querious
         raise SchemaError.new("GROUPING SETS expanded to empty set list") if expanded_sets.empty?
 
         # Map all unique grouping expressions across all sets to their LogicalExpr & data type
-        all_group_types = {} of String => Columnar::DataType
+        all_group_types = {} of String => Arrow::DataType
         expanded_sets.each do |gs|
           gs.each do |g|
             le = plan_expr(g, in_schema, scope)
@@ -2125,7 +2278,7 @@ module Querious
         acc
       end
 
-      private def default_grouping_item_name(expr : SqlExpr, schema : Columnar::Schema, scope : RelationScope, idx : Int32) : String
+      private def default_grouping_item_name(expr : SqlExpr, schema : Arrow::Schema, scope : RelationScope, idx : Int32) : String
         case expr
         when SqlIdent
           expr.parts.last
@@ -2140,7 +2293,7 @@ module Querious
 
       private def extract_aggregates(
         expr : SqlExpr,
-        schema : Columnar::Schema,
+        schema : Arrow::Schema,
         scope : RelationScope,
         agg_exprs : Array(LogicalExpr),
         agg_by_key : Hash(String, String),
@@ -2203,8 +2356,8 @@ module Querious
 
       private def extract_windows_post_agg(
         expr : SqlExpr,
-        in_schema : Columnar::Schema,
-        agg_schema : Columnar::Schema,
+        in_schema : Arrow::Schema,
+        agg_schema : Arrow::Schema,
         scope : RelationScope,
         group_names : Hash(String, String),
         agg_by_key : Hash(String, String),
@@ -2253,8 +2406,8 @@ module Querious
       private def build_window_expr_post_agg(
         fn : SqlFunction,
         over : SqlWindowSpec,
-        in_schema : Columnar::Schema,
-        agg_schema : Columnar::Schema,
+        in_schema : Arrow::Schema,
+        agg_schema : Arrow::Schema,
         scope : RelationScope,
         group_names : Hash(String, String),
         agg_by_key : Hash(String, String),
@@ -2301,14 +2454,14 @@ module Querious
 
       private def plan_post_agg_expr(
         expr : SqlExpr,
-        in_schema : Columnar::Schema,
-        agg_schema : Columnar::Schema,
+        in_schema : Arrow::Schema,
+        agg_schema : Arrow::Schema,
         scope : RelationScope,
         group_names : Hash(String, String),
         agg_by_key : Hash(String, String),
         select_aliases : Hash(String, SqlExpr)? = nil,
         active_grouping_keys : Set(String)? = nil,
-        all_group_types : Hash(String, Columnar::DataType)? = nil,
+        all_group_types : Hash(String, Arrow::DataType)? = nil,
         win_by_key : Hash(String, String)? = nil,
       ) : LogicalExpr
         # If the whole non-aggregate expression matches a GROUP BY expression (e.g. COALESCE(...), CASE ... END),
@@ -2377,13 +2530,13 @@ module Querious
             raise SchemaError.new("Column #{resolved.output_name.inspect} must appear in GROUP BY or an aggregate function")
           end
         when SqlLiteral
-          LiteralExpr.new(expr.value)
+          LiteralExpr.new(ScalarValue.from(expr.value))
         when SqlInterval
-          LiteralExpr.new(ScalarValue.interval(expr.to_interval))
+          LiteralExpr.new(ScalarValue.interval(map_interval(expr)))
         when SqlBinary
           l = plan_post_agg_expr(expr.left, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key)
           r = plan_post_agg_expr(expr.right, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key)
-          BinaryExpr.new(l, expr.op, r)
+          BinaryExpr.new(l, map_binary_op(expr.op), r)
         when SqlExtendedBinary
           l = plan_post_agg_expr(expr.left, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key)
           r = plan_post_agg_expr(expr.right, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key)
@@ -2393,7 +2546,7 @@ module Querious
           expr.op.not? ? NotExpr.new(inner) : BinaryExpr.new(LiteralExpr.new(ScalarValue.from(0_i64)), BinaryOp::Sub, inner)
         when SqlCast
           inner = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key)
-          CastExpr.new(inner, expr.data_type)
+          CastExpr.new(inner, map_data_type(expr.data_type))
         when SqlIsNull
           inner = plan_post_agg_expr(expr.expr, in_schema, agg_schema, scope, group_names, agg_by_key, select_aliases, active_grouping_keys, all_group_types, win_by_key)
           IsNullExpr.new(inner, expr.negated?)
@@ -2438,7 +2591,7 @@ module Querious
 
       private def build_projection_list(
         items : Array(SelectItem),
-        schema : Columnar::Schema,
+        schema : Arrow::Schema,
         scope : RelationScope,
       ) : Array(LogicalExpr)
         out = [] of LogicalExpr
@@ -2476,16 +2629,16 @@ module Querious
 
       private def plan_expr(
         expr : SqlExpr,
-        schema : Columnar::Schema,
+        schema : Arrow::Schema,
         scope : RelationScope,
       ) : LogicalExpr
         case expr
         when SqlIdent
           plan_ident(expr, schema, scope)
         when SqlLiteral
-          LiteralExpr.new(expr.value)
+          LiteralExpr.new(ScalarValue.from(expr.value))
         when SqlInterval
-          LiteralExpr.new(ScalarValue.interval(expr.to_interval))
+          LiteralExpr.new(ScalarValue.interval(map_interval(expr)))
         when SqlUnary
           inner = plan_expr(expr.expr, schema, scope)
           if expr.op.not?
@@ -2494,7 +2647,7 @@ module Querious
             BinaryExpr.new(LiteralExpr.new(ScalarValue.from(0_i64)), BinaryOp::Sub, inner)
           end
         when SqlBinary
-          BinaryExpr.new(plan_expr(expr.left, schema, scope), expr.op, plan_expr(expr.right, schema, scope))
+          BinaryExpr.new(plan_expr(expr.left, schema, scope), map_binary_op(expr.op), plan_expr(expr.right, schema, scope))
         when SqlExtendedBinary
           ExtendedBinaryExpr.new(plan_expr(expr.left, schema, scope), map_extended_op(expr.op), plan_expr(expr.right, schema, scope))
         when SqlIsNull
@@ -2518,7 +2671,7 @@ module Querious
           between = val.gte(lo).and(val.lte(hi))
           expr.negated? ? between.not : between
         when SqlCast
-          CastExpr.new(plan_expr(expr.expr, schema, scope), expr.data_type)
+          CastExpr.new(plan_expr(expr.expr, schema, scope), map_data_type(expr.data_type))
         when SqlCase
           branches = Array({LogicalExpr, LogicalExpr}).new(expr.branches.size)
           expr.branches.each do |c, v|
@@ -2526,6 +2679,28 @@ module Querious
           end
           else_e = expr.else_expr.try { |e| plan_expr(e, schema, scope) }
           CaseExpr.new(branches, else_e)
+        when SqlParser::SqlTrim
+          fn_name = case expr.trim_where
+                    when SqlParser::TrimWhere::Leading  then "ltrim"
+                    when SqlParser::TrimWhere::Trailing then "rtrim"
+                    else                                     "trim"
+                    end
+          trim_args = [plan_expr(expr.expr, schema, scope).as(LogicalExpr)]
+          if what = expr.trim_what
+            trim_args << plan_expr(what, schema, scope).as(LogicalExpr)
+          end
+          plan_scalar_function(fn_name, trim_args)
+        when SqlParser::SqlSubstring
+          sub_args = [plan_expr(expr.expr, schema, scope).as(LogicalExpr)]
+          if from_e = expr.from_expr
+            sub_args << plan_expr(from_e, schema, scope).as(LogicalExpr)
+          elsif expr.for_expr
+            sub_args << LiteralExpr.new(ScalarValue.new(Arrow::DataType.int64, 1_i64)).as(LogicalExpr)
+          end
+          if for_e = expr.for_expr
+            sub_args << plan_expr(for_e, schema, scope).as(LogicalExpr)
+          end
+          plan_scalar_function("substring", sub_args)
         when SqlFunction
           if agg = try_build_aggregate(expr, schema, scope)
             return agg
@@ -2540,7 +2715,7 @@ module Querious
 
       private def plan_ident(
         ident : SqlIdent,
-        schema : Columnar::Schema,
+        schema : Arrow::Schema,
         scope : RelationScope,
       ) : LogicalExpr
         if ident.parts.size == 1
@@ -2560,6 +2735,17 @@ module Querious
             if resolved_col.nil? && @session.config.enable_ident_normalization? && !ident.quoted_at?(1)
               tbl_map.each { |k, v| resolved_col = v if k.downcase == p1_norm }
             end
+            if resolved_col.nil? && ident.parts.size >= 3
+              rest_dot = ident.parts[1..].join(".")
+              if col = tbl_map[rest_dot]?
+                return ColumnExpr.new(col)
+              end
+              if resolver = @session.compound_ident_resolver
+                if custom = resolver.call(ident.parts[1..], schema)
+                  return custom
+                end
+              end
+            end
             resolved_col ||= raise SchemaError.new("Column #{p1.inspect} not found in #{p0.inspect}")
             acc : LogicalExpr = ColumnExpr.new(resolved_col)
             (2...ident.parts.size).each do |i|
@@ -2576,6 +2762,13 @@ module Querious
                 acc2 = GetFieldExpr.new(acc2, norm_name(ident.parts[i], ident.quoted_at?(i)))
               end
               return acc2
+            end
+          end
+
+          # 3. Optional session-level compound identifier resolver (e.g. dotted OTel attributes)
+          if resolver = @session.compound_ident_resolver
+            if custom = resolver.call(ident.parts, schema)
+              return custom
             end
           end
 
@@ -2678,7 +2871,7 @@ module Querious
 
       private def extract_windows(
         expr : SqlExpr,
-        schema : Columnar::Schema,
+        schema : Arrow::Schema,
         scope : RelationScope,
         win_exprs : Array(LogicalExpr),
         win_by_key : Hash(String, String),
@@ -2723,7 +2916,7 @@ module Querious
 
       private def plan_post_window_expr(
         expr : SqlExpr,
-        schema : Columnar::Schema,
+        schema : Arrow::Schema,
         scope : RelationScope,
         win_by_key : Hash(String, String),
       ) : LogicalExpr
@@ -2739,7 +2932,7 @@ module Querious
         when SqlBinary
           BinaryExpr.new(
             plan_post_window_expr(expr.left, schema, scope, win_by_key),
-            expr.op,
+            map_binary_op(expr.op),
             plan_post_window_expr(expr.right, schema, scope, win_by_key)
           )
         when SqlExtendedBinary
@@ -2752,7 +2945,7 @@ module Querious
           inner = plan_post_window_expr(expr.expr, schema, scope, win_by_key)
           expr.op.not? ? NotExpr.new(inner) : BinaryExpr.new(LiteralExpr.new(ScalarValue.from(0_i64)), BinaryOp::Sub, inner)
         when SqlCast
-          CastExpr.new(plan_post_window_expr(expr.expr, schema, scope, win_by_key), expr.data_type)
+          CastExpr.new(plan_post_window_expr(expr.expr, schema, scope, win_by_key), map_data_type(expr.data_type))
         when SqlIsNull
           IsNullExpr.new(plan_post_window_expr(expr.expr, schema, scope, win_by_key), expr.negated?)
         when SqlIsBool
@@ -2765,7 +2958,7 @@ module Querious
       private def build_window_expr(
         fn : SqlFunction,
         over : SqlWindowSpec,
-        schema : Columnar::Schema,
+        schema : Arrow::Schema,
         scope : RelationScope,
       ) : WindowExpr
         wfunc, udwf = resolve_window_func(fn)
@@ -2796,7 +2989,7 @@ module Querious
         elsif up == "NULLIF"
           raise ParseError.new("NULLIF expects 2 arguments, got #{args.size}", Span.new(1, 1, 0)) unless args.size == 2
           cond = BinaryExpr.new(args[0], BinaryOp::Eq, args[1]).as(LogicalExpr)
-          null_lit = LiteralExpr.new(ScalarValue.null(Columnar::DataType.null)).as(LogicalExpr)
+          null_lit = LiteralExpr.new(ScalarValue.null(Arrow::DataType.null)).as(LogicalExpr)
           return CaseExpr.new([{cond, null_lit}], args[0])
         end
         udf = @session.udf?(name) || raise UnsupportedError.new("Unknown SQL function #{name.inspect}")
@@ -2825,7 +3018,7 @@ module Querious
         q_arg = fn.args[1]
         case q_arg
         when SqlLiteral
-          v = q_arg.value.value
+          v = q_arg.value
           case v
           when Float64 then v
           when Float32 then v.to_f64
@@ -2840,7 +3033,7 @@ module Querious
 
       private def try_build_aggregate(
         fn : SqlFunction,
-        schema : Columnar::Schema,
+        schema : Arrow::Schema,
         scope : RelationScope,
       ) : AggregateExpr?
         flt = fn.filter.try { |f| plan_expr(f, schema, scope) }
@@ -2938,8 +3131,8 @@ module Querious
           end
           delim = if fn.args.size == 2
                     d_arg = fn.args[1]
-                    if d_arg.is_a?(SqlLiteral) && d_arg.value.value.is_a?(String)
-                      d_arg.value.value.as(String)
+                    if d_arg.is_a?(SqlLiteral) && d_arg.value.is_a?(String)
+                      d_arg.value.as(String)
                     else
                       raise ParseError.new("STRING_AGG delimiter must be a string literal", Span.new(1, 1, 0))
                     end

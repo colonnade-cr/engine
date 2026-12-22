@@ -4,19 +4,19 @@ describe "Querious SQL Window Functions (OVER)" do
   it "evaluates ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, running SUM/AVG, and partition COUNT" do
     with_checked_pool do |pool|
       session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
       ])
 
       # east: (ts=1, 10), (ts=2, 10), (ts=3, 30)
       # west: (ts=1, 50), (ts=2, 20)
-      batch = Querious::Columnar::RecordBatch.new(schema, [
-        Querious::Columnar::Utf8ViewArray.from_values(["east", "west", "east", "east", "west"], pool: pool),
-        Querious::Columnar::Int64Array.from_values([1_i64, 1_i64, 2_i64, 3_i64, 2_i64], pool: pool),
-        Querious::Columnar::Float64Array.from_values([10.0, 50.0, 10.0, 30.0, 20.0], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
+      batch = Arrow::RecordBatch.new(schema, [
+        Arrow::Utf8ViewArray.from_values(["east", "west", "east", "east", "west"], pool: pool),
+        Arrow::Int64Array.from_values([1_i64, 1_i64, 2_i64, 3_i64, 2_i64], pool: pool),
+        Arrow::Float64Array.from_values([10.0, 50.0, 10.0, 30.0, 20.0], pool: pool),
+      ] of Arrow::ColumnArray)
       tbl = session.register_batches("sales", schema, [batch])
 
       sql = <<-SQL
@@ -39,21 +39,21 @@ describe "Querious SQL Window Functions (OVER)" do
       out = session.collect(session.sql(sql))
       b = out[0]
 
-      b["region"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["east", "east", "east", "west", "west"])
-      b["ts"].as(Querious::Columnar::Int64Array).to_a.should eq([1_i64, 2_i64, 3_i64, 1_i64, 2_i64])
-      b["rn"].as(Querious::Columnar::Int64Array).to_a.should eq([1_i64, 2_i64, 3_i64, 1_i64, 2_i64])
+      b["region"].as(Arrow::Utf8ViewArray).to_a.should eq(["east", "east", "east", "west", "west"])
+      b["ts"].as(Arrow::Int64Array).to_a.should eq([1_i64, 2_i64, 3_i64, 1_i64, 2_i64])
+      b["rn"].as(Arrow::Int64Array).to_a.should eq([1_i64, 2_i64, 3_i64, 1_i64, 2_i64])
 
       # east amounts [10, 10, 30] -> RANK=[1, 1, 3], DENSE_RANK=[1, 1, 2]
       # west amounts [50, 20] -> RANK=[2, 1], DENSE_RANK=[2, 1]
-      b["rnk"].as(Querious::Columnar::Int64Array).to_a.should eq([1_i64, 1_i64, 3_i64, 2_i64, 1_i64])
-      b["drnk"].as(Querious::Columnar::Int64Array).to_a.should eq([1_i64, 1_i64, 2_i64, 2_i64, 1_i64])
+      b["rnk"].as(Arrow::Int64Array).to_a.should eq([1_i64, 1_i64, 3_i64, 2_i64, 1_i64])
+      b["drnk"].as(Arrow::Int64Array).to_a.should eq([1_i64, 1_i64, 2_i64, 2_i64, 1_i64])
 
-      b["prev_amt"].as(Querious::Columnar::Float64Array).to_a.should eq([nil, 10.0, 10.0, nil, 50.0])
-      b["next_amt"].as(Querious::Columnar::Float64Array).to_a.should eq([10.0, 30.0, nil, 20.0, nil])
-      b["run_sum"].as(Querious::Columnar::Float64Array).to_a.should eq([10.0, 20.0, 50.0, 50.0, 70.0])
-      b["part_cnt"].as(Querious::Columnar::Int64Array).to_a.should eq([3_i64, 3_i64, 3_i64, 2_i64, 2_i64])
+      b["prev_amt"].as(Arrow::Float64Array).to_a.should eq([nil, 10.0, 10.0, nil, 50.0])
+      b["next_amt"].as(Arrow::Float64Array).to_a.should eq([10.0, 30.0, nil, 20.0, nil])
+      b["run_sum"].as(Arrow::Float64Array).to_a.should eq([10.0, 20.0, 50.0, 50.0, 70.0])
+      b["part_cnt"].as(Arrow::Int64Array).to_a.should eq([3_i64, 3_i64, 3_i64, 2_i64, 2_i64])
 
-      avgs = b["run_avg"].as(Querious::Columnar::Float64Array).to_a
+      avgs = b["run_avg"].as(Arrow::Float64Array).to_a
       avgs[0].not_nil!.should be_close(10.0, 1e-9)
       avgs[1].not_nil!.should be_close(10.0, 1e-9)
       avgs[2].not_nil!.should be_close(50.0 / 3.0, 1e-9)

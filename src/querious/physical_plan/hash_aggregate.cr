@@ -1,5 +1,5 @@
 require "./execution_plan"
-require "querious-columnar"
+require "querious-common"
 require "../physical_expr/physical_expr"
 require "../physical_expr/accumulator"
 require "../physical_expr/retractable_accumulator"
@@ -18,10 +18,10 @@ module Querious
       getter func : AggregateFunc
       getter arg_expr : PhysicalExpr?
       getter second_arg_expr : PhysicalExpr?
-      getter arg_type : Columnar::DataType?
-      getter second_arg_type : Columnar::DataType?
+      getter arg_type : Arrow::DataType?
+      getter second_arg_type : Arrow::DataType?
       getter output_name : String
-      getter output_type : Columnar::DataType
+      getter output_type : Arrow::DataType
       getter state_indices : Array(Int32)
       getter quantile : Float64
       getter delimiter : String
@@ -33,12 +33,12 @@ module Querious
         @func : AggregateFunc,
         @arg_expr : PhysicalExpr?,
         @output_name : String,
-        @arg_type : Columnar::DataType? = nil,
+        @arg_type : Arrow::DataType? = nil,
         @state_indices : Array(Int32) = [] of Int32,
         @quantile : Float64 = 0.5,
         @delimiter : String = ",",
         @second_arg_expr : PhysicalExpr? = nil,
-        @second_arg_type : Columnar::DataType? = nil,
+        @second_arg_type : Arrow::DataType? = nil,
         @filter_expr : PhysicalExpr? = nil,
         @order_by : Array({PhysicalExpr, Bool, Bool}) = [] of {PhysicalExpr, Bool, Bool},
         @udaf : AggregateUDF? = nil,
@@ -48,7 +48,7 @@ module Querious
         @output_type = AccumulatorFactory.output_type(@func, @arg_type, @udaf, @second_arg_type)
       end
 
-      def state_types : Array(Columnar::DataType)
+      def state_types : Array(Arrow::DataType)
         AccumulatorFactory.state_types(@func, @arg_type, @udaf, @second_arg_type)
       end
 
@@ -57,7 +57,7 @@ module Querious
         AccumulatorFactory.supports_partial_merge?(@func, @udaf)
       end
 
-      def create_accumulator(pool : Columnar::MemoryPool) : GroupsAccumulator
+      def create_accumulator(pool : Arrow::MemoryPool) : GroupsAccumulator
         AccumulatorFactory.create(@func, @arg_type, pool, @quantile, @delimiter, @udaf, @second_arg_type)
       end
     end
@@ -77,7 +77,7 @@ module Querious
       getter input : ExecutionPlan
       getter group_exprs : Array(PhysicalExpr)
       getter aggr_specs : Array(PhysicalAggregateSpec)
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter window : WindowSpec?
       getter mode : AggregateMode
       getter emit_mode : EmitMode
@@ -88,7 +88,7 @@ module Querious
         @input : ExecutionPlan,
         @group_exprs : Array(PhysicalExpr),
         @aggr_specs : Array(PhysicalAggregateSpec),
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
         @window : WindowSpec? = nil,
         @mode : AggregateMode = AggregateMode::Single,
         @emit_mode : EmitMode = @window ? EmitMode::OnWatermark : EmitMode::Final,
@@ -207,10 +207,10 @@ module Querious
       # Decodes grouped keys from `FlatGroupTable`, preserving `DictionaryArray`
       # output types when any group key column has a dictionary schema type.
       protected def self.decode_group_keys(
-        tbl : Columnar::FlatGroupTable,
-        group_types : Array(Columnar::DataType),
-        pool : Columnar::MemoryPool,
-      ) : Array(Columnar::ColumnArray)
+        tbl : Querious::FlatGroupTable,
+        group_types : Array(Arrow::DataType),
+        pool : Arrow::MemoryPool,
+      ) : Array(Arrow::ColumnArray)
         has_dict = group_types.any?(&.kind.dictionary?)
         return tbl.decode_keys(group_types, pool) unless has_dict
 
@@ -221,17 +221,17 @@ module Querious
             next unless dt.kind.dictionary?
             val_col = decoded[i]
             n = val_col.length
-            keys_buf = Columnar::AlignedBuffer.allocate(n.to_i64 * sizeof(Int32), pool: pool, zero: false)
+            keys_buf = Arrow::AlignedBuffer.allocate(n.to_i64 * sizeof(Int32), pool: pool, zero: false)
             keys_ptr = keys_buf.as_ptr(Int32)
             n.times { |k| keys_ptr[k] = k }
-            keys_arr = Columnar::Int32Array.new(keys_buf, n, nil)
+            keys_arr = Arrow::Int32Array.new(keys_buf, n, nil)
             validity = begin
               val_col.validity.try(&.retain)
             rescue ex
               keys_arr.release
               raise ex
             end
-            decoded[i] = Columnar::DictionaryArray.new(keys_arr, val_col, validity, dt)
+            decoded[i] = Arrow::DictionaryArray.new(keys_arr, val_col, validity, dt)
           end
           decoded
         rescue ex
@@ -244,7 +244,7 @@ module Querious
       # Bounded Hash Aggregation Stream
       # ------------------------------------------------------------------
       private class BoundedHashAggStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
 
         SPILL_PARTITIONS = 16
 
@@ -252,7 +252,7 @@ module Querious
         @group_exprs : Array(PhysicalExpr)
         @aggr_specs : Array(PhysicalAggregateSpec)
         @mode : AggregateMode
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
         @cancellation : CancellationToken
         @max_groups : Int64?
         @disk : DiskManager?
@@ -261,27 +261,27 @@ module Querious
         @operator_id : String
         @partition : Int32
         @restore_epoch : UInt64?
-        @table : Columnar::FlatGroupTable?
+        @table : Querious::FlatGroupTable?
         @accumulators : Array(GroupsAccumulator)
-        @group_types : Array(Columnar::DataType)
+        @group_types : Array(Arrow::DataType)
         @spill_buckets = Array(Array(SpillFile)).new(SPILL_PARTITIONS) { [] of SpillFile }
         @has_spilled = false
         @merging_spills = false
         @merge_bucket_idx = 0
         @merged_total_groups : Int64 = 0_i64
-        @spill_schema : Columnar::Schema? = nil
+        @spill_schema : Arrow::Schema? = nil
         @spill_state_ranges = [] of {Int32, Int32}
         @approx_state_bytes : Int64 = 0_i64
         @ready = Deque(StreamMessage).new
-        @group_ids_buf : Columnar::AlignedBuffer? = nil
+        @group_ids_buf : Arrow::AlignedBuffer? = nil
         @group_ids_cap : Int32 = 0
-        @group_cols_scratch = [] of Columnar::ColumnArray
+        @group_cols_scratch = [] of Arrow::ColumnArray
         @group_cols_owned = [] of Bool
-        @cached_dict_values : Columnar::ColumnArray? = nil
+        @cached_dict_values : Arrow::ColumnArray? = nil
         @dict_code_to_gid = [] of Int32
         @dict_null_gid : Int32 = -1
-        @cached_pair_dict0 : Columnar::ColumnArray? = nil
-        @cached_pair_dict1 : Columnar::ColumnArray? = nil
+        @cached_pair_dict0 : Arrow::ColumnArray? = nil
+        @cached_pair_dict1 : Arrow::ColumnArray? = nil
         @pair_dict_keys = [] of UInt64
         @pair_dict_gids = [] of Int32
         @pair_dict_count : Int32 = 0
@@ -290,9 +290,9 @@ module Querious
         @pair_key_heap : Bytes? = nil
         # Direct off-GC unboxed Int64 group table fast path (avoids RowEncoder + FlatGroupTable arena)
         @use_i64_table : Bool = false
-        @i64_keys : Columnar::AlignedBuffer? = nil    # Int64[@i64_cap]
-        @i64_gids : Columnar::AlignedBuffer? = nil    # Int32[@i64_cap], -1 = empty
-        @i64_ordered : Columnar::AlignedBuffer? = nil # Int64[@i64_ord_cap]
+        @i64_keys : Arrow::AlignedBuffer? = nil    # Int64[@i64_cap]
+        @i64_gids : Arrow::AlignedBuffer? = nil    # Int32[@i64_cap], -1 = empty
+        @i64_ordered : Arrow::AlignedBuffer? = nil # Int64[@i64_ord_cap]
         @i64_cap : Int32 = 0
         @i64_ord_cap : Int32 = 0
         @i64_shift : Int32 = 56
@@ -323,10 +323,10 @@ module Querious
           @use_i64_table = @group_exprs.size == 1 &&
                            (@group_types[0].kind.int64? || @group_types[0].kind.timestamp? || @group_types[0].kind.duration?) &&
                            @disk.nil? && @spill_budget.nil? && @state_store.nil?
-          tbl : Columnar::FlatGroupTable? = nil
+          tbl : Querious::FlatGroupTable? = nil
           accs = Array(GroupsAccumulator).new(@aggr_specs.size)
           begin
-            tbl = (@group_exprs.empty? || @use_i64_table) ? nil : Columnar::FlatGroupTable.new(pool: @pool, max_groups: @max_groups)
+            tbl = (@group_exprs.empty? || @use_i64_table) ? nil : Querious::FlatGroupTable.new(pool: @pool, max_groups: @max_groups)
             @aggr_specs.each { |s| accs << s.create_accumulator(@pool) }
           rescue ex
             tbl.try(&.release)
@@ -362,7 +362,7 @@ module Querious
           cleanup_spills
           until @ready.empty?
             msg = @ready.shift
-            msg.release if msg.is_a?(Columnar::RecordBatch)
+            msg.release if msg.is_a?(Arrow::RecordBatch)
           end
           @input.close
         end
@@ -388,7 +388,7 @@ module Querious
                 @finished = true
                 return
               end
-            when Columnar::RecordBatch
+            when Arrow::RecordBatch
               begin
                 accumulate_batch(msg) unless msg.empty?
                 maybe_spill_partial
@@ -418,13 +418,13 @@ module Querious
           s_schema = ensure_spill_schema
           io = IO::Memory.new
           if total_groups > 0
-            cols = [] of Columnar::ColumnArray
+            cols = [] of Arrow::ColumnArray
             begin
               if tbl = @table
                 cols.concat(HashAggregateExec.decode_group_keys(tbl, @group_types, @pool))
               end
               @accumulators.each { |acc| cols.concat(acc.state(total_groups, @pool)) }
-              batch = Columnar::RecordBatch.new(s_schema, cols, total_groups, nil)
+              batch = Arrow::RecordBatch.new(s_schema, cols, total_groups, nil)
             rescue ex
               cols.each(&.release)
               raise ex
@@ -457,7 +457,7 @@ module Querious
               gids = Array(Int32).new(batch.row_count, 0)
               @aggr_specs.each_with_index do |_, idx|
                 start_col, cnt = @spill_state_ranges[idx]
-                state_cols = Array(Columnar::ColumnArray).new(cnt) { |k| batch[start_col + k] }
+                state_cols = Array(Arrow::ColumnArray).new(cnt) { |k| batch[start_col + k] }
                 @accumulators[idx].merge_batch(state_cols, gids.to_unsafe, batch.row_count, 1)
               end
             end
@@ -483,11 +483,11 @@ module Querious
             !@group_exprs.empty? && @aggr_specs.all?(&.supports_partial_merge?)
         end
 
-        private def ensure_spill_schema : Columnar::Schema
+        private def ensure_spill_schema : Arrow::Schema
           if s = @spill_schema
             return s
           end
-          fields = [] of Columnar::Field
+          fields = [] of Arrow::Field
           @group_exprs.each_with_index do |_, idx|
             fields << @schema[idx]
           end
@@ -495,11 +495,11 @@ module Querious
           @aggr_specs.each_with_index do |spec, a_idx|
             start_idx = fields.size
             spec.state_types.each_with_index do |st_dt, s_idx|
-              fields << Columnar::Field.new("__spill_#{a_idx}_#{s_idx}", st_dt, nullable: true)
+              fields << Arrow::Field.new("__spill_#{a_idx}_#{s_idx}", st_dt, nullable: true)
             end
             @spill_state_ranges << {start_idx, fields.size - start_idx}
           end
-          @spill_schema = Columnar::Schema.new(fields)
+          @spill_schema = Arrow::Schema.new(fields)
         end
 
         private def maybe_spill_partial : Nil
@@ -521,14 +521,14 @@ module Querious
           return if total_groups == 0
 
           s_schema = ensure_spill_schema
-          cols = [] of Columnar::ColumnArray
+          cols = [] of Arrow::ColumnArray
           begin
             group_cols = HashAggregateExec.decode_group_keys(tbl, @group_types, @pool)
             cols.concat(group_cols)
             @accumulators.each do |acc|
               cols.concat(acc.state(total_groups, @pool))
             end
-            batch = Columnar::RecordBatch.new(s_schema, cols, total_groups, nil)
+            batch = Arrow::RecordBatch.new(s_schema, cols, total_groups, nil)
           rescue ex
             cols.each(&.release)
             raise ex
@@ -537,12 +537,12 @@ module Querious
           begin
             # Hash-partition spilled group states across SPILL_PARTITIONS buckets
             # so merge only holds 1/SPILL_PARTITIONS of distinct groups in RAM at a time.
-            key_cols = Array(Columnar::ColumnArray).new(@group_exprs.size) { |i| batch[i] }
-            encoded = Columnar::RowEncoder.encode(key_cols, total_groups, @pool)
+            key_cols = Array(Arrow::ColumnArray).new(@group_exprs.size) { |i| batch[i] }
+            encoded = Arrow::RowEncoder.encode(key_cols, total_groups, @pool)
             buckets = Array(Array(UInt32)).new(SPILL_PARTITIONS) { [] of UInt32 }
             begin
               total_groups.times do |r|
-                h = Columnar::RowEncoder.hash_bytes(encoded.row_ptr(r), encoded.row_len(r))
+                h = Arrow::RowEncoder.hash_bytes(encoded.row_ptr(r), encoded.row_len(r))
                 buckets[(h % SPILL_PARTITIONS.to_u64).to_i32] << r.to_u32
               end
             ensure
@@ -552,12 +552,12 @@ module Querious
             SPILL_PARTITIONS.times do |p|
               rows = buckets[p]
               next if rows.empty?
-              sel = Columnar::SelectionVector.from_indices(rows, pool: @pool)
+              sel = Arrow::SelectionVector.from_indices(rows, pool: @pool)
               begin
-                part_cols = Array(Columnar::ColumnArray).new(batch.columns.size)
+                part_cols = Array(Arrow::ColumnArray).new(batch.columns.size)
                 begin
-                  batch.columns.each { |c| part_cols << Columnar::Kernels.take(c, sel, @pool) }
-                  part_batch = Columnar::RecordBatch.new(s_schema, part_cols, rows.size, nil)
+                  batch.columns.each { |c| part_cols << Arrow::Kernels.take(c, sel, @pool) }
+                  part_batch = Arrow::RecordBatch.new(s_schema, part_cols, rows.size, nil)
                 rescue ex
                   part_cols.each(&.release)
                   raise ex
@@ -580,10 +580,10 @@ module Querious
           release_state
           @approx_state_bytes = 0_i64
           if recreate_state
-            new_tbl : Columnar::FlatGroupTable? = nil
+            new_tbl : Querious::FlatGroupTable? = nil
             new_accs = Array(GroupsAccumulator).new(@aggr_specs.size)
             begin
-              new_tbl = Columnar::FlatGroupTable.new(pool: @pool, max_groups: @max_groups)
+              new_tbl = Querious::FlatGroupTable.new(pool: @pool, max_groups: @max_groups)
               @aggr_specs.each { |s| new_accs << s.create_accumulator(@pool) }
             rescue ex
               new_tbl.try(&.release)
@@ -607,7 +607,7 @@ module Querious
             files = @spill_buckets[p]
             next if files.empty?
 
-            tbl = Columnar::FlatGroupTable.new(pool: @pool, max_groups: @max_groups)
+            tbl = Querious::FlatGroupTable.new(pool: @pool, max_groups: @max_groups)
             accs = Array(GroupsAccumulator).new(@aggr_specs.size)
             begin
               @aggr_specs.each { |s| accs << s.create_accumulator(@pool) }
@@ -638,7 +638,7 @@ module Querious
                 @merged_total_groups += total_groups.to_i64
                 check_max_groups!(@merged_total_groups)
 
-                cols = [] of Columnar::ColumnArray
+                cols = [] of Arrow::ColumnArray
                 begin
                   cols.concat(HashAggregateExec.decode_group_keys(tbl, @group_types, @pool))
                   accs.each do |acc|
@@ -648,7 +648,7 @@ module Querious
                       cols << acc.evaluate(total_groups, @pool)
                     end
                   end
-                  return Columnar::RecordBatch.new(@schema, cols, total_groups, nil)
+                  return Arrow::RecordBatch.new(@schema, cols, total_groups, nil)
                 rescue ex
                   cols.each(&.release)
                   raise ex
@@ -669,21 +669,21 @@ module Querious
         end
 
         private def merge_partial_spill_batch(
-          batch : Columnar::RecordBatch,
-          tbl : Columnar::FlatGroupTable,
+          batch : Arrow::RecordBatch,
+          tbl : Querious::FlatGroupTable,
           accs : Array(GroupsAccumulator),
         ) : Nil
           row_count = batch.row_count
-          gids_buf = Columnar::AlignedBuffer.allocate(row_count * sizeof(Int32), pool: @pool, zero: false)
+          gids_buf = Arrow::AlignedBuffer.allocate(row_count * sizeof(Int32), pool: @pool, zero: false)
           gids_ptr = gids_buf.as_ptr(Int32)
           begin
-            group_cols = Array(Columnar::ColumnArray).new(@group_exprs.size) { |i| batch[i] }
-            encoded = Columnar::RowEncoder.encode(group_cols, row_count, @pool)
+            group_cols = Array(Arrow::ColumnArray).new(@group_exprs.size) { |i| batch[i] }
+            encoded = Arrow::RowEncoder.encode(group_cols, row_count, @pool)
             begin
               row_count.times do |r|
                 ptr = encoded.row_ptr(r)
                 len = encoded.row_len(r)
-                h = Columnar::RowEncoder.hash_bytes(ptr, len)
+                h = Arrow::RowEncoder.hash_bytes(ptr, len)
                 gid, _ = tbl.find_or_insert(ptr, len, h)
                 gids_ptr[r] = gid
               end
@@ -696,7 +696,7 @@ module Querious
 
             @aggr_specs.each_with_index do |_, idx|
               start_col, cnt = @spill_state_ranges[idx]
-              state_cols = Array(Columnar::ColumnArray).new(cnt) { |k| batch[start_col + k] }
+              state_cols = Array(Arrow::ColumnArray).new(cnt) { |k| batch[start_col + k] }
               accs[idx].merge_batch(state_cols, gids_ptr, row_count, total_groups)
             end
           ensure
@@ -724,13 +724,13 @@ module Querious
           @group_ids_buf = nil
           @group_ids_cap = 0
           cap = Math.max(row_count, 1024)
-          nb = Columnar::AlignedBuffer.allocate(cap.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+          nb = Arrow::AlignedBuffer.allocate(cap.to_i64 * sizeof(Int32), pool: @pool, zero: false)
           @group_ids_buf = nb
           @group_ids_cap = cap
           nb.as_ptr(Int32)
         end
 
-        private def accumulate_batch(batch : Columnar::RecordBatch) : Nil
+        private def accumulate_batch(batch : Arrow::RecordBatch) : Nil
           row_count = batch.row_count
           gids_ptr = ensure_group_ids_buf(row_count)
           no_sel = batch.selection.nil?
@@ -740,14 +740,14 @@ module Querious
             ge0 = @group_exprs[0]
             if no_sel && ge0.is_a?(PhysicalColumn)
               raw = batch[ge0.index]
-              if raw.is_a?(Columnar::Int64Array)
+              if raw.is_a?(Arrow::Int64Array)
                 assign_direct_i64_groups(raw, row_count, gids_ptr)
-              elsif raw.is_a?(Columnar::NullColumnArray)
+              elsif raw.is_a?(Arrow::NullColumnArray)
                 assign_direct_i64_all_null(row_count, gids_ptr)
               else
                 mat = Querious.materialize_if_constant(raw, @pool)
                 begin
-                  assign_direct_i64_groups(mat.as(Columnar::Int64Array), row_count, gids_ptr)
+                  assign_direct_i64_groups(mat.as(Arrow::Int64Array), row_count, gids_ptr)
                 ensure
                   mat.release unless mat.same?(raw)
                 end
@@ -755,12 +755,12 @@ module Querious
             else
               raw = ge0.evaluate(batch, @pool)
               begin
-                if raw.is_a?(Columnar::NullColumnArray)
+                if raw.is_a?(Arrow::NullColumnArray)
                   assign_direct_i64_all_null(row_count, gids_ptr)
                 else
                   mat = Querious.materialize_if_constant(raw, @pool)
                   begin
-                    assign_direct_i64_groups(mat.as(Columnar::Int64Array), row_count, gids_ptr)
+                    assign_direct_i64_groups(mat.as(Arrow::Int64Array), row_count, gids_ptr)
                   ensure
                     mat.release unless mat.same?(raw)
                   end
@@ -774,13 +774,13 @@ module Querious
           elsif tbl = @table
             if @group_exprs.size == 1 &&
                (ge0 = @group_exprs[0]).is_a?(PhysicalColumn) &&
-               (raw_dict = batch[ge0.index]).is_a?(Columnar::DictionaryArray) &&
+               (raw_dict = batch[ge0.index]).is_a?(Arrow::DictionaryArray) &&
                assign_single_dict_groups(raw_dict, row_count, tbl, gids_ptr, batch.selection)
               # Handled via dictionary-preserving direct code -> group_id fast path
             elsif @group_exprs.size == 2 &&
                   (ge0 = @group_exprs[0]).is_a?(PhysicalColumn) &&
                   (ge1 = @group_exprs[1]).is_a?(PhysicalColumn) &&
-                  (batch[ge0.index].is_a?(Columnar::DictionaryArray) || batch[ge1.index].is_a?(Columnar::DictionaryArray)) &&
+                  (batch[ge0.index].is_a?(Arrow::DictionaryArray) || batch[ge1.index].is_a?(Arrow::DictionaryArray)) &&
                   assign_pair_dict_groups(batch[ge0.index], batch[ge1.index], row_count, tbl, gids_ptr, batch.selection)
               # Handled via dictionary-preserving 2-key fast path
             else
@@ -792,7 +792,7 @@ module Querious
                 @group_exprs.each do |ge|
                   if no_sel && ge.is_a?(PhysicalColumn)
                     raw = batch[ge.index]
-                    if raw.is_a?(Columnar::ConstantArray)
+                    if raw.is_a?(Arrow::ConstantArray)
                       group_cols << Querious.materialize_if_constant(raw, @pool)
                       group_owned << true
                     else
@@ -801,7 +801,7 @@ module Querious
                     end
                   else
                     raw = ge.evaluate(batch, @pool)
-                    if raw.is_a?(Columnar::ConstantArray)
+                    if raw.is_a?(Arrow::ConstantArray)
                       begin
                         group_cols << Querious.materialize_if_constant(raw, @pool)
                       ensure
@@ -819,12 +819,12 @@ module Querious
                 elsif group_cols.size == 2 && assign_pair_group_ids(group_cols[0], group_cols[1], row_count, tbl, gids_ptr)
                   # Handled via zero-allocation two-key fast path
                 else
-                  encoded = Columnar::RowEncoder.encode(group_cols, row_count, @pool)
+                  encoded = Arrow::RowEncoder.encode(group_cols, row_count, @pool)
                   begin
                     row_count.times do |r|
                       ptr = encoded.row_ptr(r)
                       len = encoded.row_len(r)
-                      h = Columnar::RowEncoder.hash_bytes(ptr, len)
+                      h = Arrow::RowEncoder.hash_bytes(ptr, len)
                       gid, _ = tbl.find_or_insert(ptr, len, h)
                       gids_ptr[r] = gid
                     end
@@ -852,12 +852,12 @@ module Querious
           @aggr_specs.each_with_index do |spec, idx|
             acc = @accumulators[idx]
             if @mode.final?
-              state_cols = Array(Columnar::ColumnArray).new(spec.state_indices.size)
+              state_cols = Array(Arrow::ColumnArray).new(spec.state_indices.size)
               owned_state = !no_sel
               begin
                 spec.state_indices.each do |si|
                   if sel = batch.selection
-                    state_cols << Columnar::Kernels.take(batch[si], sel, @pool)
+                    state_cols << Arrow::Kernels.take(batch[si], sel, @pool)
                   else
                     state_cols << batch[si]
                   end
@@ -875,7 +875,7 @@ module Querious
                 begin
                   f_dense = Querious.materialize_if_constant(f_raw, @pool)
                   begin
-                    f_bool = f_dense.as(Columnar::BooleanArray)
+                    f_bool = f_dense.as(Arrow::BooleanArray)
                     rows_kept = [] of Int32
                     gids_kept = [] of Int32
                     row_count.times do |r|
@@ -899,7 +899,7 @@ module Querious
                 raw_arg = arg_expr.evaluate(batch, @pool)
                 arg_arr = Querious.materialize_if_constant(raw_arg, @pool)
                 raw_arg.release unless arg_arr.same?(raw_arg)
-                order_cols = Array(Columnar::ColumnArray).new(spec.order_by.size)
+                order_cols = Array(Arrow::ColumnArray).new(spec.order_by.size)
                 order_dirs = Array({Bool, Bool}).new(spec.order_by.size)
                 begin
                   spec.order_by.each do |oe, asc, nf|
@@ -950,7 +950,7 @@ module Querious
               elsif arg_expr = spec.arg_expr
                 if no_sel && arg_expr.is_a?(PhysicalColumn)
                   raw_arg = batch[arg_expr.index]
-                  if raw_arg.is_a?(Columnar::ConstantArray)
+                  if raw_arg.is_a?(Arrow::ConstantArray)
                     arg_arr = Querious.materialize_if_constant(raw_arg, @pool)
                     begin
                       if fr = filtered_rows
@@ -997,27 +997,27 @@ module Querious
         end
 
         private def assign_single_group_ids(
-          col : Columnar::ColumnArray,
+          col : Arrow::ColumnArray,
           row_count : Int32,
-          tbl : Columnar::FlatGroupTable,
+          tbl : Querious::FlatGroupTable,
           gids_ptr : Pointer(Int32),
         ) : Bool
           case col
-          when Columnar::DictionaryArray
+          when Arrow::DictionaryArray
             assign_single_dict_groups(col, row_count, tbl, gids_ptr, nil)
-          when Columnar::Utf8ViewArray
+          when Arrow::Utf8ViewArray
             assign_single_utf8_groups(col, row_count, tbl, gids_ptr)
             true
-          when Columnar::Int64Array
+          when Arrow::Int64Array
             assign_single_prim_groups(col, row_count, tbl, gids_ptr)
             true
-          when Columnar::UInt64Array
+          when Arrow::UInt64Array
             assign_single_prim_groups(col, row_count, tbl, gids_ptr)
             true
-          when Columnar::Int32Array
+          when Arrow::Int32Array
             assign_single_prim_groups(col, row_count, tbl, gids_ptr)
             true
-          when Columnar::UInt32Array
+          when Arrow::UInt32Array
             assign_single_prim_groups(col, row_count, tbl, gids_ptr)
             true
           else
@@ -1025,37 +1025,37 @@ module Querious
           end
         end
 
-        private def same_dictionary?(cached : Columnar::ColumnArray?, incoming : Columnar::ColumnArray) : Bool
+        private def same_dictionary?(cached : Arrow::ColumnArray?, incoming : Arrow::ColumnArray) : Bool
           return false unless cached
           return true if cached.same?(incoming)
           return false unless cached.length == incoming.length && cached.null_count == incoming.null_count
           case cached
-          when Columnar::Utf8ViewArray
-            incoming.is_a?(Columnar::Utf8ViewArray) && cached.views_ptr == incoming.views_ptr
-          when Columnar::BinaryViewArray
-            incoming.is_a?(Columnar::BinaryViewArray) && cached.views_ptr == incoming.views_ptr
-          when Columnar::Int64Array
-            incoming.is_a?(Columnar::Int64Array) && cached.values_ptr == incoming.values_ptr
-          when Columnar::UInt64Array
-            incoming.is_a?(Columnar::UInt64Array) && cached.values_ptr == incoming.values_ptr
-          when Columnar::Int32Array
-            incoming.is_a?(Columnar::Int32Array) && cached.values_ptr == incoming.values_ptr
-          when Columnar::UInt32Array
-            incoming.is_a?(Columnar::UInt32Array) && cached.values_ptr == incoming.values_ptr
-          when Columnar::Int16Array
-            incoming.is_a?(Columnar::Int16Array) && cached.values_ptr == incoming.values_ptr
-          when Columnar::UInt16Array
-            incoming.is_a?(Columnar::UInt16Array) && cached.values_ptr == incoming.values_ptr
-          when Columnar::Int8Array
-            incoming.is_a?(Columnar::Int8Array) && cached.values_ptr == incoming.values_ptr
-          when Columnar::UInt8Array
-            incoming.is_a?(Columnar::UInt8Array) && cached.values_ptr == incoming.values_ptr
-          when Columnar::Float64Array
-            incoming.is_a?(Columnar::Float64Array) && cached.values_ptr == incoming.values_ptr
-          when Columnar::Float32Array
-            incoming.is_a?(Columnar::Float32Array) && cached.values_ptr == incoming.values_ptr
-          when Columnar::BooleanArray
-            incoming.is_a?(Columnar::BooleanArray) && cached.values.buffer.data_ptr == incoming.values.buffer.data_ptr
+          when Arrow::Utf8ViewArray
+            incoming.is_a?(Arrow::Utf8ViewArray) && cached.views_ptr == incoming.views_ptr
+          when Arrow::BinaryViewArray
+            incoming.is_a?(Arrow::BinaryViewArray) && cached.views_ptr == incoming.views_ptr
+          when Arrow::Int64Array
+            incoming.is_a?(Arrow::Int64Array) && cached.values_ptr == incoming.values_ptr
+          when Arrow::UInt64Array
+            incoming.is_a?(Arrow::UInt64Array) && cached.values_ptr == incoming.values_ptr
+          when Arrow::Int32Array
+            incoming.is_a?(Arrow::Int32Array) && cached.values_ptr == incoming.values_ptr
+          when Arrow::UInt32Array
+            incoming.is_a?(Arrow::UInt32Array) && cached.values_ptr == incoming.values_ptr
+          when Arrow::Int16Array
+            incoming.is_a?(Arrow::Int16Array) && cached.values_ptr == incoming.values_ptr
+          when Arrow::UInt16Array
+            incoming.is_a?(Arrow::UInt16Array) && cached.values_ptr == incoming.values_ptr
+          when Arrow::Int8Array
+            incoming.is_a?(Arrow::Int8Array) && cached.values_ptr == incoming.values_ptr
+          when Arrow::UInt8Array
+            incoming.is_a?(Arrow::UInt8Array) && cached.values_ptr == incoming.values_ptr
+          when Arrow::Float64Array
+            incoming.is_a?(Arrow::Float64Array) && cached.values_ptr == incoming.values_ptr
+          when Arrow::Float32Array
+            incoming.is_a?(Arrow::Float32Array) && cached.values_ptr == incoming.values_ptr
+          when Arrow::BooleanArray
+            incoming.is_a?(Arrow::BooleanArray) && cached.values.buffer.data_ptr == incoming.values.buffer.data_ptr
           else
             false
           end
@@ -1065,18 +1065,18 @@ module Querious
         # directly to a `FlatGroupTable` group_id via an L1-resident `Array(Int32)` lookup
         # table, inserting into `tbl` at most once per unique dictionary entry.
         private def assign_single_dict_groups(
-          dict : Columnar::DictionaryArray,
+          dict : Arrow::DictionaryArray,
           row_count : Int32,
-          tbl : Columnar::FlatGroupTable,
+          tbl : Querious::FlatGroupTable,
           gids_ptr : Pointer(Int32),
-          sel : Columnar::SelectionVector? = nil,
+          sel : Arrow::SelectionVector? = nil,
         ) : Bool
           vals = dict.values
-          unless vals.is_a?(Columnar::Utf8ViewArray) ||
-                 vals.is_a?(Columnar::Int64Array) ||
-                 vals.is_a?(Columnar::UInt64Array) ||
-                 vals.is_a?(Columnar::Int32Array) ||
-                 vals.is_a?(Columnar::UInt32Array)
+          unless vals.is_a?(Arrow::Utf8ViewArray) ||
+                 vals.is_a?(Arrow::Int64Array) ||
+                 vals.is_a?(Arrow::UInt64Array) ||
+                 vals.is_a?(Arrow::Int32Array) ||
+                 vals.is_a?(Arrow::UInt32Array)
             return false
           end
 
@@ -1161,9 +1161,9 @@ module Querious
         end
 
         @[NoInline]
-        private def resolve_dict_null(tbl : Columnar::FlatGroupTable) : Int32
+        private def resolve_dict_null(tbl : Querious::FlatGroupTable) : Int32
           null_byte = 0_u8
-          null_hash = Columnar::RowEncoder.hash_bytes(pointerof(null_byte), 1)
+          null_hash = Arrow::RowEncoder.hash_bytes(pointerof(null_byte), 1)
           gid, _ = tbl.find_or_insert(pointerof(null_byte), 1, null_hash)
           @dict_null_gid = gid
           gid
@@ -1171,9 +1171,9 @@ module Querious
 
         @[NoInline]
         private def resolve_dict_code(
-          vals : Columnar::ColumnArray,
+          vals : Arrow::ColumnArray,
           code : Int32,
-          tbl : Columnar::FlatGroupTable,
+          tbl : Querious::FlatGroupTable,
           c2g : Pointer(Int32),
         ) : Int32
           if vals.null?(code)
@@ -1184,18 +1184,18 @@ module Querious
           end
 
           gid = case vals
-                when Columnar::Utf8ViewArray
+                when Arrow::Utf8ViewArray
                   raw = vals.raw_bytes(code)
-                  h = Columnar::RowEncoder.hash_utf8_key(raw.to_unsafe, raw.size)
+                  h = Arrow::RowEncoder.hash_utf8_key(raw.to_unsafe, raw.size)
                   g, _ = tbl.find_or_insert_utf8(raw.to_unsafe, raw.size, h)
                   g
-                when Columnar::Int64Array
+                when Arrow::Int64Array
                   insert_dict_prim_key(vals.raw_value(code), tbl)
-                when Columnar::UInt64Array
+                when Arrow::UInt64Array
                   insert_dict_prim_key(vals.raw_value(code), tbl)
-                when Columnar::Int32Array
+                when Arrow::Int32Array
                   insert_dict_prim_key(vals.raw_value(code), tbl)
-                when Columnar::UInt32Array
+                when Arrow::UInt32Array
                   insert_dict_prim_key(vals.raw_value(code), tbl)
                 else
                   raise UnsupportedError.new("Unsupported dictionary value type #{vals.class}")
@@ -1204,27 +1204,27 @@ module Querious
           gid
         end
 
-        private def insert_dict_prim_key(val : T, tbl : Columnar::FlatGroupTable) : Int32 forall T
+        private def insert_dict_prim_key(val : T, tbl : Querious::FlatGroupTable) : Int32 forall T
           stack = uninitialized StaticArray(UInt8, 16)
           sptr = stack.to_unsafe
           key_len = 1 + sizeof(T)
           sptr[0] = 1_u8
           (sptr + 1).as(Pointer(T)).value = val
-          h = Columnar::RowEncoder.hash_bytes(sptr, key_len)
+          h = Arrow::RowEncoder.hash_bytes(sptr, key_len)
           gid, _ = tbl.find_or_insert(sptr, key_len, h)
           gid
         end
 
         private def assign_single_prim_groups(
-          col : Columnar::PrimitiveArray(T),
+          col : Arrow::PrimitiveArray(T),
           row_count : Int32,
-          tbl : Columnar::FlatGroupTable,
+          tbl : Querious::FlatGroupTable,
           gids_ptr : Pointer(Int32),
         ) : Nil forall T
           stack = uninitialized StaticArray(UInt8, 16)
           sptr = stack.to_unsafe
           null_byte = 0_u8
-          null_hash = Columnar::RowEncoder.hash_bytes(pointerof(null_byte), 1)
+          null_hash = Arrow::RowEncoder.hash_bytes(pointerof(null_byte), 1)
           has_nulls = col.null_count > 0
           vptr = col.values_ptr
           key_len = 1 + sizeof(T)
@@ -1236,7 +1236,7 @@ module Querious
             else
               sptr[0] = 1_u8
               (sptr + 1).as(Pointer(T)).value = vptr[r]
-              h = Columnar::RowEncoder.hash_bytes(sptr, key_len)
+              h = Arrow::RowEncoder.hash_bytes(sptr, key_len)
               gid, _ = tbl.find_or_insert(sptr, key_len, h)
               gids_ptr[r] = gid
             end
@@ -1244,16 +1244,16 @@ module Querious
         end
 
         private def assign_pair_group_ids(
-          col0 : Columnar::ColumnArray,
-          col1 : Columnar::ColumnArray,
+          col0 : Arrow::ColumnArray,
+          col1 : Arrow::ColumnArray,
           row_count : Int32,
-          tbl : Columnar::FlatGroupTable,
+          tbl : Querious::FlatGroupTable,
           gids_ptr : Pointer(Int32),
         ) : Bool
-          if col0.is_a?(Columnar::DictionaryArray) || col1.is_a?(Columnar::DictionaryArray)
+          if col0.is_a?(Arrow::DictionaryArray) || col1.is_a?(Arrow::DictionaryArray)
             return assign_pair_dict_groups(col0, col1, row_count, tbl, gids_ptr, nil)
           end
-          if col0.is_a?(Columnar::Utf8ViewArray) && col1.is_a?(Columnar::Utf8ViewArray) &&
+          if col0.is_a?(Arrow::Utf8ViewArray) && col1.is_a?(Arrow::Utf8ViewArray) &&
              col0.null_count == 0 && col1.null_count == 0
             assign_pair_utf8_groups(col0, col1, row_count, tbl, gids_ptr)
             return true
@@ -1264,21 +1264,21 @@ module Querious
         DICT_NULL_CODE     =          0xFFFF_FFFF_u32
         PAIR_DICT_FIB_MULT = 11400714819323198485_u64
 
-        private def dict_cell_supported?(col : Columnar::ColumnArray) : Bool
+        private def dict_cell_supported?(col : Arrow::ColumnArray) : Bool
           case col
-          when Columnar::Utf8ViewArray,
-               Columnar::BinaryViewArray,
-               Columnar::Int8Array,
-               Columnar::Int16Array,
-               Columnar::Int32Array,
-               Columnar::Int64Array,
-               Columnar::UInt8Array,
-               Columnar::UInt16Array,
-               Columnar::UInt32Array,
-               Columnar::UInt64Array,
-               Columnar::Float32Array,
-               Columnar::Float64Array,
-               Columnar::BooleanArray
+          when Arrow::Utf8ViewArray,
+               Arrow::BinaryViewArray,
+               Arrow::Int8Array,
+               Arrow::Int16Array,
+               Arrow::Int32Array,
+               Arrow::Int64Array,
+               Arrow::UInt8Array,
+               Arrow::UInt16Array,
+               Arrow::UInt32Array,
+               Arrow::UInt64Array,
+               Arrow::Float32Array,
+               Arrow::Float64Array,
+               Arrow::BooleanArray
             true
           else
             false
@@ -1293,14 +1293,14 @@ module Querious
         #   a 32/64-bit integer primitive, uses a 64-slot 2-way stack cache keyed by
         #   `(dict_code, other_key)` to bypass RowEncoder and FlatGroupTable probing.
         private def assign_pair_dict_groups(
-          col0 : Columnar::ColumnArray,
-          col1 : Columnar::ColumnArray,
+          col0 : Arrow::ColumnArray,
+          col1 : Arrow::ColumnArray,
           row_count : Int32,
-          tbl : Columnar::FlatGroupTable,
+          tbl : Querious::FlatGroupTable,
           gids_ptr : Pointer(Int32),
-          sel : Columnar::SelectionVector? = nil,
+          sel : Arrow::SelectionVector? = nil,
         ) : Bool
-          if col0.is_a?(Columnar::DictionaryArray) && col1.is_a?(Columnar::DictionaryArray)
+          if col0.is_a?(Arrow::DictionaryArray) && col1.is_a?(Arrow::DictionaryArray)
             d0 = col0.dictionary_size
             d1 = col1.dictionary_size
             if d0 <= 4096 && d1 <= 4096 && dict_cell_supported?(col0.values) && dict_cell_supported?(col1.values)
@@ -1310,39 +1310,39 @@ module Querious
             return false
           end
 
-          if col0.is_a?(Columnar::DictionaryArray) && dict_cell_supported?(col0.values)
+          if col0.is_a?(Arrow::DictionaryArray) && dict_cell_supported?(col0.values)
             case col1
-            when Columnar::Utf8ViewArray
+            when Arrow::Utf8ViewArray
               assign_pair_dict_utf8_groups(col0, col1, dict_first: true, row_count: row_count, tbl: tbl, gids_ptr: gids_ptr, sel: sel)
               return true
-            when Columnar::Int64Array
+            when Arrow::Int64Array
               assign_pair_dict_prim_groups(col0, col1, dict_first: true, row_count: row_count, tbl: tbl, gids_ptr: gids_ptr, sel: sel)
               return true
-            when Columnar::UInt64Array
+            when Arrow::UInt64Array
               assign_pair_dict_prim_groups(col0, col1, dict_first: true, row_count: row_count, tbl: tbl, gids_ptr: gids_ptr, sel: sel)
               return true
-            when Columnar::Int32Array
+            when Arrow::Int32Array
               assign_pair_dict_prim_groups(col0, col1, dict_first: true, row_count: row_count, tbl: tbl, gids_ptr: gids_ptr, sel: sel)
               return true
-            when Columnar::UInt32Array
+            when Arrow::UInt32Array
               assign_pair_dict_prim_groups(col0, col1, dict_first: true, row_count: row_count, tbl: tbl, gids_ptr: gids_ptr, sel: sel)
               return true
             end
-          elsif col1.is_a?(Columnar::DictionaryArray) && dict_cell_supported?(col1.values)
+          elsif col1.is_a?(Arrow::DictionaryArray) && dict_cell_supported?(col1.values)
             case col0
-            when Columnar::Utf8ViewArray
+            when Arrow::Utf8ViewArray
               assign_pair_dict_utf8_groups(col1, col0, dict_first: false, row_count: row_count, tbl: tbl, gids_ptr: gids_ptr, sel: sel)
               return true
-            when Columnar::Int64Array
+            when Arrow::Int64Array
               assign_pair_dict_prim_groups(col1, col0, dict_first: false, row_count: row_count, tbl: tbl, gids_ptr: gids_ptr, sel: sel)
               return true
-            when Columnar::UInt64Array
+            when Arrow::UInt64Array
               assign_pair_dict_prim_groups(col1, col0, dict_first: false, row_count: row_count, tbl: tbl, gids_ptr: gids_ptr, sel: sel)
               return true
-            when Columnar::Int32Array
+            when Arrow::Int32Array
               assign_pair_dict_prim_groups(col1, col0, dict_first: false, row_count: row_count, tbl: tbl, gids_ptr: gids_ptr, sel: sel)
               return true
-            when Columnar::UInt32Array
+            when Arrow::UInt32Array
               assign_pair_dict_prim_groups(col1, col0, dict_first: false, row_count: row_count, tbl: tbl, gids_ptr: gids_ptr, sel: sel)
               return true
             end
@@ -1351,7 +1351,7 @@ module Querious
           false
         end
 
-        private def ensure_pair_dict_cache!(vals0 : Columnar::ColumnArray, vals1 : Columnar::ColumnArray) : Nil
+        private def ensure_pair_dict_cache!(vals0 : Arrow::ColumnArray, vals1 : Arrow::ColumnArray) : Nil
           if same_dictionary?(@cached_pair_dict0, vals0) && same_dictionary?(@cached_pair_dict1, vals1) && !@pair_dict_gids.empty?
             return
           end
@@ -1408,12 +1408,12 @@ module Querious
         end
 
         private def assign_pair_both_dict_groups(
-          dict0 : Columnar::DictionaryArray,
-          dict1 : Columnar::DictionaryArray,
+          dict0 : Arrow::DictionaryArray,
+          dict1 : Arrow::DictionaryArray,
           row_count : Int32,
-          tbl : Columnar::FlatGroupTable,
+          tbl : Querious::FlatGroupTable,
           gids_ptr : Pointer(Int32),
-          sel : Columnar::SelectionVector?,
+          sel : Arrow::SelectionVector?,
         ) : Nil
           vals0 = dict0.values
           vals1 = dict1.values
@@ -1566,13 +1566,13 @@ module Querious
 
         # Mixed 2-key fast path: one `DictionaryArray` + one `Utf8ViewArray`.
         private def assign_pair_dict_utf8_groups(
-          dict : Columnar::DictionaryArray,
-          utf8 : Columnar::Utf8ViewArray,
+          dict : Arrow::DictionaryArray,
+          utf8 : Arrow::Utf8ViewArray,
           dict_first : Bool,
           row_count : Int32,
-          tbl : Columnar::FlatGroupTable,
+          tbl : Querious::FlatGroupTable,
           gids_ptr : Pointer(Int32),
-          sel : Columnar::SelectionVector?,
+          sel : Arrow::SelectionVector?,
         ) : Nil
           vals = dict.values
           keys_ptr = dict.keys.values_ptr
@@ -1583,7 +1583,7 @@ module Querious
           sel_ptr = sel.try(&.indices_ptr)
 
           c_code = StaticArray(UInt32, 64).new(0_u32)
-          c_sv = StaticArray(Columnar::StringView, 64).new(Columnar::StringView.new)
+          c_sv = StaticArray(Arrow::StringView, 64).new(Arrow::StringView.new)
           c_ptr = StaticArray(Pointer(UInt8), 64).new(Pointer(UInt8).null)
           c_unull = StaticArray(UInt8, 64).new(0_u8)
           c_gid = StaticArray(Int32, 64).new(-1)
@@ -1607,10 +1607,10 @@ module Querious
                       code
                     end
             unull = (utf8_has_nulls && utf8.null?(phys)) ? 1_u8 : 0_u8
-            sv = unull == 1_u8 ? Columnar::StringView.new : vptr[phys]
+            sv = unull == 1_u8 ? Arrow::StringView.new : vptr[phys]
             sv_h = if unull == 1_u8
                      0_u32
-                   elsif sv.length <= Columnar::StringView::INLINE_MAX_LEN
+                   elsif sv.length <= Arrow::StringView::INLINE_MAX_LEN
                      sv.prefix ^ sv.word_a.to_u32! ^ sv.word_b.to_u32! ^ sv.length.to_u32
                    else
                      sv.prefix ^ sv.length.to_u32
@@ -1634,9 +1634,9 @@ module Querious
                   if sv.word_a == ev.word_a && sv.word_b == ev.word_b
                     matched_gid = g
                     break
-                  elsif sv.length > Columnar::StringView::INLINE_MAX_LEN
+                  elsif sv.length > Arrow::StringView::INLINE_MAX_LEN
                     raw = utf8.raw_bytes(phys)
-                    if Columnar::AlignedLibC.memcmp((raw.to_unsafe + 4).as(Void*), (cp[slot] + 4).as(Void*), (sv.length - 4).to_u64) == 0
+                    if Arrow::AlignedLibC.memcmp((raw.to_unsafe + 4).as(Void*), (cp[slot] + 4).as(Void*), (sv.length - 4).to_u64) == 0
                       matched_gid = g
                       break
                     end
@@ -1679,13 +1679,13 @@ module Querious
 
         # Mixed 2-key fast path: one `DictionaryArray` + one 32/64-bit integer primitive.
         private def assign_pair_dict_prim_groups(
-          dict : Columnar::DictionaryArray,
-          prim : Columnar::PrimitiveArray(T),
+          dict : Arrow::DictionaryArray,
+          prim : Arrow::PrimitiveArray(T),
           dict_first : Bool,
           row_count : Int32,
-          tbl : Columnar::FlatGroupTable,
+          tbl : Querious::FlatGroupTable,
           gids_ptr : Pointer(Int32),
-          sel : Columnar::SelectionVector?,
+          sel : Arrow::SelectionVector?,
         ) : Nil forall T
           vals = dict.values
           keys_ptr = dict.keys.values_ptr
@@ -1767,11 +1767,11 @@ module Querious
 
         @[NoInline]
         private def resolve_pair_dict_entry(
-          col0 : Columnar::ColumnArray,
+          col0 : Arrow::ColumnArray,
           idx0 : UInt32,
-          col1 : Columnar::ColumnArray,
+          col1 : Arrow::ColumnArray,
           idx1 : UInt32,
-          tbl : Columnar::FlatGroupTable,
+          tbl : Querious::FlatGroupTable,
         ) : Int32
           null0 = idx0 == DICT_NULL_CODE || col0.null?(idx0.to_i32)
           null1 = idx1 == DICT_NULL_CODE || col1.null?(idx1.to_i32)
@@ -1803,75 +1803,75 @@ module Querious
             write_encoded_cell(kptr + len0, col1, idx1.to_i32)
           end
 
-          h = Columnar::RowEncoder.hash_bytes(kptr, key_len)
+          h = Arrow::RowEncoder.hash_bytes(kptr, key_len)
           gid, _ = tbl.find_or_insert(kptr, key_len, h)
           gid
         end
 
         @[AlwaysInline]
-        private def encoded_cell_size(col : Columnar::ColumnArray, row : Int32) : Int32
+        private def encoded_cell_size(col : Arrow::ColumnArray, row : Int32) : Int32
           case col
-          when Columnar::Utf8ViewArray   then 5 + col.raw_bytes(row).size
-          when Columnar::BinaryViewArray then 5 + col.raw_bytes(row).size
-          when Columnar::Int8Array       then 2
-          when Columnar::UInt8Array      then 2
-          when Columnar::BooleanArray    then 2
-          when Columnar::Int16Array      then 3
-          when Columnar::UInt16Array     then 3
-          when Columnar::Int32Array      then 5
-          when Columnar::UInt32Array     then 5
-          when Columnar::Float32Array    then 5
-          when Columnar::Int64Array      then 9
-          when Columnar::UInt64Array     then 9
-          when Columnar::Float64Array    then 9
-          else                                raise UnsupportedError.new("Unsupported 2-key dictionary cell type #{col.class}")
+          when Arrow::Utf8ViewArray   then 5 + col.raw_bytes(row).size
+          when Arrow::BinaryViewArray then 5 + col.raw_bytes(row).size
+          when Arrow::Int8Array       then 2
+          when Arrow::UInt8Array      then 2
+          when Arrow::BooleanArray    then 2
+          when Arrow::Int16Array      then 3
+          when Arrow::UInt16Array     then 3
+          when Arrow::Int32Array      then 5
+          when Arrow::UInt32Array     then 5
+          when Arrow::Float32Array    then 5
+          when Arrow::Int64Array      then 9
+          when Arrow::UInt64Array     then 9
+          when Arrow::Float64Array    then 9
+          else                             raise UnsupportedError.new("Unsupported 2-key dictionary cell type #{col.class}")
           end
         end
 
         @[AlwaysInline]
-        private def write_encoded_cell(dst : Pointer(UInt8), col : Columnar::ColumnArray, row : Int32) : Nil
+        private def write_encoded_cell(dst : Pointer(UInt8), col : Arrow::ColumnArray, row : Int32) : Nil
           dst[0] = 1_u8
           case col
-          when Columnar::Utf8ViewArray
+          when Arrow::Utf8ViewArray
             raw = col.raw_bytes(row)
             len_u32 = raw.size.to_u32
             Intrinsics.memcpy((dst + 1).as(Void*), pointerof(len_u32).as(Void*), 4_u64, false)
-            Columnar::AlignedLibC.memcpy((dst + 5).as(Void*), raw.to_unsafe.as(Void*), raw.size.to_u64) if raw.size > 0
-          when Columnar::BinaryViewArray
+            Arrow::AlignedLibC.memcpy((dst + 5).as(Void*), raw.to_unsafe.as(Void*), raw.size.to_u64) if raw.size > 0
+          when Arrow::BinaryViewArray
             raw = col.raw_bytes(row)
             len_u32 = raw.size.to_u32
             Intrinsics.memcpy((dst + 1).as(Void*), pointerof(len_u32).as(Void*), 4_u64, false)
-            Columnar::AlignedLibC.memcpy((dst + 5).as(Void*), raw.to_unsafe.as(Void*), raw.size.to_u64) if raw.size > 0
-          when Columnar::Int8Array
+            Arrow::AlignedLibC.memcpy((dst + 5).as(Void*), raw.to_unsafe.as(Void*), raw.size.to_u64) if raw.size > 0
+          when Arrow::Int8Array
             v = col.raw_value(row)
             Intrinsics.memcpy((dst + 1).as(Void*), pointerof(v).as(Void*), 1_u64, false)
-          when Columnar::UInt8Array
+          when Arrow::UInt8Array
             dst[1] = col.raw_value(row)
-          when Columnar::BooleanArray
+          when Arrow::BooleanArray
             dst[1] = col.raw_value(row) ? 1_u8 : 0_u8
-          when Columnar::Int16Array
+          when Arrow::Int16Array
             v = col.raw_value(row)
             Intrinsics.memcpy((dst + 1).as(Void*), pointerof(v).as(Void*), 2_u64, false)
-          when Columnar::UInt16Array
+          when Arrow::UInt16Array
             v = col.raw_value(row)
             Intrinsics.memcpy((dst + 1).as(Void*), pointerof(v).as(Void*), 2_u64, false)
-          when Columnar::Int32Array
+          when Arrow::Int32Array
             v = col.raw_value(row)
             Intrinsics.memcpy((dst + 1).as(Void*), pointerof(v).as(Void*), 4_u64, false)
-          when Columnar::UInt32Array
+          when Arrow::UInt32Array
             v = col.raw_value(row)
             Intrinsics.memcpy((dst + 1).as(Void*), pointerof(v).as(Void*), 4_u64, false)
-          when Columnar::Float32Array
-            bits = Columnar::RowEncoder.canonical_f32_bits(col.raw_value(row))
+          when Arrow::Float32Array
+            bits = Arrow::RowEncoder.canonical_f32_bits(col.raw_value(row))
             Intrinsics.memcpy((dst + 1).as(Void*), pointerof(bits).as(Void*), 4_u64, false)
-          when Columnar::Int64Array
+          when Arrow::Int64Array
             v = col.raw_value(row)
             Intrinsics.memcpy((dst + 1).as(Void*), pointerof(v).as(Void*), 8_u64, false)
-          when Columnar::UInt64Array
+          when Arrow::UInt64Array
             v = col.raw_value(row)
             Intrinsics.memcpy((dst + 1).as(Void*), pointerof(v).as(Void*), 8_u64, false)
-          when Columnar::Float64Array
-            bits = Columnar::RowEncoder.canonical_f64_bits(col.raw_value(row))
+          when Arrow::Float64Array
+            bits = Arrow::RowEncoder.canonical_f64_bits(col.raw_value(row))
             Intrinsics.memcpy((dst + 1).as(Void*), pointerof(bits).as(Void*), 8_u64, false)
           else
             raise UnsupportedError.new("Unsupported 2-key dictionary cell type #{col.class}")
@@ -1883,17 +1883,17 @@ module Querious
         # set index so shared-prefix strings (like "svc-alpha"/"svc-gamma"/"svc-delta")
         # distribute cleanly across all 64 sets with ~100% cache hit rate!
         private def assign_pair_utf8_groups(
-          col0 : Columnar::Utf8ViewArray,
-          col1 : Columnar::Utf8ViewArray,
+          col0 : Arrow::Utf8ViewArray,
+          col1 : Arrow::Utf8ViewArray,
           row_count : Int32,
-          tbl : Columnar::FlatGroupTable,
+          tbl : Querious::FlatGroupTable,
           gids_ptr : Pointer(Int32),
         ) : Nil
           vptr0 = col0.views_ptr
           vptr1 = col1.views_ptr
           # 64 sets x 2 ways = 128 stack slots
-          c_v0 = StaticArray(Columnar::StringView, 128).new(Columnar::StringView.new)
-          c_v1 = StaticArray(Columnar::StringView, 128).new(Columnar::StringView.new)
+          c_v0 = StaticArray(Arrow::StringView, 128).new(Arrow::StringView.new)
+          c_v1 = StaticArray(Arrow::StringView, 128).new(Arrow::StringView.new)
           c_p0 = StaticArray(Pointer(UInt8), 128).new(Pointer(UInt8).null)
           c_p1 = StaticArray(Pointer(UInt8), 128).new(Pointer(UInt8).null)
           c_gid = StaticArray(Int32, 128).new(-1)
@@ -1913,8 +1913,8 @@ module Querious
           while r < row_count
             sv0 = vptr0[r]
             sv1 = vptr1[r]
-            h0 = sv0.length <= Columnar::StringView::INLINE_MAX_LEN ? (sv0.prefix ^ sv0.word_a.to_u32! ^ sv0.word_b.to_u32! ^ sv0.length.to_u32) : (sv0.prefix ^ sv0.length.to_u32)
-            h1 = sv1.length <= Columnar::StringView::INLINE_MAX_LEN ? (sv1.prefix ^ sv1.word_a.to_u32! ^ sv1.word_b.to_u32! ^ sv1.length.to_u32) : (sv1.prefix ^ sv1.length.to_u32)
+            h0 = sv0.length <= Arrow::StringView::INLINE_MAX_LEN ? (sv0.prefix ^ sv0.word_a.to_u32! ^ sv0.word_b.to_u32! ^ sv0.length.to_u32) : (sv0.prefix ^ sv0.length.to_u32)
+            h1 = sv1.length <= Arrow::StringView::INLINE_MAX_LEN ? (sv1.prefix ^ sv1.word_a.to_u32! ^ sv1.word_b.to_u32! ^ sv1.length.to_u32) : (sv1.prefix ^ sv1.length.to_u32)
             hkey = (h0 &* 0x9e3779b1_u32) ^ (h1 &* 0x85ebca6b_u32)
             set_idx = (hkey >> 26).to_i32
             base = set_idx << 1
@@ -1931,18 +1931,18 @@ module Querious
                  sv1.length == ev1.length && sv1.prefix == ev1.prefix
                 ok0 = if sv0.word_a == ev0.word_a && sv0.word_b == ev0.word_b
                         true
-                      elsif sv0.length > Columnar::StringView::INLINE_MAX_LEN
+                      elsif sv0.length > Arrow::StringView::INLINE_MAX_LEN
                         raw0 = col0.raw_bytes(r)
-                        Columnar::AlignedLibC.memcmp((raw0.to_unsafe + 4).as(Void*), (cp0[slot] + 4).as(Void*), (sv0.length - 4).to_u64) == 0
+                        Arrow::AlignedLibC.memcmp((raw0.to_unsafe + 4).as(Void*), (cp0[slot] + 4).as(Void*), (sv0.length - 4).to_u64) == 0
                       else
                         false
                       end
                 if ok0
                   ok1 = if sv1.word_a == ev1.word_a && sv1.word_b == ev1.word_b
                           true
-                        elsif sv1.length > Columnar::StringView::INLINE_MAX_LEN
+                        elsif sv1.length > Arrow::StringView::INLINE_MAX_LEN
                           raw1 = col1.raw_bytes(r)
-                          Columnar::AlignedLibC.memcmp((raw1.to_unsafe + 4).as(Void*), (cp1[slot] + 4).as(Void*), (sv1.length - 4).to_u64) == 0
+                          Arrow::AlignedLibC.memcmp((raw1.to_unsafe + 4).as(Void*), (cp1[slot] + 4).as(Void*), (sv1.length - 4).to_u64) == 0
                         else
                           false
                         end
@@ -1979,13 +1979,13 @@ module Querious
             # Exact RowEncoder format: [1_u8, u32_le len0, bytes0, 1_u8, u32_le len1, bytes1]
             kptr[0] = 1_u8
             (kptr + 1).as(Pointer(UInt32)).value = len0.to_u32
-            Columnar::AlignedLibC.memcpy((kptr + 5).as(Void*), raw0.to_unsafe.as(Void*), len0.to_u64) if len0 > 0
+            Arrow::AlignedLibC.memcpy((kptr + 5).as(Void*), raw0.to_unsafe.as(Void*), len0.to_u64) if len0 > 0
             off1 = 5 + len0
             kptr[off1] = 1_u8
             (kptr + off1 + 1).as(Pointer(UInt32)).value = len1.to_u32
-            Columnar::AlignedLibC.memcpy((kptr + off1 + 5).as(Void*), raw1.to_unsafe.as(Void*), len1.to_u64) if len1 > 0
+            Arrow::AlignedLibC.memcpy((kptr + off1 + 5).as(Void*), raw1.to_unsafe.as(Void*), len1.to_u64) if len1 > 0
 
-            h = Columnar::RowEncoder.hash_bytes(kptr, key_len)
+            h = Arrow::RowEncoder.hash_bytes(kptr, key_len)
             gid, _ = tbl.find_or_insert(kptr, key_len, h)
             gids_ptr[r] = gid
 
@@ -2008,13 +2008,13 @@ module Querious
         end
 
         private def assign_single_utf8_groups(
-          col : Columnar::Utf8ViewArray,
+          col : Arrow::Utf8ViewArray,
           row_count : Int32,
-          tbl : Columnar::FlatGroupTable,
+          tbl : Querious::FlatGroupTable,
           gids_ptr : Pointer(Int32),
         ) : Nil
           null_byte = 0_u8
-          null_hash = Columnar::RowEncoder.hash_bytes(pointerof(null_byte), 1)
+          null_hash = Arrow::RowEncoder.hash_bytes(pointerof(null_byte), 1)
           has_nulls = col.null_count > 0
 
           # 16-set x 2-way (32-slot) stack set-associative prefix+length cache:
@@ -2025,7 +2025,7 @@ module Querious
           # - Hot un-interned outline strings > 12B (1 short memcmp after the already-matched
           #   4-byte prefix, completely bypassing hash_utf8_key and FlatGroupTable probing!).
           vptr = col.views_ptr
-          cache_v = StaticArray(Columnar::StringView, 64).new(Columnar::StringView.new)
+          cache_v = StaticArray(Arrow::StringView, 64).new(Arrow::StringView.new)
           cache_ptr = StaticArray(Pointer(UInt8), 64).new(Pointer(UInt8).null)
           cache_gid = StaticArray(Int32, 64).new(-1)
           cache_rr = StaticArray(UInt8, 32).new(0_u8)
@@ -2044,7 +2044,7 @@ module Querious
             end
 
             sv = vptr[r]
-            h_sv = sv.length <= Columnar::StringView::INLINE_MAX_LEN ? (sv.prefix ^ sv.word_a.to_u32! ^ sv.word_b.to_u32! ^ sv.length.to_u32) : (sv.prefix ^ sv.length.to_u32)
+            h_sv = sv.length <= Arrow::StringView::INLINE_MAX_LEN ? (sv.prefix ^ sv.word_a.to_u32! ^ sv.word_b.to_u32! ^ sv.length.to_u32) : (sv.prefix ^ sv.length.to_u32)
             set_idx = ((h_sv &* 0x9e3779b1_u32) >> 27).to_i32
             base = set_idx << 1
 
@@ -2057,10 +2057,10 @@ module Querious
                   gids_ptr[r] = cg0
                   r += 1
                   next
-                elsif sv.length > Columnar::StringView::INLINE_MAX_LEN
+                elsif sv.length > Arrow::StringView::INLINE_MAX_LEN
                   raw = col.raw_bytes(r)
                   rptr = raw.to_unsafe
-                  if Columnar::AlignedLibC.memcmp((rptr + 4).as(Void*), (cp_ptr[base] + 4).as(Void*), (sv.length - 4).to_u64) == 0
+                  if Arrow::AlignedLibC.memcmp((rptr + 4).as(Void*), (cp_ptr[base] + 4).as(Void*), (sv.length - 4).to_u64) == 0
                     gids_ptr[r] = cg0
                     r += 1
                     next
@@ -2077,10 +2077,10 @@ module Querious
                     gids_ptr[r] = cg1
                     r += 1
                     next
-                  elsif sv.length > Columnar::StringView::INLINE_MAX_LEN
+                  elsif sv.length > Arrow::StringView::INLINE_MAX_LEN
                     raw = col.raw_bytes(r)
                     rptr = raw.to_unsafe
-                    if Columnar::AlignedLibC.memcmp((rptr + 4).as(Void*), (cp_ptr[base + 1] + 4).as(Void*), (sv.length - 4).to_u64) == 0
+                    if Arrow::AlignedLibC.memcmp((rptr + 4).as(Void*), (cp_ptr[base + 1] + 4).as(Void*), (sv.length - 4).to_u64) == 0
                       gids_ptr[r] = cg1
                       r += 1
                       next
@@ -2093,7 +2093,7 @@ module Querious
             raw = col.raw_bytes(r)
             slen = raw.size
             rptr = raw.to_unsafe
-            h = Columnar::RowEncoder.hash_utf8_key(rptr, slen)
+            h = Arrow::RowEncoder.hash_utf8_key(rptr, slen)
             gid, _ = tbl.find_or_insert_utf8(rptr, slen, h)
             gids_ptr[r] = gid
 
@@ -2116,14 +2116,14 @@ module Querious
         private def ensure_i64_table_init : Nil
           return if @i64_cap > 0
           init_cap = 256
-          kb : Columnar::AlignedBuffer? = nil
-          gb : Columnar::AlignedBuffer? = nil
-          ob : Columnar::AlignedBuffer? = nil
+          kb : Arrow::AlignedBuffer? = nil
+          gb : Arrow::AlignedBuffer? = nil
+          ob : Arrow::AlignedBuffer? = nil
           begin
-            kb = Columnar::AlignedBuffer.allocate(init_cap.to_i64 * sizeof(Int64), pool: @pool, zero: false)
-            gb = Columnar::AlignedBuffer.allocate(init_cap.to_i64 * sizeof(Int32), pool: @pool, zero: false)
-            Columnar::AlignedLibC.memset(gb.data_ptr.as(Void*), 0xFF, (init_cap.to_i64 * sizeof(Int32)).to_u64)
-            ob = Columnar::AlignedBuffer.allocate(init_cap.to_i64 * sizeof(Int64), pool: @pool, zero: false)
+            kb = Arrow::AlignedBuffer.allocate(init_cap.to_i64 * sizeof(Int64), pool: @pool, zero: false)
+            gb = Arrow::AlignedBuffer.allocate(init_cap.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+            Arrow::AlignedLibC.memset(gb.data_ptr.as(Void*), 0xFF, (init_cap.to_i64 * sizeof(Int32)).to_u64)
+            ob = Arrow::AlignedBuffer.allocate(init_cap.to_i64 * sizeof(Int64), pool: @pool, zero: false)
           rescue ex
             kb.try(&.release)
             gb.try(&.release)
@@ -2147,12 +2147,12 @@ module Querious
           new_shift = @i64_shift - 1
           new_mask = new_cap - 1
 
-          nk_buf : Columnar::AlignedBuffer? = nil
-          ng_buf : Columnar::AlignedBuffer? = nil
+          nk_buf : Arrow::AlignedBuffer? = nil
+          ng_buf : Arrow::AlignedBuffer? = nil
           begin
-            nk_buf = Columnar::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Int64), pool: @pool, zero: false)
-            ng_buf = Columnar::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Int32), pool: @pool, zero: false)
-            Columnar::AlignedLibC.memset(ng_buf.data_ptr.as(Void*), 0xFF, (new_cap.to_i64 * sizeof(Int32)).to_u64)
+            nk_buf = Arrow::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Int64), pool: @pool, zero: false)
+            ng_buf = Arrow::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+            Arrow::AlignedLibC.memset(ng_buf.data_ptr.as(Void*), 0xFF, (new_cap.to_i64 * sizeof(Int32)).to_u64)
           rescue ex
             nk_buf.try(&.release)
             ng_buf.try(&.release)
@@ -2192,9 +2192,9 @@ module Querious
         @[NoInline]
         private def grow_i64_ordered! : Nil
           new_cap = @i64_ord_cap << 1
-          nb = Columnar::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Int64), pool: @pool, zero: false)
+          nb = Arrow::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Int64), pool: @pool, zero: false)
           if old = @i64_ordered
-            Columnar::AlignedLibC.memcpy(nb.data_ptr.as(Void*), old.data_ptr.as(Void*), (@i64_count.to_i64 * sizeof(Int64)).to_u64) if @i64_count > 0
+            Arrow::AlignedLibC.memcpy(nb.data_ptr.as(Void*), old.data_ptr.as(Void*), (@i64_count.to_i64 * sizeof(Int64)).to_u64) if @i64_count > 0
             old.release
           end
           @i64_ordered = nb
@@ -2227,7 +2227,7 @@ module Querious
         end
 
         private def assign_direct_i64_groups(
-          col : Columnar::Int64Array,
+          col : Arrow::Int64Array,
           row_count : Int32,
           gids_ptr : Pointer(Int32),
         ) : Nil
@@ -2347,14 +2347,14 @@ module Querious
                          end
 
           if total_groups > 0
-            cols = [] of Columnar::ColumnArray
+            cols = [] of Arrow::ColumnArray
             begin
               if @use_i64_table
-                out_buf = Columnar::AlignedBuffer.allocate(total_groups.to_i64 * sizeof(Int64), pool: @pool, zero: false)
+                out_buf = Arrow::AlignedBuffer.allocate(total_groups.to_i64 * sizeof(Int64), pool: @pool, zero: false)
                 begin
-                  Columnar::AlignedLibC.memcpy(out_buf.data_ptr.as(Void*), @i64_ordered.not_nil!.data_ptr.as(Void*), (total_groups.to_i64 * sizeof(Int64)).to_u64)
+                  Arrow::AlignedLibC.memcpy(out_buf.data_ptr.as(Void*), @i64_ordered.not_nil!.data_ptr.as(Void*), (total_groups.to_i64 * sizeof(Int64)).to_u64)
                   validity = if @i64_null_gid >= 0
-                               vb = Columnar::ValidityBitmapBuilder.new(total_groups, pool: @pool)
+                               vb = Arrow::ValidityBitmapBuilder.new(total_groups, pool: @pool)
                                begin
                                  total_groups.times { |g| vb.append(g != @i64_null_gid) }
                                  vb.finish
@@ -2365,7 +2365,7 @@ module Querious
                              else
                                nil
                              end
-                  cols << Columnar::Int64Array.new(out_buf, total_groups, validity, @group_types[0])
+                  cols << Arrow::Int64Array.new(out_buf, total_groups, validity, @group_types[0])
                 rescue ex
                   out_buf.release
                   raise ex
@@ -2380,7 +2380,7 @@ module Querious
                   cols << acc.evaluate(total_groups, @pool)
                 end
               end
-              @ready << Columnar::RecordBatch.new(@schema, cols, total_groups, nil)
+              @ready << Arrow::RecordBatch.new(@schema, cols, total_groups, nil)
             rescue ex
               cols.each(&.release)
               raise ex
@@ -2431,7 +2431,7 @@ module Querious
       private class WindowState
         getter window_start : Int64
         getter window_end : Int64
-        getter table : Columnar::FlatGroupTable?
+        getter table : Querious::FlatGroupTable?
         getter accumulators : Array(GroupsAccumulator)
         property? has_rows : Bool = false
 
@@ -2440,13 +2440,13 @@ module Querious
           @window_end : Int64,
           has_group_keys : Bool,
           aggr_specs : Array(PhysicalAggregateSpec),
-          pool : Columnar::MemoryPool,
+          pool : Arrow::MemoryPool,
           max_groups : Int64? = nil,
         )
-          tbl : Columnar::FlatGroupTable? = nil
+          tbl : Querious::FlatGroupTable? = nil
           accs = Array(GroupsAccumulator).new(aggr_specs.size)
           begin
-            tbl = has_group_keys ? Columnar::FlatGroupTable.new(16, pool: pool, max_groups: max_groups) : nil
+            tbl = has_group_keys ? Querious::FlatGroupTable.new(16, pool: pool, max_groups: max_groups) : nil
             aggr_specs.each { |s| accs << s.create_accumulator(pool) }
           rescue ex
             tbl.try(&.release)
@@ -2474,7 +2474,7 @@ module Querious
       end
 
       private class WindowedHashAggStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
         getter dropped_late_rows : Int64 = 0_i64
 
         @input : RecordBatchStream
@@ -2482,15 +2482,15 @@ module Querious
         @aggr_specs : Array(PhysicalAggregateSpec)
         @window : WindowSpec
         @time_col_index : Int32
-        @ts_data_type : Columnar::DataType
-        @pool : Columnar::MemoryPool
+        @ts_data_type : Arrow::DataType
+        @pool : Arrow::MemoryPool
         @cancellation : CancellationToken
         @max_groups : Int64?
         @state_store : StateStore?
         @operator_id : String
         @partition : Int32
         @restore_epoch : UInt64?
-        @group_types : Array(Columnar::DataType)
+        @group_types : Array(Arrow::DataType)
         @windows = {} of Int64 => WindowState # keyed by window_end
         @current_watermark : Int64 = Int64::MIN
         @ready = Deque(StreamMessage).new
@@ -2524,7 +2524,7 @@ module Querious
             @cancellation.check!
             msg = @input.next_message
             case msg
-            when Columnar::RecordBatch
+            when Arrow::RecordBatch
               begin
                 ingest_batch(msg) unless msg.empty?
               ensure
@@ -2547,8 +2547,8 @@ module Querious
           end
         end
 
-        private def build_window_state_schema : {Columnar::Schema, Array({Int32, Int32})}
-          fields = [] of Columnar::Field
+        private def build_window_state_schema : {Arrow::Schema, Array({Int32, Int32})}
+          fields = [] of Arrow::Field
           @group_exprs.each_with_index do |_, idx|
             # In windowed schema, cols 0 and 1 are window_start & window_end
             fields << @schema[idx + 2]
@@ -2557,11 +2557,11 @@ module Querious
           @aggr_specs.each_with_index do |spec, a_idx|
             start_idx = fields.size
             spec.state_types.each_with_index do |st_dt, s_idx|
-              fields << Columnar::Field.new("__chk_#{a_idx}_#{s_idx}", st_dt, nullable: true)
+              fields << Arrow::Field.new("__chk_#{a_idx}_#{s_idx}", st_dt, nullable: true)
             end
             ranges << {start_idx, fields.size - start_idx}
           end
-          {Columnar::Schema.new(fields), ranges}
+          {Arrow::Schema.new(fields), ranges}
         end
 
         private def snapshot_windowed_checkpoint!(epoch : UInt64) : Nil
@@ -2580,13 +2580,13 @@ module Querious
             io.write_bytes(groups, IO::ByteFormat::LittleEndian)
             next if groups == 0
 
-            cols = [] of Columnar::ColumnArray
+            cols = [] of Arrow::ColumnArray
             begin
               if tbl = state.table
                 cols.concat(tbl.decode_keys(@group_types, @pool))
               end
               state.accumulators.each { |acc| cols.concat(acc.state(groups, @pool)) }
-              batch = Columnar::RecordBatch.new(st_schema, cols, groups, nil)
+              batch = Arrow::RecordBatch.new(st_schema, cols, groups, nil)
             rescue ex
               cols.each(&.release)
               raise ex
@@ -2627,13 +2627,13 @@ module Querious
               rc = batch.row_count
               gids = Array(Int32).new(rc, 0)
               if tbl = state.table
-                group_cols = Array(Columnar::ColumnArray).new(@group_exprs.size) { |i| batch[i] }
-                encoded = Columnar::RowEncoder.encode(group_cols, rc, @pool)
+                group_cols = Array(Arrow::ColumnArray).new(@group_exprs.size) { |i| batch[i] }
+                encoded = Arrow::RowEncoder.encode(group_cols, rc, @pool)
                 begin
                   rc.times do |r|
                     ptr = encoded.row_ptr(r)
                     len = encoded.row_len(r)
-                    h = Columnar::RowEncoder.hash_bytes(ptr, len)
+                    h = Arrow::RowEncoder.hash_bytes(ptr, len)
                     gid, _ = tbl.find_or_insert(ptr, len, h)
                     gids[r] = gid
                   end
@@ -2644,7 +2644,7 @@ module Querious
               total_g = state.group_count
               @aggr_specs.each_with_index do |_, idx|
                 start_col, cnt = ranges[idx]
-                state_cols = Array(Columnar::ColumnArray).new(cnt) { |k| batch[start_col + k] }
+                state_cols = Array(Arrow::ColumnArray).new(cnt) { |k| batch[start_col + k] }
                 state.accumulators[idx].merge_batch(state_cols, gids.to_unsafe, rc, total_g)
               end
             ensure
@@ -2660,34 +2660,34 @@ module Querious
           @windows.clear
           until @ready.empty?
             msg = @ready.shift
-            msg.release if msg.is_a?(Columnar::RecordBatch)
+            msg.release if msg.is_a?(Arrow::RecordBatch)
           end
           @input.close
         end
 
-        private def ingest_batch(batch : Columnar::RecordBatch) : Nil
+        private def ingest_batch(batch : Arrow::RecordBatch) : Nil
           row_count = batch.row_count
 
           # Extract logical-row timestamps (honoring any SelectionVector)
           ts_raw = if sel = batch.selection
-                     Columnar::Kernels.take(batch[@time_col_index], sel, @pool)
+                     Arrow::Kernels.take(batch[@time_col_index], sel, @pool)
                    else
                      batch[@time_col_index].retain
                    end
 
-          group_cols = Array(Columnar::ColumnArray).new(@group_exprs.size)
-          arg_cols = Array(Columnar::ColumnArray?).new(@aggr_specs.size, nil)
-          encoded : Columnar::EncodedRows? = nil
+          group_cols = Array(Arrow::ColumnArray).new(@group_exprs.size)
+          arg_cols = Array(Arrow::ColumnArray?).new(@aggr_specs.size, nil)
+          encoded : Arrow::EncodedRows? = nil
 
           begin
-            ts_arr = ts_raw.as(Columnar::Int64Array)
+            ts_arr = ts_raw.as(Arrow::Int64Array)
             ts_ptr = ts_arr.values_ptr
             ts_valid = ts_arr.validity
 
             # Evaluate group key expressions and aggregate operands ONCE per batch
             @group_exprs.each do |ge|
               raw = ge.evaluate(batch, @pool)
-              if raw.is_a?(Columnar::ConstantArray)
+              if raw.is_a?(Arrow::ConstantArray)
                 begin
                   group_cols << Querious.materialize_if_constant(raw, @pool)
                 ensure
@@ -2699,13 +2699,13 @@ module Querious
             end
 
             unless group_cols.empty?
-              encoded = Columnar::RowEncoder.encode(group_cols, row_count, @pool)
+              encoded = Arrow::RowEncoder.encode(group_cols, row_count, @pool)
             end
 
             @aggr_specs.each_with_index do |spec, idx|
               if arg_expr = spec.arg_expr
                 raw = arg_expr.evaluate(batch, @pool)
-                if raw.is_a?(Columnar::ConstantArray)
+                if raw.is_a?(Arrow::ConstantArray)
                   begin
                     arg_cols[idx] = Querious.materialize_if_constant(raw, @pool)
                   ensure
@@ -2739,7 +2739,7 @@ module Querious
                 gid = if (tbl = state.table) && (enc = encoded)
                         ptr = enc.row_ptr(r)
                         len = enc.row_len(r)
-                        h = Columnar::RowEncoder.hash_bytes(ptr, len)
+                        h = Arrow::RowEncoder.hash_bytes(ptr, len)
                         g, _ = tbl.find_or_insert(ptr, len, h)
                         g
                       else
@@ -2813,7 +2813,7 @@ module Querious
               groups = state.group_count
               next if groups == 0
 
-              cols = Array(Columnar::ColumnArray).new(@schema.size)
+              cols = Array(Arrow::ColumnArray).new(@schema.size)
               begin
                 cols << filled_ts_array(state.window_start, groups)
                 cols << filled_ts_array(state.window_end, groups)
@@ -2823,7 +2823,7 @@ module Querious
                 state.accumulators.each do |acc|
                   cols << acc.evaluate(groups, @pool)
                 end
-                @ready << Columnar::RecordBatch.new(@schema, cols, groups, nil)
+                @ready << Arrow::RecordBatch.new(@schema, cols, groups, nil)
               rescue ex
                 cols.each(&.release)
                 raise ex
@@ -2834,11 +2834,11 @@ module Querious
           end
         end
 
-        private def filled_ts_array(value : Int64, count : Int32) : Columnar::Int64Array
-          buf = Columnar::AlignedBuffer.allocate(count * sizeof(Int64), pool: @pool, zero: false)
+        private def filled_ts_array(value : Int64, count : Int32) : Arrow::Int64Array
+          buf = Arrow::AlignedBuffer.allocate(count * sizeof(Int64), pool: @pool, zero: false)
           ptr = buf.as_ptr(Int64)
           count.times { |i| ptr[i] = value }
-          Columnar::Int64Array.new(buf, count, nil, @ts_data_type)
+          Arrow::Int64Array.new(buf, count, nil, @ts_data_type)
         end
       end
 
@@ -2850,16 +2850,16 @@ module Querious
       # `EMIT CHANGES` operators via `RecordBatch#ops`.
       # ------------------------------------------------------------------
       private class ChangelogHashAggStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
 
         @input : RecordBatchStream
         @group_exprs : Array(PhysicalExpr)
         @aggr_specs : Array(PhysicalAggregateSpec)
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
         @cancellation : CancellationToken
         @max_groups : Int64?
-        @group_types : Array(Columnar::DataType)
-        @table : Columnar::FlatGroupTable?
+        @group_types : Array(Arrow::DataType)
+        @table : Querious::FlatGroupTable?
         @accumulators : Array(RetractableAccumulator)
         @group_row_counts = [] of Int64
         @group_active = [] of Bool
@@ -2876,10 +2876,10 @@ module Querious
           @max_groups = nil,
         )
           @group_types = @group_exprs.map(&.data_type)
-          tbl : Columnar::FlatGroupTable? = nil
+          tbl : Querious::FlatGroupTable? = nil
           accs = Array(RetractableAccumulator).new(@aggr_specs.size)
           begin
-            tbl = @group_exprs.empty? ? nil : Columnar::FlatGroupTable.new(64, pool: @pool, max_groups: @max_groups)
+            tbl = @group_exprs.empty? ? nil : Querious::FlatGroupTable.new(64, pool: @pool, max_groups: @max_groups)
             @aggr_specs.each { |s| accs << RetractableAccumulatorFactory.create(s.func, s.arg_type) }
           rescue ex
             tbl.try(&.release)
@@ -2896,7 +2896,7 @@ module Querious
             @cancellation.check!
             msg = @input.next_message
             case msg
-            when Columnar::RecordBatch
+            when Arrow::RecordBatch
               delta = begin
                 msg.empty? ? nil : process_changelog_batch(msg)
               ensure
@@ -2920,12 +2920,12 @@ module Querious
           @input.close
         end
 
-        private def process_changelog_batch(batch : Columnar::RecordBatch) : Columnar::RecordBatch?
+        private def process_changelog_batch(batch : Arrow::RecordBatch) : Arrow::RecordBatch?
           row_count = batch.row_count
-          group_ids_buf = Columnar::AlignedBuffer.allocate(row_count * sizeof(Int32), pool: @pool, zero: false)
+          group_ids_buf = Arrow::AlignedBuffer.allocate(row_count * sizeof(Int32), pool: @pool, zero: false)
           gids_ptr = group_ids_buf.as_ptr(Int32)
 
-          ops_arr : Columnar::Int8Array? = nil
+          ops_arr : Arrow::Int8Array? = nil
           touched = [] of Int32
           touched_set = Set(Int32).new
 
@@ -2933,7 +2933,7 @@ module Querious
             # Extract logical-row ops (if input is itself a changelog stream)
             if o = batch.ops
               ops_arr = if sel = batch.selection
-                          Columnar::Kernels.take_primitive(o, sel, @pool)
+                          Arrow::Kernels.take_primitive(o, sel, @pool)
                         else
                           o.retain
                         end
@@ -2941,7 +2941,7 @@ module Querious
 
             total_groups = 1
             if tbl = @table
-              group_cols = Array(Columnar::ColumnArray).new(@group_exprs.size)
+              group_cols = Array(Arrow::ColumnArray).new(@group_exprs.size)
               begin
                 @group_exprs.each do |ge|
                   raw = ge.evaluate(batch, @pool)
@@ -2955,12 +2955,12 @@ module Querious
                   group_cols << dense
                 end
 
-                encoded = Columnar::RowEncoder.encode(group_cols, row_count, @pool)
+                encoded = Arrow::RowEncoder.encode(group_cols, row_count, @pool)
                 begin
                   row_count.times do |r|
                     ptr = encoded.row_ptr(r)
                     len = encoded.row_len(r)
-                    h = Columnar::RowEncoder.hash_bytes(ptr, len)
+                    h = Arrow::RowEncoder.hash_bytes(ptr, len)
                     gid, _ = tbl.find_or_insert(ptr, len, h)
                     gids_ptr[r] = gid
                     if touched_set.add?(gid)
@@ -3023,7 +3023,7 @@ module Querious
           end
         end
 
-        private def emit_delta_for(touched : Array(Int32)) : Columnar::RecordBatch?
+        private def emit_delta_for(touched : Array(Int32)) : Arrow::RecordBatch?
           emit_gids = [] of Int32
           emit_ops = [] of Int8
           emit_agg_vals = Array(Array(ScalarValue)).new(@aggr_specs.size) { [] of ScalarValue }
@@ -3065,16 +3065,16 @@ module Querious
           return nil if emit_gids.empty?
 
           out_len = emit_gids.size
-          cols = Array(Columnar::ColumnArray).new(@schema.size)
-          out_ops = Columnar::Int8Array.from_values(emit_ops, pool: @pool)
+          cols = Array(Arrow::ColumnArray).new(@schema.size)
+          out_ops = Arrow::Int8Array.from_values(emit_ops, pool: @pool)
 
           begin
             if tbl = @table
               all_keys = tbl.decode_keys(@group_types, @pool)
               begin
-                sel = Columnar::SelectionVector.from_indices(emit_gids.map(&.to_u32), pool: @pool)
+                sel = Arrow::SelectionVector.from_indices(emit_gids.map(&.to_u32), pool: @pool)
                 begin
-                  all_keys.each { |kc| cols << Columnar::Kernels.take(kc, sel, @pool) }
+                  all_keys.each { |kc| cols << Arrow::Kernels.take(kc, sel, @pool) }
                 ensure
                   sel.release
                 end
@@ -3087,7 +3087,7 @@ module Querious
               cols << acc.build_array(emit_agg_vals[idx], @pool)
             end
 
-            Columnar::RecordBatch.new(@schema, cols, out_len, nil, out_ops)
+            Arrow::RecordBatch.new(@schema, cols, out_len, nil, out_ops)
           rescue ex
             cols.each(&.release)
             out_ops.release

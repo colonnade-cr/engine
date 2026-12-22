@@ -1,123 +1,123 @@
-require "querious-columnar"
+require "querious-common"
 require "../execution/session"
 
 module Querious
   module Typed
-    # Maps Crystal scalar types to Querious `Columnar::DataType`.
-    def self.data_type_for(type : Int8.class) : Columnar::DataType
-      Columnar::DataType.int8
+    # Maps Crystal scalar types to Querious `Arrow::DataType`.
+    def self.data_type_for(type : Int8.class) : Arrow::DataType
+      Arrow::DataType.int8
     end
 
-    def self.data_type_for(type : Int16.class) : Columnar::DataType
-      Columnar::DataType.int16
+    def self.data_type_for(type : Int16.class) : Arrow::DataType
+      Arrow::DataType.int16
     end
 
-    def self.data_type_for(type : Int32.class) : Columnar::DataType
-      Columnar::DataType.int32
+    def self.data_type_for(type : Int32.class) : Arrow::DataType
+      Arrow::DataType.int32
     end
 
-    def self.data_type_for(type : Int64.class) : Columnar::DataType
-      Columnar::DataType.int64
+    def self.data_type_for(type : Int64.class) : Arrow::DataType
+      Arrow::DataType.int64
     end
 
-    def self.data_type_for(type : UInt8.class) : Columnar::DataType
-      Columnar::DataType.uint8
+    def self.data_type_for(type : UInt8.class) : Arrow::DataType
+      Arrow::DataType.uint8
     end
 
-    def self.data_type_for(type : UInt16.class) : Columnar::DataType
-      Columnar::DataType.uint16
+    def self.data_type_for(type : UInt16.class) : Arrow::DataType
+      Arrow::DataType.uint16
     end
 
-    def self.data_type_for(type : UInt32.class) : Columnar::DataType
-      Columnar::DataType.uint32
+    def self.data_type_for(type : UInt32.class) : Arrow::DataType
+      Arrow::DataType.uint32
     end
 
-    def self.data_type_for(type : UInt64.class) : Columnar::DataType
-      Columnar::DataType.uint64
+    def self.data_type_for(type : UInt64.class) : Arrow::DataType
+      Arrow::DataType.uint64
     end
 
-    def self.data_type_for(type : Float32.class) : Columnar::DataType
-      Columnar::DataType.float32
+    def self.data_type_for(type : Float32.class) : Arrow::DataType
+      Arrow::DataType.float32
     end
 
-    def self.data_type_for(type : Float64.class) : Columnar::DataType
-      Columnar::DataType.float64
+    def self.data_type_for(type : Float64.class) : Arrow::DataType
+      Arrow::DataType.float64
     end
 
-    def self.data_type_for(type : Bool.class) : Columnar::DataType
-      Columnar::DataType.boolean
+    def self.data_type_for(type : Bool.class) : Arrow::DataType
+      Arrow::DataType.boolean
     end
 
-    def self.data_type_for(type : String.class) : Columnar::DataType
-      Columnar::DataType.utf8_view
+    def self.data_type_for(type : String.class) : Arrow::DataType
+      Arrow::DataType.utf8_view
     end
 
     # Checks whether an actual columnar `DataType` can be extracted into `expected`.
     # Allows `Timestamp` / `Duration` columns to bind to `Int64` fields cleanly.
-    def self.compatible_type?(actual : Columnar::DataType, expected : Columnar::DataType) : Bool
+    def self.compatible_type?(actual : Arrow::DataType, expected : Arrow::DataType) : Bool
       return true if actual == expected
       return true if expected.kind.int64? && (actual.kind.timestamp? || actual.kind.duration?)
       false
     end
 
     @[AlwaysInline]
-    def self.read_cell(col : Columnar::ColumnArray, row : Int32, type : Int64.class) : Int64?
-      col.as(Columnar::Int64Array)[row]
+    def self.read_cell(col : Arrow::ColumnArray, row : Int32, type : Int64.class) : Int64?
+      col.as(Arrow::Int64Array)[row]
     end
 
     @[AlwaysInline]
-    def self.read_cell(col : Columnar::ColumnArray, row : Int32, type : Int32.class) : Int32?
-      col.as(Columnar::Int32Array)[row]
+    def self.read_cell(col : Arrow::ColumnArray, row : Int32, type : Int32.class) : Int32?
+      col.as(Arrow::Int32Array)[row]
     end
 
     @[AlwaysInline]
-    def self.read_cell(col : Columnar::ColumnArray, row : Int32, type : Int16.class) : Int16?
-      col.as(Columnar::Int16Array)[row]
+    def self.read_cell(col : Arrow::ColumnArray, row : Int32, type : Int16.class) : Int16?
+      col.as(Arrow::Int16Array)[row]
     end
 
     @[AlwaysInline]
-    def self.read_cell(col : Columnar::ColumnArray, row : Int32, type : Int8.class) : Int8?
-      col.as(Columnar::Int8Array)[row]
+    def self.read_cell(col : Arrow::ColumnArray, row : Int32, type : Int8.class) : Int8?
+      col.as(Arrow::Int8Array)[row]
     end
 
     @[AlwaysInline]
-    def self.read_cell(col : Columnar::ColumnArray, row : Int32, type : UInt64.class) : UInt64?
-      col.as(Columnar::UInt64Array)[row]
+    def self.read_cell(col : Arrow::ColumnArray, row : Int32, type : UInt64.class) : UInt64?
+      col.as(Arrow::UInt64Array)[row]
     end
 
     @[AlwaysInline]
-    def self.read_cell(col : Columnar::ColumnArray, row : Int32, type : UInt32.class) : UInt32?
-      col.as(Columnar::UInt32Array)[row]
+    def self.read_cell(col : Arrow::ColumnArray, row : Int32, type : UInt32.class) : UInt32?
+      col.as(Arrow::UInt32Array)[row]
     end
 
     @[AlwaysInline]
-    def self.read_cell(col : Columnar::ColumnArray, row : Int32, type : UInt16.class) : UInt16?
-      col.as(Columnar::UInt16Array)[row]
+    def self.read_cell(col : Arrow::ColumnArray, row : Int32, type : UInt16.class) : UInt16?
+      col.as(Arrow::UInt16Array)[row]
     end
 
     @[AlwaysInline]
-    def self.read_cell(col : Columnar::ColumnArray, row : Int32, type : UInt8.class) : UInt8?
-      col.as(Columnar::UInt8Array)[row]
+    def self.read_cell(col : Arrow::ColumnArray, row : Int32, type : UInt8.class) : UInt8?
+      col.as(Arrow::UInt8Array)[row]
     end
 
     @[AlwaysInline]
-    def self.read_cell(col : Columnar::ColumnArray, row : Int32, type : Float64.class) : Float64?
-      col.as(Columnar::Float64Array)[row]
+    def self.read_cell(col : Arrow::ColumnArray, row : Int32, type : Float64.class) : Float64?
+      col.as(Arrow::Float64Array)[row]
     end
 
     @[AlwaysInline]
-    def self.read_cell(col : Columnar::ColumnArray, row : Int32, type : Float32.class) : Float32?
-      col.as(Columnar::Float32Array)[row]
+    def self.read_cell(col : Arrow::ColumnArray, row : Int32, type : Float32.class) : Float32?
+      col.as(Arrow::Float32Array)[row]
     end
 
     @[AlwaysInline]
-    def self.read_cell(col : Columnar::ColumnArray, row : Int32, type : Bool.class) : Bool?
-      col.as(Columnar::BooleanArray)[row]
+    def self.read_cell(col : Arrow::ColumnArray, row : Int32, type : Bool.class) : Bool?
+      col.as(Arrow::BooleanArray)[row]
     end
 
     @[AlwaysInline]
-    def self.read_cell(col : Columnar::ColumnArray, row : Int32, type : String.class) : String?
-      col.as(Columnar::Utf8ViewArray)[row]
+    def self.read_cell(col : Arrow::ColumnArray, row : Int32, type : String.class) : String?
+      col.as(Arrow::Utf8ViewArray)[row]
     end
 
     # Streams compile-time typed `S::Row` structs from any `RecordBatchStream`,
@@ -178,10 +178,10 @@ module Querious
         end
       end
 
-      def self.schema : Querious::Columnar::Schema
-        Querious::Columnar::Schema.new([
+      def self.schema : Arrow::Schema
+        Arrow::Schema.new([
           {% for field_name, field_type in fields %}
-            Querious::Columnar::Field.new(
+            Arrow::Field.new(
               {{field_name.stringify}},
               Querious::Typed.data_type_for({{field_type}}),
               nullable: true
@@ -190,7 +190,7 @@ module Querious
         ])
       end
 
-      def self.bind_indices(actual : Querious::Columnar::Schema) : Array(Int32)
+      def self.bind_indices(actual : Arrow::Schema) : Array(Int32)
         indices = Array(Int32).new({{fields.size}}, 0)
         {% idx = 0 %}
         {% for field_name, field_type in fields %}
@@ -209,7 +209,7 @@ module Querious
       end
 
       def self.each_row(
-        batch : Querious::Columnar::RecordBatch,
+        batch : Arrow::RecordBatch,
         indices : Array(Int32),
         &
       ) : Nil

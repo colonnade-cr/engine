@@ -38,13 +38,13 @@ describe "Querious Durability (StateStore & BarrierAligner) and Disk Spilling" d
 
   it "aligns Chandy-Lamport CheckpointBarriers across channels in BarrierAligner without leaking" do
     with_checked_pool do |pool|
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("v", Querious::Columnar::DataType.int64, nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("v", Arrow::DataType.int64, nullable: false),
       ])
       make_b = ->(val : Int64) do
-        Querious::Columnar::RecordBatch.new(schema, [
-          Querious::Columnar::Int64Array.from_values([val], pool: pool),
-        ] of Querious::Columnar::ColumnArray)
+        Arrow::RecordBatch.new(schema, [
+          Arrow::Int64Array.from_values([val], pool: pool),
+        ] of Arrow::ColumnArray)
       end
 
       aligner = Querious::BarrierAligner.new(2)
@@ -52,8 +52,8 @@ describe "Querious Durability (StateStore & BarrierAligner) and Disk Spilling" d
 
       record = ->(m : Querious::StreamMessage) do
         case m
-        when Querious::Columnar::RecordBatch
-          emitted << "batch(#{m["v"].as(Querious::Columnar::Int64Array)[0]})"
+        when Arrow::RecordBatch
+          emitted << "batch(#{m["v"].as(Arrow::Int64Array)[0]})"
           m.release
         when Querious::CheckpointBarrier
           emitted << "barrier(#{m.epoch})"
@@ -80,29 +80,29 @@ describe "Querious Durability (StateStore & BarrierAligner) and Disk Spilling" d
     with_checked_pool do |pool|
       disk = Querious::DiskManager.new
       begin
-        schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: true),
-          Querious::Columnar::Field.new("label", Querious::Columnar::DataType.utf8_view, nullable: true),
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("k", Arrow::DataType.int64, nullable: true),
+          Arrow::Field.new("label", Arrow::DataType.utf8_view, nullable: true),
         ])
 
         # 5 unsorted batches -> tiny 256-byte budget forces multiple disk spills!
         batches = [
-          Querious::Columnar::RecordBatch.new(schema, [
-            Querious::Columnar::Int64Array.from_nullable([50_i64, 10_i64, nil, 30_i64], pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_nullable(["fifty", "ten", "null-a", "thirty-long-string-payload"], pool: pool),
-          ] of Querious::Columnar::ColumnArray),
-          Querious::Columnar::RecordBatch.new(schema, [
-            Querious::Columnar::Int64Array.from_nullable([20_i64, 40_i64, 5_i64, 60_i64], pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_nullable(["twenty", "forty", "five", "sixty"], pool: pool),
-          ] of Querious::Columnar::ColumnArray),
-          Querious::Columnar::RecordBatch.new(schema, [
-            Querious::Columnar::Int64Array.from_nullable([15_i64, 25_i64, 35_i64, nil], pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_nullable(["fifteen", "twentyfive", "thirtyfive", "null-b"], pool: pool),
-          ] of Querious::Columnar::ColumnArray),
+          Arrow::RecordBatch.new(schema, [
+            Arrow::Int64Array.from_nullable([50_i64, 10_i64, nil, 30_i64], pool: pool),
+            Arrow::Utf8ViewArray.from_nullable(["fifty", "ten", "null-a", "thirty-long-string-payload"], pool: pool),
+          ] of Arrow::ColumnArray),
+          Arrow::RecordBatch.new(schema, [
+            Arrow::Int64Array.from_nullable([20_i64, 40_i64, 5_i64, 60_i64], pool: pool),
+            Arrow::Utf8ViewArray.from_nullable(["twenty", "forty", "five", "sixty"], pool: pool),
+          ] of Arrow::ColumnArray),
+          Arrow::RecordBatch.new(schema, [
+            Arrow::Int64Array.from_nullable([15_i64, 25_i64, 35_i64, nil], pool: pool),
+            Arrow::Utf8ViewArray.from_nullable(["fifteen", "twentyfive", "thirtyfive", "null-b"], pool: pool),
+          ] of Arrow::ColumnArray),
         ]
 
         src = Querious::Physical::MemorySourceExec.new(schema, batches)
-        k_col = Querious::PhysicalColumn.new("k", 0, Querious::Columnar::DataType.int64, true)
+        k_col = Querious::PhysicalColumn.new("k", 0, Arrow::DataType.int64, true)
         ext_sort = Querious::Physical::ExternalSortExec.new(
           src,
           [Querious::Physical::PhysicalSortExpr.new(k_col, asc: false, nulls_first: true)],
@@ -116,8 +116,8 @@ describe "Querious Durability (StateStore & BarrierAligner) and Disk Spilling" d
         out_labels = [] of String?
 
         ext_sort.execute(0, ctx).each_batch do |b|
-          out_keys.concat(b["k"].as(Querious::Columnar::Int64Array).to_a)
-          out_labels.concat(b["label"].as(Querious::Columnar::Utf8ViewArray).to_a)
+          out_keys.concat(b["k"].as(Arrow::Int64Array).to_a)
+          out_labels.concat(b["label"].as(Arrow::Utf8ViewArray).to_a)
           b.release
         end
 

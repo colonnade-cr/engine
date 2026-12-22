@@ -1,3 +1,4 @@
+require "sync"
 require "../expr/plan_builder"
 require "../expr/udf"
 require "../optimizer/rules"
@@ -53,7 +54,7 @@ module Querious
         end
         exec
       when Plan::Values
-        empty_schema = Columnar::Schema.new([] of Columnar::Field)
+        empty_schema = Arrow::Schema.new([] of Arrow::Field)
         phys_rows = plan.rows.map do |row|
           row.map { |e| PhysicalExprCompiler.compile(e, empty_schema) }
         end
@@ -213,9 +214,9 @@ module Querious
                     left_names.includes?(rf.name) ? "#{rf.name}#{plan.right_suffix}" : rf.name
                   end
           right_out_names << rname
-          combined_fields << Columnar::Field.new(rname, rf.data_type, nullable: true)
+          combined_fields << Arrow::Field.new(rname, rf.data_type, nullable: true)
         end
-        filter_schema = Columnar::Schema.new(combined_fields)
+        filter_schema = Arrow::Schema.new(combined_fields)
 
         preds = [] of LogicalExpr
         plan.on.each_with_index do |(lk, rk), _|
@@ -314,15 +315,20 @@ module Querious
     getter default_catalog_name : String
     getter default_schema_name : String
 
-    alias ExternalFormatHandler = Proc(Session, String, String, Columnar::Schema?, Hash(String, String), TableProvider)
+    alias ExternalFormatHandler = Proc(Session, String, String, Arrow::Schema?, Hash(String, String), TableProvider)
     alias CopyWriterHandler = Proc(Session, LogicalPlan, String, Hash(String, String), Int64)
+    alias CompoundIdentResolver = Proc(Array(String), Arrow::Schema, LogicalExpr?)
 
-    @mutex = Mutex.new
-    @sql_plan_cache_mutex = Mutex.new
-    @sql_plan_cache = Hash({String, SQL::SqlDialect}, LogicalPlan).new
-    @param_plan_cache = Hash({String, SQL::SqlDialect}, SQLPlanParamCache::CachedParamPlan).new
+    # Optional hook invoked by the SQL planner when a compound identifier (`a.b` / `a.b.c`)
+    # does not match any table alias in scope or Struct column (e.g. OTel dotted attributes).
+    property compound_ident_resolver : CompoundIdentResolver? = nil
+
+    @mutex = Sync::RWLock.new
+    @sql_plan_cache_mutex = Sync::RWLock.new
+    @sql_plan_cache = Hash({String, SqlParser::SqlDialect}, LogicalPlan).new
+    @param_plan_cache = Hash({String, SqlParser::SqlDialect}, SQLPlanParamCache::CachedParamPlan).new
     @param_plan_cache_hits = Atomic(Int64).new(0_i64)
-    @dialect : SQL::SqlDialect
+    @dialect : SqlParser::SqlDialect
     @config : SessionConfig
     @catalogs : Hash(String, CatalogProvider)
     @udfs : Hash(String, ScalarUDF)
@@ -340,7 +346,7 @@ module Querious
       @object_stores : IOStore::ObjectStoreRegistry = IOStore::ObjectStoreRegistry.new,
       @default_catalog_name : String = "querious",
       @default_schema_name : String = "public",
-      @dialect : SQL::SqlDialect = SQL::StreamingDialect.new,
+      @dialect : SqlParser::SqlDialect = SqlParser::StreamingDialect.new,
       @config : SessionConfig = SessionConfig.new,
     )
       @catalogs = {} of String => CatalogProvider
@@ -368,14 +374,14 @@ module Querious
         IOFormat::CsvTable.new(store, path, schema, csv_opts)
       end
 
-      ipc_handler = ->(sess : Session, _name : String, uri : String, _schema : Columnar::Schema?, _opts : Hash(String, String)) : TableProvider do
+      ipc_handler = ->(sess : Session, _name : String, uri : String, _schema : Arrow::Schema?, _opts : Hash(String, String)) : TableProvider do
         store, path = sess.object_stores.resolve(uri)
         IOFormat::IpcTable.new(store, path)
       end
       @external_formats["IPC"] = ipc_handler
       @external_formats["ARROW"] = ipc_handler
 
-      ndjson_handler = ->(sess : Session, _name : String, uri : String, schema : Columnar::Schema?, _opts : Hash(String, String)) : TableProvider do
+      ndjson_handler = ->(sess : Session, _name : String, uri : String, schema : Arrow::Schema?, _opts : Hash(String, String)) : TableProvider do
         store, path = sess.object_stores.resolve(uri)
         NdjsonTable.new(store, path, schema)
       end
@@ -391,24 +397,24 @@ module Querious
       end
     end
 
-    def memory_pool : Columnar::MemoryPool
+    def memory_pool : Arrow::MemoryPool
       @runtime_env.memory_pool
     end
 
-    def dialect : SQL::SqlDialect
-      @mutex.synchronize { @dialect }
+    def dialect : SqlParser::SqlDialect
+      @mutex.read { @dialect }
     end
 
-    def dialect=(value : SQL::SqlDialect) : SQL::SqlDialect
-      @mutex.synchronize { @dialect = value }
+    def dialect=(value : SqlParser::SqlDialect) : SqlParser::SqlDialect
+      @mutex.write { @dialect = value }
     end
 
     def config : SessionConfig
-      @mutex.synchronize { @config }
+      @mutex.read { @config }
     end
 
     def clear_sql_plan_cache : Nil
-      @sql_plan_cache_mutex.synchronize do
+      @sql_plan_cache_mutex.write do
         @sql_plan_cache.clear
         @param_plan_cache.clear
       end
@@ -419,31 +425,31 @@ module Querious
     end
 
     def param_plan_cache_size : Int32
-      @sql_plan_cache_mutex.synchronize { @param_plan_cache.size }
+      @sql_plan_cache_mutex.read { @param_plan_cache.size }
     end
 
     def config=(value : SessionConfig) : SessionConfig
-      @mutex.synchronize { @config = value }
+      @mutex.write { @config = value }
       clear_sql_plan_cache
       ensure_information_schema! if value.information_schema?
       value
     end
 
     def default_catalog : CatalogProvider
-      @mutex.synchronize { @catalogs[@default_catalog_name] }
+      @mutex.read { @catalogs[@default_catalog_name] }
     end
 
     def catalog_names : Array(String)
-      @mutex.synchronize { @catalogs.keys }
+      @mutex.read { @catalogs.keys }
     end
 
     def register_catalog(name : String, provider : CatalogProvider) : Nil
-      @mutex.synchronize { @catalogs[name] = provider }
+      @mutex.write { @catalogs[name] = provider }
       clear_sql_plan_cache
     end
 
     def catalog?(name : String) : CatalogProvider?
-      @mutex.synchronize { @catalogs[name]? }
+      @mutex.read { @catalogs[name]? }
     end
 
     def register_schema(name : String, provider : SchemaProvider = MemorySchemaProvider.new) : SchemaProvider
@@ -494,8 +500,8 @@ module Querious
 
     def register_batches(
       name : String,
-      schema : Columnar::Schema,
-      batches : Array(Columnar::RecordBatch),
+      schema : Arrow::Schema,
+      batches : Array(Arrow::RecordBatch),
     ) : MemoryTable
       tbl = MemoryTable.new(schema, batches)
       register_table(name, tbl)
@@ -504,7 +510,7 @@ module Querious
 
     def register_stream(
       name : String,
-      schema : Columnar::Schema,
+      schema : Arrow::Schema,
       channel : Channel(StreamMessage),
     ) : ChannelTable
       tbl = ChannelTable.new(schema, channel)
@@ -519,7 +525,7 @@ module Querious
     def register_csv(
       name : String,
       uri : String,
-      schema : Columnar::Schema? = nil,
+      schema : Arrow::Schema? = nil,
       options : IOFormat::CsvOptions = IOFormat::CsvOptions.new,
     ) : IOFormat::CsvTable
       store, path = @object_stores.resolve(uri)
@@ -535,27 +541,27 @@ module Querious
       tbl
     end
 
-    def register_ndjson(name : String, uri : String, schema : Columnar::Schema? = nil) : NdjsonTable
+    def register_ndjson(name : String, uri : String, schema : Arrow::Schema? = nil) : NdjsonTable
       store, path = @object_stores.resolve(uri)
       tbl = NdjsonTable.new(store, path, schema)
       register_table(name, tbl)
       tbl
     end
 
-    def register_external_format(format : String, &block : Session, String, String, Columnar::Schema?, Hash(String, String) -> TableProvider) : Nil
-      @mutex.synchronize { @external_formats[format.upcase] = block }
+    def register_external_format(format : String, &block : Session, String, String, Arrow::Schema?, Hash(String, String) -> TableProvider) : Nil
+      @mutex.write { @external_formats[format.upcase] = block }
     end
 
     def external_format_handler?(format : String) : ExternalFormatHandler?
-      @mutex.synchronize { @external_formats[format.upcase]? }
+      @mutex.read { @external_formats[format.upcase]? }
     end
 
     def register_copy_writer(format : String, &block : Session, LogicalPlan, String, Hash(String, String) -> Int64) : Nil
-      @mutex.synchronize { @copy_writers[format.upcase] = block }
+      @mutex.write { @copy_writers[format.upcase] = block }
     end
 
     def copy_writer?(format : String) : CopyWriterHandler?
-      @mutex.synchronize { @copy_writers[format.upcase]? }
+      @mutex.read { @copy_writers[format.upcase]? }
     end
 
     def write_csv(
@@ -592,7 +598,7 @@ module Querious
             case msg
             when EndOfStream
               break
-            when Columnar::RecordBatch
+            when Arrow::RecordBatch
               begin
                 if sel = msg.selection
                   sel_ptr = sel.indices_ptr
@@ -634,16 +640,16 @@ module Querious
     end
 
     def register_udf(udf : ScalarUDF) : Nil
-      @mutex.synchronize { @udfs[udf.name.downcase] = udf }
+      @mutex.write { @udfs[udf.name.downcase] = udf }
       clear_sql_plan_cache
     end
 
     def register_udf(
       name : String,
-      returns : Columnar::DataType,
+      returns : Arrow::DataType,
       nullable : Bool = true,
       volatile : Bool = false,
-      &block : Array(Columnar::ColumnArray), Columnar::MemoryPool -> Columnar::ColumnArray
+      &block : Array(Arrow::ColumnArray), Arrow::MemoryPool -> Arrow::ColumnArray
     ) : ScalarUDF
       udf = BlockScalarUDF.new(name, returns, nullable, volatile, &block)
       register_udf(udf)
@@ -651,22 +657,22 @@ module Querious
     end
 
     def udf?(name : String) : ScalarUDF?
-      @mutex.synchronize { @udfs[name.downcase]? }
+      @mutex.read { @udfs[name.downcase]? }
     end
 
     def udf_names : Array(String)
-      @mutex.synchronize { @udfs.keys.sort }
+      @mutex.read { @udfs.keys.sort }
     end
 
     def register_udaf(udaf : AggregateUDF) : Nil
-      @mutex.synchronize { @udafs[udaf.name.downcase] = udaf }
+      @mutex.write { @udafs[udaf.name.downcase] = udaf }
       clear_sql_plan_cache
     end
 
     def register_udaf(
       name : String,
-      returns : Columnar::DataType,
-      &factory : Columnar::MemoryPool -> GroupsAccumulator
+      returns : Arrow::DataType,
+      &factory : Arrow::MemoryPool -> GroupsAccumulator
     ) : AggregateUDF
       udaf = BlockAggregateUDF.new(name, returns) { |_arg_types, pool| factory.call(pool) }
       register_udaf(udaf)
@@ -674,22 +680,22 @@ module Querious
     end
 
     def udaf?(name : String) : AggregateUDF?
-      @mutex.synchronize { @udafs[name.downcase]? }
+      @mutex.read { @udafs[name.downcase]? }
     end
 
     def udaf_names : Array(String)
-      @mutex.synchronize { @udafs.keys.sort }
+      @mutex.read { @udafs.keys.sort }
     end
 
     def register_udwf(udwf : WindowUDF) : Nil
-      @mutex.synchronize { @udwfs[udwf.name.downcase] = udwf }
+      @mutex.write { @udwfs[udwf.name.downcase] = udwf }
       clear_sql_plan_cache
     end
 
     def register_udwf(
       name : String,
-      returns : Columnar::DataType,
-      &evaluator : Array(Columnar::ColumnArray), Array(Int32), Columnar::MemoryPool -> Columnar::ColumnArray
+      returns : Arrow::DataType,
+      &evaluator : Array(Arrow::ColumnArray), Array(Int32), Arrow::MemoryPool -> Arrow::ColumnArray
     ) : WindowUDF
       udwf = BlockWindowUDF.new(name, returns, &evaluator)
       register_udwf(udwf)
@@ -697,21 +703,21 @@ module Querious
     end
 
     def udwf?(name : String) : WindowUDF?
-      @mutex.synchronize { @udwfs[name.downcase]? }
+      @mutex.read { @udwfs[name.downcase]? }
     end
 
     def udwf_names : Array(String)
-      @mutex.synchronize { @udwfs.keys.sort }
+      @mutex.read { @udwfs.keys.sort }
     end
 
     def register_udtf(udtf : TableFunction) : Nil
-      @mutex.synchronize { @udtfs[udtf.name.downcase] = udtf }
+      @mutex.write { @udtfs[udtf.name.downcase] = udtf }
       clear_sql_plan_cache
     end
 
     def register_udtf(
       name : String,
-      &block : Array(ScalarValue), Columnar::MemoryPool -> TableProvider
+      &block : Array(ScalarValue), Arrow::MemoryPool -> TableProvider
     ) : TableFunction
       udtf = BlockTableFunction.new(name, &block)
       register_udtf(udtf)
@@ -719,11 +725,11 @@ module Querious
     end
 
     def udtf?(name : String) : TableFunction?
-      @mutex.synchronize { @udtfs[name.downcase]? }
+      @mutex.read { @udtfs[name.downcase]? }
     end
 
     def udtf_names : Array(String)
-      @mutex.synchronize { @udtfs.keys.sort }
+      @mutex.read { @udtfs.keys.sort }
     end
 
     def table(name : String) : LogicalPlanBuilder
@@ -737,13 +743,13 @@ module Querious
     end
 
     # Parses and plans a SQL query string into a `LogicalPlanBuilder`.
-    def sql(query : String, dialect : SQL::SqlDialect = self.dialect) : LogicalPlanBuilder
-      stmt = SQL::Parser.parse(query, dialect)
+    def sql(query : String, dialect : SqlParser::SqlDialect = self.dialect) : LogicalPlanBuilder
+      stmt = SqlParser::Parser.parse(query, dialect)
       plan = SQL::SqlToRel.new(self).plan_statement(stmt)
       LogicalPlanBuilder.new(plan)
     end
 
-    def sql_df(query : String, dialect : SQL::SqlDialect = self.dialect) : DataFrame
+    def sql_df(query : String, dialect : SqlParser::SqlDialect = self.dialect) : DataFrame
       DataFrame.new(self, sql(query, dialect))
     end
 
@@ -780,17 +786,17 @@ module Querious
     # Underlying `TableProvider`s are still snapshotted fresh on every execution.
     def execute_sql_stream(
       query : String,
-      dialect : SQL::SqlDialect = self.dialect,
+      dialect : SqlParser::SqlDialect = self.dialect,
       cancellation : CancellationToken = CancellationToken.new,
     ) : RecordBatchStream
       key = {query, dialect}
-      opt_plan = @sql_plan_cache_mutex.synchronize { @sql_plan_cache[key]? }
+      opt_plan = @sql_plan_cache_mutex.read { @sql_plan_cache[key]? }
       normalized : SQLPlanParamCache::NormalizedQuery? = nil
 
       unless opt_plan
         if norm = SQLPlanParamCache.normalize(query)
           normalized = norm
-          cached = @sql_plan_cache_mutex.synchronize { @param_plan_cache[{norm.normalized_sql, dialect}]? }
+          cached = @sql_plan_cache_mutex.read { @param_plan_cache[{norm.normalized_sql, dialect}]? }
           if cached && (rebound = SQLPlanParamCache.rebind(cached, norm.params))
             @param_plan_cache_hits.add(1_i64)
             opt_plan = rebound
@@ -799,16 +805,16 @@ module Querious
       end
 
       unless opt_plan
-        stmt = SQL::Parser.parse(query, dialect)
+        stmt = SqlParser::Parser.parse(query, dialect)
         raw_plan = SQL::SqlToRel.new(self).plan_statement(stmt)
         opt_plan = optimize(raw_plan)
-        if stmt.is_a?(SQL::QueryStatement)
+        if stmt.is_a?(SqlParser::QueryStatement)
           tmpl = if norm = normalized
                    SQLPlanParamCache.build_template(opt_plan, norm.params)
                  else
                    nil
                  end
-          @sql_plan_cache_mutex.synchronize do
+          @sql_plan_cache_mutex.write do
             @sql_plan_cache.clear if @sql_plan_cache.size >= 256
             @sql_plan_cache[key] = opt_plan
             if tmpl && (norm = normalized)
@@ -835,7 +841,7 @@ module Querious
       def initialize(@inner : RecordBatchStream, @runtime_env : RuntimeEnv)
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @inner.schema
       end
 
@@ -911,7 +917,7 @@ module Querious
       execute_stream(builder.build, cancellation)
     end
 
-    def collect(plan : LogicalPlan | LogicalPlanBuilder) : Array(Columnar::RecordBatch)
+    def collect(plan : LogicalPlan | LogicalPlanBuilder) : Array(Arrow::RecordBatch)
       execute_stream(plan).collect_batches
     end
 
@@ -920,32 +926,32 @@ module Querious
       nil
     end
 
-    private def write_json_value(jb : JSON::Builder, col : Columnar::ColumnArray, r : Int32) : Nil
-      if col.is_a?(Columnar::ConstantArray)
+    private def write_json_value(jb : JSON::Builder, col : Arrow::ColumnArray, r : Int32) : Nil
+      if col.is_a?(Arrow::ConstantArray)
         write_json_value(jb, col.value, 0)
         return
       end
-      if col.is_a?(Columnar::NullColumnArray) || col.null?(r)
+      if col.is_a?(Arrow::NullColumnArray) || col.null?(r)
         jb.null
         return
       end
       case col
-      when Columnar::BooleanArray    then jb.bool(col.raw_value(r))
-      when Columnar::Int8Array       then jb.number(col.raw_value(r))
-      when Columnar::Int16Array      then jb.number(col.raw_value(r))
-      when Columnar::Int32Array      then jb.number(col.raw_value(r))
-      when Columnar::Int64Array      then jb.number(col.raw_value(r))
-      when Columnar::UInt8Array      then jb.number(col.raw_value(r))
-      when Columnar::UInt16Array     then jb.number(col.raw_value(r))
-      when Columnar::UInt32Array     then jb.number(col.raw_value(r))
-      when Columnar::UInt64Array     then jb.number(col.raw_value(r))
-      when Columnar::Float32Array    then jb.number(col.raw_value(r))
-      when Columnar::Float64Array    then jb.number(col.raw_value(r))
-      when Columnar::Utf8ViewArray   then jb.string(String.new(col.raw_bytes(r)))
-      when Columnar::BinaryViewArray then jb.string(col.raw_bytes(r).hexstring)
-      when Columnar::Decimal128Array then jb.string(col.raw_value(r).to_s)
-      when Columnar::IntervalArray   then jb.string(col[r].to_s)
-      when Columnar::DictionaryArray
+      when Arrow::BooleanArray    then jb.bool(col.raw_value(r))
+      when Arrow::Int8Array       then jb.number(col.raw_value(r))
+      when Arrow::Int16Array      then jb.number(col.raw_value(r))
+      when Arrow::Int32Array      then jb.number(col.raw_value(r))
+      when Arrow::Int64Array      then jb.number(col.raw_value(r))
+      when Arrow::UInt8Array      then jb.number(col.raw_value(r))
+      when Arrow::UInt16Array     then jb.number(col.raw_value(r))
+      when Arrow::UInt32Array     then jb.number(col.raw_value(r))
+      when Arrow::UInt64Array     then jb.number(col.raw_value(r))
+      when Arrow::Float32Array    then jb.number(col.raw_value(r))
+      when Arrow::Float64Array    then jb.number(col.raw_value(r))
+      when Arrow::Utf8ViewArray   then jb.string(String.new(col.raw_bytes(r)))
+      when Arrow::BinaryViewArray then jb.string(col.raw_bytes(r).hexstring)
+      when Arrow::Decimal128Array then jb.string(col.raw_value(r).to_s)
+      when Arrow::IntervalArray   then jb.string(col[r].to_s)
+      when Arrow::DictionaryArray
         write_json_value(jb, col.values, col.keys.raw_value(r).to_i32)
       else
         jb.string(col.class.name)

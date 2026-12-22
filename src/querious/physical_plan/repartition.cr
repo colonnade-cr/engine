@@ -1,8 +1,10 @@
+require "sync"
+require "wait_group"
 require "./execution_plan"
 require "./properties"
 require "./channel_stream"
 require "../execution/state_store"
-require "querious-columnar"
+require "querious-common"
 
 module Querious
   module Physical
@@ -15,13 +17,13 @@ module Querious
       getter input : ExecutionPlan
       getter partitioning : Partitioning
 
-      @hub_mutex = Mutex.new
+      @hub_mutex = Sync::Mutex.new
       @hubs = {} of UInt64 => RepartitionHub
 
       def initialize(@input : ExecutionPlan, @partitioning : Partitioning)
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @input.schema
       end
 
@@ -86,7 +88,7 @@ module Querious
         @claimed = Atomic(Int32).new(0)
         @finished_inputs = Atomic(Int32).new(0)
         @rr_counter = Atomic(Int64).new(0_i64)
-        @ctrl_mutex = Mutex.new
+        @ctrl_mutex = Sync::Mutex.new
         @input_watermarks : Array(Int64)
         @emitted_wm : Int64 = Int64::MIN
         @barrier_counts = {} of UInt64 => Int32
@@ -145,7 +147,7 @@ module Querious
                 on_input_watermark(in_part, msg.timestamp, suppress_if_max: false)
               when CheckpointBarrier
                 on_input_barrier(msg.epoch, total_inputs)
-              when Columnar::RecordBatch
+              when Arrow::RecordBatch
                 begin
                   dispatch_batch(msg, pool, cancel) unless msg.empty?
                 ensure
@@ -171,8 +173,8 @@ module Querious
         end
 
         private def dispatch_batch(
-          batch : Columnar::RecordBatch,
-          pool : Columnar::MemoryPool,
+          batch : Arrow::RecordBatch,
+          pool : Arrow::MemoryPool,
           cancel : CancellationToken,
         ) : Nil
           case part = @partitioning
@@ -187,19 +189,19 @@ module Querious
         end
 
         private def hash_dispatch(
-          raw_batch : Columnar::RecordBatch,
+          raw_batch : Arrow::RecordBatch,
           key_exprs : Array(PhysicalExpr),
           num_partitions : Int32,
-          pool : Columnar::MemoryPool,
+          pool : Arrow::MemoryPool,
           cancel : CancellationToken,
         ) : Nil
-          dense = raw_batch.filtered? ? Columnar::Kernels.compact(raw_batch, pool) : raw_batch.retain
-          key_cols = Array(Columnar::ColumnArray).new(key_exprs.size)
+          dense = raw_batch.filtered? ? Arrow::Kernels.compact(raw_batch, pool) : raw_batch.retain
+          key_cols = Array(Arrow::ColumnArray).new(key_exprs.size)
 
           begin
             key_exprs.each do |ke|
               raw = ke.evaluate(dense, pool)
-              if raw.is_a?(Columnar::ConstantArray)
+              if raw.is_a?(Arrow::ConstantArray)
                 begin
                   key_cols << Querious.materialize_if_constant(raw, pool)
                 ensure
@@ -210,13 +212,13 @@ module Querious
               end
             end
 
-            encoded = Columnar::RowEncoder.encode(key_cols, dense.row_count, pool)
+            encoded = Arrow::RowEncoder.encode(key_cols, dense.row_count, pool)
             begin
               buckets = Array(Array(UInt32)).new(num_partitions) { [] of UInt32 }
               dense.row_count.times do |r|
                 ptr = encoded.row_ptr(r)
                 len = encoded.row_len(r)
-                h = Columnar::RowEncoder.hash_bytes(ptr, len)
+                h = Arrow::RowEncoder.hash_bytes(ptr, len)
                 p = (h % num_partitions.to_u64).to_i32
                 buckets[p] << r.to_u32
               end
@@ -226,14 +228,14 @@ module Querious
                 next if rows.empty?
                 break if cancel.cancelled?
 
-                sel = Columnar::SelectionVector.from_indices(rows, pool: pool)
+                sel = Arrow::SelectionVector.from_indices(rows, pool: pool)
                 begin
-                  out_cols = Array(Columnar::ColumnArray).new(dense.columns.size)
-                  out_ops : Columnar::Int8Array? = nil
+                  out_cols = Array(Arrow::ColumnArray).new(dense.columns.size)
+                  out_ops : Arrow::Int8Array? = nil
                   out_batch = begin
-                    dense.columns.each { |c| out_cols << Columnar::Kernels.take(c, sel, pool) }
-                    out_ops = dense.ops.try { |o| Columnar::Kernels.take_primitive(o, sel, pool) }
-                    Columnar::RecordBatch.new(dense.schema, out_cols, rows.size, nil, out_ops)
+                    dense.columns.each { |c| out_cols << Arrow::Kernels.take(c, sel, pool) }
+                    out_ops = dense.ops.try { |o| Arrow::Kernels.take_primitive(o, sel, pool) }
+                    Arrow::RecordBatch.new(dense.schema, out_cols, rows.size, nil, out_ops)
                   rescue ex
                     out_cols.each(&.release)
                     out_ops.try(&.release)
@@ -255,13 +257,13 @@ module Querious
 
         private def send_to_partition(p : Int32, msg : StreamMessage, cancel : CancellationToken) : Nil
           if cancel.cancelled?
-            msg.release if msg.is_a?(Columnar::RecordBatch)
+            msg.release if msg.is_a?(Arrow::RecordBatch)
             return
           end
           begin
             @out_channels[p].send(msg)
           rescue Channel::ClosedError
-            msg.release if msg.is_a?(Columnar::RecordBatch)
+            msg.release if msg.is_a?(Arrow::RecordBatch)
           end
         end
 
@@ -330,7 +332,7 @@ module Querious
       def initialize(@input : ExecutionPlan)
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @input.schema
       end
 
@@ -368,7 +370,7 @@ module Querious
           raise ex
         end
         mux = Channel({Int32, StreamMessage}).new(context.channel_capacity * m)
-        producer_done = Channel(Nil).new(m)
+        producer_done = WaitGroup.new(m)
         active_producers = Atomic(Int32).new(m)
 
         m.times do |p|
@@ -381,7 +383,7 @@ module Querious
                 begin
                   mux.send({p, msg})
                 rescue Channel::ClosedError
-                  msg.release if msg.is_a?(Columnar::RecordBatch)
+                  msg.release if msg.is_a?(Arrow::RecordBatch)
                   break
                 end
                 break if msg.is_a?(EndOfStream)
@@ -396,7 +398,7 @@ module Querious
               if active_producers.sub(1) == 1
                 mux.close
               end
-              producer_done.send(nil)
+              producer_done.done
             end
           end
         end
@@ -459,11 +461,11 @@ module Querious
             mux.close
             while (rem = mux.receive?)
               m_msg = rem[1]
-              m_msg.release if m_msg.is_a?(Columnar::RecordBatch)
+              m_msg.release if m_msg.is_a?(Arrow::RecordBatch)
             end
             # Wait for all producer fibers to exit cleanly; each closes its own
             # stream in its `ensure` block so `close` never races `next_message`.
-            m.times { producer_done.receive }
+            producer_done.wait
           end
         end
       end

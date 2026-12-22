@@ -1,7 +1,7 @@
 require "./spec_helper"
 
 include Querious
-include Querious::Columnar
+include Arrow
 
 describe Physical::UnnestExec do
   it "explodes ListArray rows while repeating sibling columns with zero leaks" do

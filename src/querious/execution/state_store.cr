@@ -1,3 +1,4 @@
+require "sync"
 require "../common/stream_message"
 
 module Querious
@@ -14,37 +15,37 @@ module Querious
   class MemoryStateStore
     include StateStore
 
-    @mutex = Mutex.new
+    @mutex = Sync::RWLock.new
     @data = {} of {UInt64, String, Int32} => Bytes
     @committed = [] of UInt64
 
     def put(epoch : UInt64, operator_id : String, partition : Int32, payload : Bytes) : Nil
       copy = Bytes.new(payload.size)
       payload.copy_to(copy)
-      @mutex.synchronize do
+      @mutex.write do
         @data[{epoch, operator_id, partition}] = copy
       end
     end
 
     def get(epoch : UInt64, operator_id : String, partition : Int32) : Bytes?
-      @mutex.synchronize do
+      @mutex.read do
         @data[{epoch, operator_id, partition}]?
       end
     end
 
     def commit_epoch(epoch : UInt64) : Nil
-      @mutex.synchronize do
+      @mutex.write do
         @committed << epoch unless @committed.includes?(epoch)
         @committed.sort!
       end
     end
 
     def latest_epoch : UInt64?
-      @mutex.synchronize { @committed.last? }
+      @mutex.read { @committed.last? }
     end
 
     def prune_before(epoch : UInt64) : Nil
-      @mutex.synchronize do
+      @mutex.write do
         @data.reject! { |k, _| k[0] < epoch }
         @committed.reject! { |e| e < epoch }
       end
@@ -56,14 +57,14 @@ module Querious
     include StateStore
 
     getter base_dir : String
-    @mutex = Mutex.new
+    @mutex = Sync::RWLock.new
 
     def initialize(@base_dir : String)
       Dir.mkdir_p(@base_dir)
     end
 
     def put(epoch : UInt64, operator_id : String, partition : Int32, payload : Bytes) : Nil
-      @mutex.synchronize do
+      @mutex.write do
         dir = epoch_dir(epoch)
         Dir.mkdir_p(dir)
         final_path = snapshot_path(epoch, operator_id, partition)
@@ -74,7 +75,7 @@ module Querious
     end
 
     def get(epoch : UInt64, operator_id : String, partition : Int32) : Bytes?
-      @mutex.synchronize do
+      @mutex.read do
         path = snapshot_path(epoch, operator_id, partition)
         return nil unless File.exists?(path)
         File.read(path).to_slice
@@ -82,7 +83,7 @@ module Querious
     end
 
     def commit_epoch(epoch : UInt64) : Nil
-      @mutex.synchronize do
+      @mutex.write do
         dir = epoch_dir(epoch)
         Dir.mkdir_p(dir)
         marker = File.join(dir, "_committed")
@@ -93,7 +94,7 @@ module Querious
     end
 
     def latest_epoch : UInt64?
-      @mutex.synchronize do
+      @mutex.read do
         best : UInt64? = nil
         return nil unless Dir.exists?(@base_dir)
         Dir.each_child(@base_dir) do |entry|
@@ -108,7 +109,7 @@ module Querious
     end
 
     def prune_before(epoch : UInt64) : Nil
-      @mutex.synchronize do
+      @mutex.write do
         return unless Dir.exists?(@base_dir)
         Dir.each_child(@base_dir) do |entry|
           next unless entry.starts_with?("epoch_")
@@ -180,7 +181,7 @@ module Querious
     def release : Nil
       until @buffered.empty?
         msg = @buffered.shift
-        msg.release if msg.is_a?(Columnar::RecordBatch)
+        msg.release if msg.is_a?(Arrow::RecordBatch)
       end
       @active_epoch = nil
       @blocked.fill(false)

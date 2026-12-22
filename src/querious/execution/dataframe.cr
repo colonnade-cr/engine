@@ -18,7 +18,7 @@ module Querious
       @builder.build
     end
 
-    def schema : Columnar::Schema
+    def schema : Arrow::Schema
       @builder.schema
     end
 
@@ -151,7 +151,7 @@ module Querious
       end
     end
 
-    def collect : Array(Columnar::RecordBatch)
+    def collect : Array(Arrow::RecordBatch)
       @session.collect(@builder)
     end
 
@@ -192,7 +192,7 @@ module Querious
       @builder.explain
     end
 
-    private def format_batches(schema : Columnar::Schema, batches : Array(Columnar::RecordBatch)) : String
+    private def format_batches(schema : Arrow::Schema, batches : Array(Arrow::RecordBatch)) : String
       headers = schema.fields.map(&.name)
       rows = [] of Array(String)
       batches.each do |b|
@@ -239,34 +239,34 @@ module Querious
       end
     end
 
-    private def format_cell(col : Columnar::ColumnArray, r : Int32) : String
-      if col.is_a?(Columnar::ConstantArray)
+    private def format_cell(col : Arrow::ColumnArray, r : Int32) : String
+      if col.is_a?(Arrow::ConstantArray)
         return format_cell(col.value, 0)
       end
-      return "NULL" if col.is_a?(Columnar::NullColumnArray) || col.null?(r)
+      return "NULL" if col.is_a?(Arrow::NullColumnArray) || col.null?(r)
       case col
-      when Columnar::BooleanArray    then col.raw_value(r).to_s
-      when Columnar::Int8Array       then col.raw_value(r).to_s
-      when Columnar::Int16Array      then col.raw_value(r).to_s
-      when Columnar::Int32Array      then col.raw_value(r).to_s
-      when Columnar::Int64Array      then col.raw_value(r).to_s
-      when Columnar::UInt8Array      then col.raw_value(r).to_s
-      when Columnar::UInt16Array     then col.raw_value(r).to_s
-      when Columnar::UInt32Array     then col.raw_value(r).to_s
-      when Columnar::UInt64Array     then col.raw_value(r).to_s
-      when Columnar::Float32Array    then col.raw_value(r).to_s
-      when Columnar::Float64Array    then col.raw_value(r).to_s
-      when Columnar::Utf8ViewArray   then String.new(col.raw_bytes(r))
-      when Columnar::BinaryViewArray then "\\x#{col.raw_bytes(r).hexstring}"
-      when Columnar::Decimal128Array then col.raw_value(r).to_s
-      when Columnar::IntervalArray   then col[r].to_s
-      when Columnar::DictionaryArray
+      when Arrow::BooleanArray    then col.raw_value(r).to_s
+      when Arrow::Int8Array       then col.raw_value(r).to_s
+      when Arrow::Int16Array      then col.raw_value(r).to_s
+      when Arrow::Int32Array      then col.raw_value(r).to_s
+      when Arrow::Int64Array      then col.raw_value(r).to_s
+      when Arrow::UInt8Array      then col.raw_value(r).to_s
+      when Arrow::UInt16Array     then col.raw_value(r).to_s
+      when Arrow::UInt32Array     then col.raw_value(r).to_s
+      when Arrow::UInt64Array     then col.raw_value(r).to_s
+      when Arrow::Float32Array    then col.raw_value(r).to_s
+      when Arrow::Float64Array    then col.raw_value(r).to_s
+      when Arrow::Utf8ViewArray   then String.new(col.raw_bytes(r))
+      when Arrow::BinaryViewArray then "\\x#{col.raw_bytes(r).hexstring}"
+      when Arrow::Decimal128Array then col.raw_value(r).to_s
+      when Arrow::IntervalArray   then col[r].to_s
+      when Arrow::DictionaryArray
         format_cell(col.values, col.keys.raw_value(r).to_i32)
-      when Columnar::ListArray
+      when Arrow::ListArray
         s, e = col.value_range(r)
         vals = (s...e).map { |i| format_cell(col.values, i) }
         "[#{vals.join(", ")}]"
-      when Columnar::StructArray
+      when Arrow::StructArray
         parts = col.field_names.map_with_index { |fname, idx| "#{fname}: #{format_cell(col.children[idx], r)}" }
         "{#{parts.join(", ")}}"
       else

@@ -12,12 +12,27 @@ crystal: '>= 1.22.0'
 license: MIT
 
 dependencies:
-  querious-columnar:
-    github: querious-cr/columnar
+  querious-common:
+    github: querious-cr/common
+    branch: main
+  arrow-ipc:
+    github: arrow-cr/arrow-ipc
+    branch: main
+  arrow-parquet:
+    github: arrow-cr/arrow-parquet
+    branch: main
+  arrow-avro:
+    github: arrow-cr/arrow-avro
+    branch: main
+  arrow-orc:
+    github: arrow-cr/arrow-orc
+    branch: main
+  arrow-vortex:
+    github: arrow-cr/arrow-vortex
     branch: main
   object-store:
-    github: querious-cr/object-store
+    github: object-store-cr/object-store
     branch: main
-  querious-sqlparser:
-    github: querious-cr/sqlparser
+  sql-parser:
+    github: sql-parser-cr/sql-parser
     branch: main

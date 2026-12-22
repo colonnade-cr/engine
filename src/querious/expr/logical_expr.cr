@@ -1,24 +1,24 @@
 require "set"
 require "../common/tree_node"
-require "querious-columnar"
+require "querious-common"
 
 module Querious
   # Type unification rules shared by logical analysis and physical compilation.
   module TypeCoercion
     extend self
 
-    def common_type(a : Columnar::DataType, b : Columnar::DataType) : Columnar::DataType
+    def common_type(a : Arrow::DataType, b : Arrow::DataType) : Arrow::DataType
       return a if a == b
       return b if a.kind.null?
       return a if b.kind.null?
 
       if a.numeric? && b.numeric?
         # Float wins over integer and decimal; Float64 wins over Float32
-        return Columnar::DataType.float64 if a.kind.float64? || b.kind.float64?
+        return Arrow::DataType.float64 if a.kind.float64? || b.kind.float64?
         if a.kind.float32? || b.kind.float32?
           # Int64/UInt64/Decimal + Float32 widens to Float64 to avoid precision loss
-          return Columnar::DataType.float64 if a.kind.int64? || b.kind.int64? || a.kind.uint64? || b.kind.uint64? || a.decimal128? || b.decimal128?
-          return Columnar::DataType.float32
+          return Arrow::DataType.float64 if a.kind.int64? || b.kind.int64? || a.kind.uint64? || b.kind.uint64? || a.decimal128? || b.decimal128?
+          return Arrow::DataType.float32
         end
         if a.decimal128? || b.decimal128?
           p1, s1 = a.decimal128? ? {a.decimal_precision.to_i32, a.decimal_scale.to_i32} : {20, 0}
@@ -26,23 +26,23 @@ module Querious
           scale = Math.max(s1, s2)
           int_digits = Math.max(p1 - s1, p2 - s2)
           prec = Math.min(38, Math.max(1, int_digits + scale))
-          return Columnar::DataType.decimal128(prec, scale)
+          return Arrow::DataType.decimal128(prec, scale)
         end
         # Both integers: widen to Int64 (or UInt64 if both unsigned)
         if a.unsigned_int? && b.unsigned_int?
-          return Columnar::DataType.uint64 if a.kind.uint64? || b.kind.uint64?
-          return Columnar::DataType.uint32
+          return Arrow::DataType.uint64 if a.kind.uint64? || b.kind.uint64?
+          return Arrow::DataType.uint32
         end
-        return Columnar::DataType.int64
+        return Arrow::DataType.int64
       end
 
       if a.kind.timestamp? && b.kind.timestamp?
-        u = finer_time_unit(a.time_unit || Columnar::TimeUnit::Nanosecond, b.time_unit || Columnar::TimeUnit::Nanosecond)
-        return Columnar::DataType.timestamp(u, a.timezone || b.timezone)
+        u = finer_time_unit(a.time_unit || Arrow::TimeUnit::Nanosecond, b.time_unit || Arrow::TimeUnit::Nanosecond)
+        return Arrow::DataType.timestamp(u, a.timezone || b.timezone)
       elsif (a.kind.date32? && b.kind.timestamp?) || (b.kind.date32? && a.kind.timestamp?)
         return a.kind.timestamp? ? a : b
       elsif a.kind.interval? && b.kind.interval?
-        return Columnar::DataType.interval(Columnar::IntervalUnit::MonthDayNano)
+        return Arrow::DataType.interval(Arrow::IntervalUnit::MonthDayNano)
       end
 
       if a.kind.timestamp? && b.kind.int64?
@@ -54,8 +54,8 @@ module Querious
       raise TypeError.new("Cannot coerce incompatible types #{a} and #{b}")
     end
 
-    private def finer_time_unit(a : Columnar::TimeUnit, b : Columnar::TimeUnit) : Columnar::TimeUnit
-      rank = ->(u : Columnar::TimeUnit) do
+    private def finer_time_unit(a : Arrow::TimeUnit, b : Arrow::TimeUnit) : Arrow::TimeUnit
+      rank = ->(u : Arrow::TimeUnit) do
         case u
         when .second?      then 0
         when .millisecond? then 1
@@ -71,8 +71,8 @@ module Querious
   abstract class LogicalExpr
     include TreeNode(LogicalExpr)
 
-    abstract def data_type(schema : Columnar::Schema) : Columnar::DataType
-    abstract def nullable?(schema : Columnar::Schema) : Bool
+    abstract def data_type(schema : Arrow::Schema) : Arrow::DataType
+    abstract def nullable?(schema : Arrow::Schema) : Bool
     abstract def output_name : String
     abstract def ==(other : LogicalExpr) : Bool
     abstract def to_s(io : IO) : Nil
@@ -198,7 +198,7 @@ module Querious
       NotExpr.new(self)
     end
 
-    def cast(target_type : Columnar::DataType, strict : Bool = true) : LogicalExpr
+    def cast(target_type : Arrow::DataType, strict : Bool = true) : LogicalExpr
       CastExpr.new(self, target_type, strict)
     end
 
@@ -226,11 +226,11 @@ module Querious
       self
     end
 
-    def data_type(schema : Columnar::Schema) : Columnar::DataType
+    def data_type(schema : Arrow::Schema) : Arrow::DataType
       schema.field(@name).data_type
     end
 
-    def nullable?(schema : Columnar::Schema) : Bool
+    def nullable?(schema : Arrow::Schema) : Bool
       schema.field(@name).nullable?
     end
 
@@ -264,11 +264,11 @@ module Querious
       self
     end
 
-    def data_type(schema : Columnar::Schema) : Columnar::DataType
+    def data_type(schema : Arrow::Schema) : Arrow::DataType
       @value.data_type
     end
 
-    def nullable?(schema : Columnar::Schema) : Bool
+    def nullable?(schema : Arrow::Schema) : Bool
       @value.null?
     end
 
@@ -301,7 +301,7 @@ module Querious
       BinaryExpr.new(children[0], @op, children[1])
     end
 
-    def data_type(schema : Columnar::Schema) : Columnar::DataType
+    def data_type(schema : Arrow::Schema) : Arrow::DataType
       lt = @left.data_type(schema)
       rt = @right.data_type(schema)
 
@@ -309,10 +309,10 @@ module Querious
         unless (lt.boolean? || lt.kind.null?) && (rt.boolean? || rt.kind.null?)
           raise TypeError.new("Logical operator #{@op.symbol} requires boolean operands, got #{lt} and #{rt}")
         end
-        Columnar::DataType.boolean
+        Arrow::DataType.boolean
       elsif @op.comparison?
         TypeCoercion.common_type(lt, rt)
-        Columnar::DataType.boolean
+        Arrow::DataType.boolean
       else
         if @op.add? || @op.sub?
           if (lt.kind.timestamp? || lt.kind.date32?) && rt.kind.interval?
@@ -320,12 +320,12 @@ module Querious
           elsif @op.add? && lt.kind.interval? && (rt.kind.timestamp? || rt.kind.date32?)
             return rt
           elsif lt.kind.interval? && rt.kind.interval?
-            return Columnar::DataType.interval(Columnar::IntervalUnit::MonthDayNano)
+            return Arrow::DataType.interval(Arrow::IntervalUnit::MonthDayNano)
           end
         end
         common = TypeCoercion.common_type(lt, rt)
         if common.kind.null?
-          return Columnar::DataType.null
+          return Arrow::DataType.null
         end
         unless common.numeric? || common.kind.timestamp?
           raise TypeError.new("Arithmetic operator #{@op.symbol} requires numeric operands, got #{lt} and #{rt}")
@@ -337,13 +337,13 @@ module Querious
           s2 = rt.decimal128? ? rt.decimal_scale.to_i32 : common.decimal_scale.to_i32
           out_scale = s1 + s2
           out_prec = Math.min(38, Math.max(p1 + p2, Math.max(1, out_scale)))
-          return Columnar::DataType.decimal128(out_prec, out_scale)
+          return Arrow::DataType.decimal128(out_prec, out_scale)
         end
         common
       end
     end
 
-    def nullable?(schema : Columnar::Schema) : Bool
+    def nullable?(schema : Arrow::Schema) : Bool
       @left.nullable?(schema) || @right.nullable?(schema)
     end
 
@@ -374,15 +374,15 @@ module Querious
       NotExpr.new(children[0])
     end
 
-    def data_type(schema : Columnar::Schema) : Columnar::DataType
+    def data_type(schema : Arrow::Schema) : Arrow::DataType
       dt = @expr.data_type(schema)
       unless dt.boolean? || dt.kind.null?
         raise TypeError.new("NOT requires a boolean operand, got #{dt}")
       end
-      Columnar::DataType.boolean
+      Arrow::DataType.boolean
     end
 
-    def nullable?(schema : Columnar::Schema) : Bool
+    def nullable?(schema : Arrow::Schema) : Bool
       @expr.nullable?(schema)
     end
 
@@ -401,10 +401,10 @@ module Querious
 
   class CastExpr < LogicalExpr
     getter expr : LogicalExpr
-    getter target_type : Columnar::DataType
+    getter target_type : Arrow::DataType
     getter? strict : Bool
 
-    def initialize(@expr : LogicalExpr, @target_type : Columnar::DataType, @strict : Bool = true)
+    def initialize(@expr : LogicalExpr, @target_type : Arrow::DataType, @strict : Bool = true)
     end
 
     def children : Array(LogicalExpr)
@@ -415,11 +415,11 @@ module Querious
       CastExpr.new(children[0], @target_type, @strict)
     end
 
-    def data_type(schema : Columnar::Schema) : Columnar::DataType
+    def data_type(schema : Arrow::Schema) : Arrow::DataType
       @target_type
     end
 
-    def nullable?(schema : Columnar::Schema) : Bool
+    def nullable?(schema : Arrow::Schema) : Bool
       @strict ? @expr.nullable?(schema) : true
     end
 
@@ -451,11 +451,11 @@ module Querious
       AliasExpr.new(children[0], @name)
     end
 
-    def data_type(schema : Columnar::Schema) : Columnar::DataType
+    def data_type(schema : Arrow::Schema) : Arrow::DataType
       @expr.data_type(schema)
     end
 
-    def nullable?(schema : Columnar::Schema) : Bool
+    def nullable?(schema : Arrow::Schema) : Bool
       @expr.nullable?(schema)
     end
 
@@ -523,23 +523,23 @@ module Querious
       ExtendedBinaryExpr.new(children[0], @op, children[1])
     end
 
-    def data_type(schema : Columnar::Schema) : Columnar::DataType
+    def data_type(schema : Arrow::Schema) : Arrow::DataType
       lt = @left.data_type(schema)
       rt = @right.data_type(schema)
       case @op
       when .is_distinct_from?, .is_not_distinct_from?
         TypeCoercion.common_type(lt, rt) unless lt.kind.null? || rt.kind.null?
-        Columnar::DataType.boolean
+        Arrow::DataType.boolean
       when .concat?
         if lt.list? && rt.list?
           elem = TypeCoercion.common_type(lt.list_element_type, rt.list_element_type)
-          Columnar::DataType.list(elem)
+          Arrow::DataType.list(elem)
         else
-          Columnar::DataType.utf8_view
+          Arrow::DataType.utf8_view
         end
       when .mod?
         common = TypeCoercion.common_type(lt, rt)
-        return Columnar::DataType.null if common.kind.null?
+        return Arrow::DataType.null if common.kind.null?
         unless common.numeric?
           raise TypeError.new("Modulo operator % requires numeric operands, got #{lt} and #{rt}")
         end
@@ -547,7 +547,7 @@ module Querious
       else
         # Bitwise operators require integer operands
         common = TypeCoercion.common_type(lt, rt)
-        return Columnar::DataType.null if common.kind.null?
+        return Arrow::DataType.null if common.kind.null?
         unless common.integer?
           raise TypeError.new("Bitwise operator #{@op.symbol} requires integer operands, got #{lt} and #{rt}")
         end
@@ -555,7 +555,7 @@ module Querious
       end
     end
 
-    def nullable?(schema : Columnar::Schema) : Bool
+    def nullable?(schema : Arrow::Schema) : Bool
       return false if @op.distinct?
       @left.nullable?(schema) || @right.nullable?(schema)
     end
@@ -590,15 +590,15 @@ module Querious
       IsBoolExpr.new(children[0], @expected, @negated)
     end
 
-    def data_type(schema : Columnar::Schema) : Columnar::DataType
+    def data_type(schema : Arrow::Schema) : Arrow::DataType
       dt = @expr.data_type(schema)
       unless dt.boolean? || dt.kind.null?
         raise TypeError.new("IS #{@expected ? "TRUE" : "FALSE"} requires a boolean operand, got #{dt}")
       end
-      Columnar::DataType.boolean
+      Arrow::DataType.boolean
     end
 
-    def nullable?(schema : Columnar::Schema) : Bool
+    def nullable?(schema : Arrow::Schema) : Bool
       false
     end
 
@@ -630,16 +630,16 @@ module Querious
       ArrayLiteralExpr.new(children)
     end
 
-    def data_type(schema : Columnar::Schema) : Columnar::DataType
-      return Columnar::DataType.list(Columnar::DataType.null) if @elements.empty?
-      dt = Columnar::DataType.null
+    def data_type(schema : Arrow::Schema) : Arrow::DataType
+      return Arrow::DataType.list(Arrow::DataType.null) if @elements.empty?
+      dt = Arrow::DataType.null
       @elements.each do |e|
         dt = TypeCoercion.common_type(dt, e.data_type(schema))
       end
-      Columnar::DataType.list(dt)
+      Arrow::DataType.list(dt)
     end
 
-    def nullable?(schema : Columnar::Schema) : Bool
+    def nullable?(schema : Arrow::Schema) : Bool
       false
     end
 
@@ -672,7 +672,7 @@ module Querious
       SubscriptExpr.new(children[0], children[1])
     end
 
-    def data_type(schema : Columnar::Schema) : Columnar::DataType
+    def data_type(schema : Arrow::Schema) : Arrow::DataType
       dt = @expr.data_type(schema)
       if dt.list?
         dt.list_element_type
@@ -683,7 +683,7 @@ module Querious
       end
     end
 
-    def nullable?(schema : Columnar::Schema) : Bool
+    def nullable?(schema : Arrow::Schema) : Bool
       true
     end
 
@@ -716,7 +716,7 @@ module Querious
       GetFieldExpr.new(children[0], @field_name)
     end
 
-    def data_type(schema : Columnar::Schema) : Columnar::DataType
+    def data_type(schema : Arrow::Schema) : Arrow::DataType
       dt = @expr.data_type(schema)
       unless dt.struct?
         raise TypeError.new("Field extraction .#{@field_name} requires Struct operand, got #{dt}")
@@ -727,7 +727,7 @@ module Querious
       raise SchemaError.new("Struct field #{@field_name.inspect} not found in #{dt}")
     end
 
-    def nullable?(schema : Columnar::Schema) : Bool
+    def nullable?(schema : Arrow::Schema) : Bool
       true
     end
 

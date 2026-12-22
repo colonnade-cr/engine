@@ -2,7 +2,7 @@ require "./execution_plan"
 require "./sort"
 require "./window"
 require "../physical_expr/physical_expr"
-require "querious-columnar"
+require "querious-common"
 
 module Querious
   module Physical
@@ -14,16 +14,16 @@ module Querious
       getter right : ExecutionPlan
       getter filter : PhysicalExpr
       getter join_type : JoinType
-      getter schema : Columnar::Schema
-      getter filter_schema : Columnar::Schema
+      getter schema : Arrow::Schema
+      getter filter_schema : Arrow::Schema
 
       def initialize(
         @left : ExecutionPlan,
         @right : ExecutionPlan,
         @filter : PhysicalExpr,
         @join_type : JoinType,
-        @schema : Columnar::Schema,
-        @filter_schema : Columnar::Schema = @schema,
+        @schema : Arrow::Schema,
+        @filter_schema : Arrow::Schema = @schema,
       )
       end
 
@@ -68,19 +68,19 @@ module Querious
       end
 
       private class NestedLoopJoinStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
 
         @left : RecordBatchStream
         @right : RecordBatchStream
-        @left_schema : Columnar::Schema
-        @right_schema : Columnar::Schema
+        @left_schema : Arrow::Schema
+        @right_schema : Arrow::Schema
         @filter : PhysicalExpr
         @join_type : JoinType
-        @filter_schema : Columnar::Schema
-        @pool : Columnar::MemoryPool
+        @filter_schema : Arrow::Schema
+        @pool : Arrow::MemoryPool
         @cancellation : CancellationToken
 
-        @right_batch : Columnar::RecordBatch? = nil
+        @right_batch : Arrow::RecordBatch? = nil
         @right_matched : Array(Bool)? = nil
         @built = false
         @closed = false
@@ -108,7 +108,7 @@ module Querious
               release_right
               @ready << EndOfStream.new
               return @ready.shift
-            when Columnar::RecordBatch
+            when Arrow::RecordBatch
               begin
                 next if msg.empty?
                 if joined = process_left_batch(msg)
@@ -129,7 +129,7 @@ module Querious
           release_right
           until @ready.empty?
             msg = @ready.shift
-            msg.release if msg.is_a?(Columnar::RecordBatch)
+            msg.release if msg.is_a?(Arrow::RecordBatch)
           end
           @left.close
           @right.close
@@ -138,7 +138,7 @@ module Querious
         private def ensure_right_loaded! : Nil
           return if @built
           @built = true
-          chunks = [] of Columnar::RecordBatch
+          chunks = [] of Arrow::RecordBatch
           begin
             @right.each_batch do |b|
               @cancellation.check!
@@ -149,7 +149,7 @@ module Querious
               end
             end
             unless chunks.empty?
-              dense = Columnar::Kernels.concat_batches(chunks, @right_schema, @pool)
+              dense = Arrow::Kernels.concat_batches(chunks, @right_schema, @pool)
               @right_batch = dense
               if @join_type.right? || @join_type.full?
                 @right_matched = Array(Bool).new(dense.row_count, false)
@@ -160,8 +160,8 @@ module Querious
           end
         end
 
-        private def process_left_batch(raw_left : Columnar::RecordBatch) : Columnar::RecordBatch?
-          left_dense = raw_left.filtered? ? Columnar::Kernels.compact(raw_left, @pool) : raw_left.retain
+        private def process_left_batch(raw_left : Arrow::RecordBatch) : Arrow::RecordBatch?
+          left_dense = raw_left.filtered? ? Arrow::Kernels.compact(raw_left, @pool) : raw_left.retain
           begin
             l_rows = left_dense.row_count
             rb = @right_batch
@@ -184,14 +184,14 @@ module Querious
             l_rows.times do |lr|
               @cancellation.check!
               # Construct candidate batch: each left column sliced to 1 row wrapped as ConstantArray(r_rows) + right columns
-              cand_cols = Array(Columnar::ColumnArray).new(@filter_schema.size)
+              cand_cols = Array(Arrow::ColumnArray).new(@filter_schema.size)
               begin
                 left_dense.columns.each do |lc|
                   one = lc.slice(lr, 1)
-                  cand_cols << Columnar::ConstantArray.new(one, r_rows)
+                  cand_cols << Arrow::ConstantArray.new(one, r_rows)
                 end
                 rb.columns.each { |rc| cand_cols << rc.retain }
-                cand_batch = Columnar::RecordBatch.new(@filter_schema, cand_cols, r_rows, nil)
+                cand_batch = Arrow::RecordBatch.new(@filter_schema, cand_cols, r_rows, nil)
               rescue ex
                 cand_cols.each(&.release)
                 raise ex
@@ -203,7 +203,7 @@ module Querious
                 begin
                   mask_dense = Querious.materialize_if_constant(mask_raw, @pool)
                   begin
-                    mask = mask_dense.as(Columnar::BooleanArray)
+                    mask = mask_dense.as(Arrow::BooleanArray)
                     r_rows.times do |rr|
                       next unless mask.valid?(rr) && mask.raw_value(rr)
                       matched_any = true
@@ -249,23 +249,23 @@ module Querious
         end
 
         private def build_output(
-          left_b : Columnar::RecordBatch,
-          right_b : Columnar::RecordBatch?,
+          left_b : Arrow::RecordBatch,
+          right_b : Arrow::RecordBatch?,
           l_indices : Array(Int32),
           r_indices : Array(Int32),
-        ) : Columnar::RecordBatch
+        ) : Arrow::RecordBatch
           out_len = l_indices.size
-          cols = Array(Columnar::ColumnArray).new(@schema.size)
+          cols = Array(Arrow::ColumnArray).new(@schema.size)
           begin
-            left_b.columns.each { |lc| cols << Columnar::Kernels.take_nullable(lc, l_indices, @pool) }
+            left_b.columns.each { |lc| cols << Arrow::Kernels.take_nullable(lc, l_indices, @pool) }
             unless @join_type.left_semi? || @join_type.left_anti?
               if rb = right_b
-                rb.columns.each { |rc| cols << Columnar::Kernels.take_nullable(rc, r_indices, @pool) }
+                rb.columns.each { |rc| cols << Arrow::Kernels.take_nullable(rc, r_indices, @pool) }
               else
                 @right_schema.fields.each { |rf| cols << ScalarValue.null(rf.data_type).to_array(out_len, @pool) }
               end
             end
-            Columnar::RecordBatch.new(@schema, cols, out_len, nil)
+            Arrow::RecordBatch.new(@schema, cols, out_len, nil)
           rescue ex
             cols.each(&.release)
             raise ex
@@ -280,11 +280,11 @@ module Querious
           rm.each_with_index { |matched, rr| unmatched << rr unless matched }
           return if unmatched.empty?
 
-          cols = Array(Columnar::ColumnArray).new(@schema.size)
+          cols = Array(Arrow::ColumnArray).new(@schema.size)
           begin
             @left_schema.fields.each { |lf| cols << ScalarValue.null(lf.data_type).to_array(unmatched.size, @pool) }
-            rb.columns.each { |rc| cols << Columnar::Kernels.take_nullable(rc, unmatched, @pool) }
-            @ready << Columnar::RecordBatch.new(@schema, cols, unmatched.size, nil)
+            rb.columns.each { |rc| cols << Arrow::Kernels.take_nullable(rc, unmatched, @pool) }
+            @ready << Arrow::RecordBatch.new(@schema, cols, unmatched.size, nil)
           rescue ex
             cols.each(&.release)
             raise ex
@@ -308,7 +308,7 @@ module Querious
       getter left_key_indices : Array(Int32)
       getter right_key_indices : Array(Int32)
       getter join_type : JoinType
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
 
       def initialize(
         @left : ExecutionPlan,
@@ -316,7 +316,7 @@ module Querious
         @left_key_indices : Array(Int32),
         @right_key_indices : Array(Int32),
         @join_type : JoinType,
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
       )
       end
 
@@ -384,16 +384,16 @@ module Querious
       end
 
       private class SortMergeJoinStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
 
         @left : RecordBatchStream
         @right : RecordBatchStream
-        @left_schema : Columnar::Schema
-        @right_schema : Columnar::Schema
+        @left_schema : Arrow::Schema
+        @right_schema : Arrow::Schema
         @left_keys : Array(Int32)
         @right_keys : Array(Int32)
         @join_type : JoinType
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
         @cancellation : CancellationToken
         @ready = Deque(StreamMessage).new
         @computed = false
@@ -420,7 +420,7 @@ module Querious
           @closed = true
           until @ready.empty?
             msg = @ready.shift
-            msg.release if msg.is_a?(Columnar::RecordBatch)
+            msg.release if msg.is_a?(Arrow::RecordBatch)
           end
           @left.close
           @right.close
@@ -435,13 +435,13 @@ module Querious
             raise ex
           end
 
-          l_batch : Columnar::RecordBatch? = nil
-          r_batch : Columnar::RecordBatch? = nil
+          l_batch : Arrow::RecordBatch? = nil
+          r_batch : Arrow::RecordBatch? = nil
           begin
             l_non_empty = l_chunks.reject(&.empty?)
             r_non_empty = r_chunks.reject(&.empty?)
-            l_batch = l_non_empty.empty? ? nil : Columnar::Kernels.concat_batches(l_non_empty, @left_schema, @pool)
-            r_batch = r_non_empty.empty? ? nil : Columnar::Kernels.concat_batches(r_non_empty, @right_schema, @pool)
+            l_batch = l_non_empty.empty? ? nil : Arrow::Kernels.concat_batches(l_non_empty, @left_schema, @pool)
+            r_batch = r_non_empty.empty? ? nil : Arrow::Kernels.concat_batches(r_non_empty, @right_schema, @pool)
           ensure
             l_chunks.each(&.release)
             r_chunks.each(&.release)
@@ -539,21 +539,21 @@ module Querious
 
             unless l_idx.empty?
               out_len = l_idx.size
-              cols = Array(Columnar::ColumnArray).new(@schema.size)
+              cols = Array(Arrow::ColumnArray).new(@schema.size)
               begin
                 if lb = l_batch
-                  lb.columns.each { |lc| cols << Columnar::Kernels.take_nullable(lc, l_idx, @pool) }
+                  lb.columns.each { |lc| cols << Arrow::Kernels.take_nullable(lc, l_idx, @pool) }
                 else
                   @left_schema.fields.each { |lf| cols << ScalarValue.null(lf.data_type).to_array(out_len, @pool) }
                 end
                 unless @join_type.left_semi? || @join_type.left_anti?
                   if rb = r_batch
-                    rb.columns.each { |rc| cols << Columnar::Kernels.take_nullable(rc, r_idx, @pool) }
+                    rb.columns.each { |rc| cols << Arrow::Kernels.take_nullable(rc, r_idx, @pool) }
                   else
                     @right_schema.fields.each { |rf| cols << ScalarValue.null(rf.data_type).to_array(out_len, @pool) }
                   end
                 end
-                @ready << Columnar::RecordBatch.new(@schema, cols, out_len, nil)
+                @ready << Arrow::RecordBatch.new(@schema, cols, out_len, nil)
               rescue ex
                 cols.each(&.release)
                 raise ex
@@ -568,15 +568,15 @@ module Querious
           end
         end
 
-        private def has_null_key?(batch : Columnar::RecordBatch, keys : Array(Int32), row : Int32) : Bool
+        private def has_null_key?(batch : Arrow::RecordBatch, keys : Array(Int32), row : Int32) : Bool
           keys.any? { |k| batch[k].null?(row) }
         end
 
         private def compare_keys(
-          lb : Columnar::RecordBatch,
+          lb : Arrow::RecordBatch,
           lkeys : Array(Int32),
           lr : Int32,
-          rb : Columnar::RecordBatch,
+          rb : Arrow::RecordBatch,
           rkeys : Array(Int32),
           rr : Int32,
         ) : Int32
@@ -590,31 +590,31 @@ module Querious
         end
       end
 
-      def self.compare_non_null(ca : Columnar::ColumnArray, ra : Int32, cb : Columnar::ColumnArray, rb : Int32) : Int32
+      def self.compare_non_null(ca : Arrow::ColumnArray, ra : Int32, cb : Arrow::ColumnArray, rb : Int32) : Int32
         case ca
-        when Columnar::Int8Array       then ca.raw_value(ra) <=> cb.as(Columnar::Int8Array).raw_value(rb)
-        when Columnar::Int16Array      then ca.raw_value(ra) <=> cb.as(Columnar::Int16Array).raw_value(rb)
-        when Columnar::Int32Array      then ca.raw_value(ra) <=> cb.as(Columnar::Int32Array).raw_value(rb)
-        when Columnar::Int64Array      then ca.raw_value(ra) <=> cb.as(Columnar::Int64Array).raw_value(rb)
-        when Columnar::UInt8Array      then ca.raw_value(ra) <=> cb.as(Columnar::UInt8Array).raw_value(rb)
-        when Columnar::UInt16Array     then ca.raw_value(ra) <=> cb.as(Columnar::UInt16Array).raw_value(rb)
-        when Columnar::UInt32Array     then ca.raw_value(ra) <=> cb.as(Columnar::UInt32Array).raw_value(rb)
-        when Columnar::UInt64Array     then ca.raw_value(ra) <=> cb.as(Columnar::UInt64Array).raw_value(rb)
-        when Columnar::Float32Array    then ca.raw_value(ra) < cb.as(Columnar::Float32Array).raw_value(rb) ? -1 : (ca.raw_value(ra) > cb.as(Columnar::Float32Array).raw_value(rb) ? 1 : 0)
-        when Columnar::Float64Array    then ca.raw_value(ra) < cb.as(Columnar::Float64Array).raw_value(rb) ? -1 : (ca.raw_value(ra) > cb.as(Columnar::Float64Array).raw_value(rb) ? 1 : 0)
-        when Columnar::BooleanArray    then (ca.raw_value(ra) ? 1 : 0) <=> (cb.as(Columnar::BooleanArray).raw_value(rb) ? 1 : 0)
-        when Columnar::Decimal128Array then ca.raw_value(ra) <=> cb.as(Columnar::Decimal128Array).raw_value(rb)
-        when Columnar::Utf8ViewArray
+        when Arrow::Int8Array       then ca.raw_value(ra) <=> cb.as(Arrow::Int8Array).raw_value(rb)
+        when Arrow::Int16Array      then ca.raw_value(ra) <=> cb.as(Arrow::Int16Array).raw_value(rb)
+        when Arrow::Int32Array      then ca.raw_value(ra) <=> cb.as(Arrow::Int32Array).raw_value(rb)
+        when Arrow::Int64Array      then ca.raw_value(ra) <=> cb.as(Arrow::Int64Array).raw_value(rb)
+        when Arrow::UInt8Array      then ca.raw_value(ra) <=> cb.as(Arrow::UInt8Array).raw_value(rb)
+        when Arrow::UInt16Array     then ca.raw_value(ra) <=> cb.as(Arrow::UInt16Array).raw_value(rb)
+        when Arrow::UInt32Array     then ca.raw_value(ra) <=> cb.as(Arrow::UInt32Array).raw_value(rb)
+        when Arrow::UInt64Array     then ca.raw_value(ra) <=> cb.as(Arrow::UInt64Array).raw_value(rb)
+        when Arrow::Float32Array    then ca.raw_value(ra) < cb.as(Arrow::Float32Array).raw_value(rb) ? -1 : (ca.raw_value(ra) > cb.as(Arrow::Float32Array).raw_value(rb) ? 1 : 0)
+        when Arrow::Float64Array    then ca.raw_value(ra) < cb.as(Arrow::Float64Array).raw_value(rb) ? -1 : (ca.raw_value(ra) > cb.as(Arrow::Float64Array).raw_value(rb) ? 1 : 0)
+        when Arrow::BooleanArray    then (ca.raw_value(ra) ? 1 : 0) <=> (cb.as(Arrow::BooleanArray).raw_value(rb) ? 1 : 0)
+        when Arrow::Decimal128Array then ca.raw_value(ra) <=> cb.as(Arrow::Decimal128Array).raw_value(rb)
+        when Arrow::Utf8ViewArray
           ba = ca.raw_bytes(ra)
-          bb = cb.as(Columnar::Utf8ViewArray).raw_bytes(rb)
+          bb = cb.as(Arrow::Utf8ViewArray).raw_bytes(rb)
           min_len = Math.min(ba.size, bb.size)
-          c = min_len > 0 ? Columnar::AlignedLibC.memcmp(ba.to_unsafe.as(Void*), bb.to_unsafe.as(Void*), min_len.to_u64) : 0
+          c = min_len > 0 ? Arrow::AlignedLibC.memcmp(ba.to_unsafe.as(Void*), bb.to_unsafe.as(Void*), min_len.to_u64) : 0
           c != 0 ? c : (ba.size <=> bb.size)
-        when Columnar::BinaryViewArray
+        when Arrow::BinaryViewArray
           ba = ca.raw_bytes(ra)
-          bb = cb.as(Columnar::BinaryViewArray).raw_bytes(rb)
+          bb = cb.as(Arrow::BinaryViewArray).raw_bytes(rb)
           min_len = Math.min(ba.size, bb.size)
-          c = min_len > 0 ? Columnar::AlignedLibC.memcmp(ba.to_unsafe.as(Void*), bb.to_unsafe.as(Void*), min_len.to_u64) : 0
+          c = min_len > 0 ? Arrow::AlignedLibC.memcmp(ba.to_unsafe.as(Void*), bb.to_unsafe.as(Void*), min_len.to_u64) : 0
           c != 0 ? c : (ba.size <=> bb.size)
         else
           raise UnsupportedError.new("Cannot compare #{ca.class} in SortMergeJoinExec")
@@ -636,7 +636,7 @@ module Querious
       )
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @input.schema
       end
 
@@ -684,8 +684,8 @@ module Querious
 
       private class PartCursor
         getter stream : RecordBatchStream
-        property batch : Columnar::RecordBatch? = nil
-        property key_cols = [] of Columnar::ColumnArray
+        property batch : Arrow::RecordBatch? = nil
+        property key_cols = [] of Arrow::ColumnArray
         property pos : Int32 = 0
         property? eof : Bool = false
 
@@ -713,11 +713,11 @@ module Querious
       end
 
       private class SortPreservingMergeStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
         @cursors : Array(PartCursor)
         @exprs : Array(PhysicalSortExpr)
         @batch_size : Int32
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
         @cancellation : CancellationToken
         @initialized = false
         @finished = false
@@ -788,19 +788,19 @@ module Querious
             cidx, ridx = picks[i]
             (offsets[cursor_to_slot[cidx]] + ridx).to_u32
           end
-          sel = Columnar::SelectionVector.from_indices(sel_indices, pool: @pool)
-          out_cols = Array(Columnar::ColumnArray).new(@schema.size)
+          sel = Arrow::SelectionVector.from_indices(sel_indices, pool: @pool)
+          out_cols = Array(Arrow::ColumnArray).new(@schema.size)
           begin
             @schema.size.times do |col_idx|
               col_parts = loaded_cursors.map { |cidx| @cursors[cidx].batch.not_nil![col_idx] }
-              merged_col = Columnar::Kernels.concat_arrays(col_parts, @pool)
+              merged_col = Arrow::Kernels.concat_arrays(col_parts, @pool)
               begin
-                out_cols << Columnar::Kernels.take(merged_col, sel, @pool)
+                out_cols << Arrow::Kernels.take(merged_col, sel, @pool)
               ensure
                 merged_col.release
               end
             end
-            out_batch = Columnar::RecordBatch.new(@schema, out_cols, picks.size, nil)
+            out_batch = Arrow::RecordBatch.new(@schema, out_cols, picks.size, nil)
           rescue ex
             out_cols.each(&.release)
             raise ex
@@ -829,12 +829,12 @@ module Querious
               return
             when StreamError
               raise msg.exception
-            when Columnar::RecordBatch
+            when Arrow::RecordBatch
               if msg.empty?
                 msg.release
                 next
               end
-              dense = msg.filtered? ? Columnar::Kernels.compact(msg, @pool) : msg.retain
+              dense = msg.filtered? ? Arrow::Kernels.compact(msg, @pool) : msg.retain
               msg.release
               begin
                 keys = eval_keys(dense)
@@ -850,8 +850,8 @@ module Querious
           end
         end
 
-        private def eval_keys(batch : Columnar::RecordBatch) : Array(Columnar::ColumnArray)
-          cols = Array(Columnar::ColumnArray).new(@exprs.size)
+        private def eval_keys(batch : Arrow::RecordBatch) : Array(Arrow::ColumnArray)
+          cols = Array(Arrow::ColumnArray).new(@exprs.size)
           begin
             @exprs.each do |se|
               raw = se.expr.evaluate(batch, @pool)
@@ -913,12 +913,12 @@ module Querious
     class BoundedWindowAggExec < ExecutionPlan
       getter input : ExecutionPlan
       getter specs : Array(PhysicalWindowSpec)
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
 
       def initialize(
         @input : ExecutionPlan,
         @specs : Array(PhysicalWindowSpec),
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
       )
       end
 
@@ -957,14 +957,14 @@ module Querious
       end
 
       private class BoundedWindowStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
         @input : RecordBatchStream
         @specs : Array(PhysicalWindowSpec)
         @context : TaskContext
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
         @part_exprs : Array(PhysicalExpr)
         @cur_key : Bytes? = nil
-        @cur_batches = [] of Columnar::RecordBatch
+        @cur_batches = [] of Arrow::RecordBatch
         @ready = Deque(StreamMessage).new
         @eos = false
         @closed = false
@@ -988,7 +988,7 @@ module Querious
               @ready << Watermark::MAX
               @ready << EndOfStream.new
               return @ready.shift
-            when Columnar::RecordBatch
+            when Arrow::RecordBatch
               begin
                 process_incoming(msg) unless msg.empty?
               ensure
@@ -1008,20 +1008,20 @@ module Querious
           @cur_batches.clear
           until @ready.empty?
             msg = @ready.shift
-            msg.release if msg.is_a?(Columnar::RecordBatch)
+            msg.release if msg.is_a?(Arrow::RecordBatch)
           end
           @input.close
         end
 
-        private def process_incoming(raw : Columnar::RecordBatch) : Nil
-          dense = raw.filtered? ? Columnar::Kernels.compact(raw, @pool) : raw.retain
+        private def process_incoming(raw : Arrow::RecordBatch) : Nil
+          dense = raw.filtered? ? Arrow::Kernels.compact(raw, @pool) : raw.retain
           begin
             if @part_exprs.empty?
               @cur_batches << dense.retain
               return
             end
 
-            part_cols = Array(Columnar::ColumnArray).new(@part_exprs.size)
+            part_cols = Array(Arrow::ColumnArray).new(@part_exprs.size)
             begin
               @part_exprs.each do |pe|
                 r = pe.evaluate(dense, @pool)
@@ -1029,7 +1029,7 @@ module Querious
                 r.release unless d.same?(r)
                 part_cols << d
               end
-              encoded = Columnar::RowEncoder.encode(part_cols, dense.row_count, @pool)
+              encoded = Arrow::RowEncoder.encode(part_cols, dense.row_count, @pool)
               begin
                 run_start = 0
                 dense.row_count.times do |r|
@@ -1061,7 +1061,7 @@ module Querious
 
         private def flush_current_partition! : Nil
           return if @cur_batches.empty?
-          part_batch = Columnar::Kernels.concat_batches(@cur_batches, @input.schema, @pool)
+          part_batch = Arrow::Kernels.concat_batches(@cur_batches, @input.schema, @pool)
           @cur_batches.each(&.release)
           @cur_batches.clear
           begin

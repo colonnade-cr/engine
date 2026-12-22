@@ -13,7 +13,7 @@ module Querious
       new(Plan::TableScan.new(table_name, provider))
     end
 
-    def schema : Columnar::Schema
+    def schema : Arrow::Schema
       @plan.schema
     end
 
@@ -171,19 +171,19 @@ module Querious
     end
 
     def union(other : LogicalPlanBuilder) : LogicalPlanBuilder
-      LogicalPlanBuilder.new(Plan::SetOp.new(@plan, other.plan, SQL::SetOpKind::Union, all: true))
+      LogicalPlanBuilder.new(Plan::SetOp.new(@plan, other.plan, SqlParser::SetOpKind::Union, all: true))
     end
 
     def union_distinct(other : LogicalPlanBuilder) : LogicalPlanBuilder
-      LogicalPlanBuilder.new(Plan::SetOp.new(@plan, other.plan, SQL::SetOpKind::Union, all: false))
+      LogicalPlanBuilder.new(Plan::SetOp.new(@plan, other.plan, SqlParser::SetOpKind::Union, all: false))
     end
 
     def intersect(other : LogicalPlanBuilder, all : Bool = false) : LogicalPlanBuilder
-      LogicalPlanBuilder.new(Plan::SetOp.new(@plan, other.plan, SQL::SetOpKind::Intersect, all: all))
+      LogicalPlanBuilder.new(Plan::SetOp.new(@plan, other.plan, SqlParser::SetOpKind::Intersect, all: all))
     end
 
     def except(other : LogicalPlanBuilder, all : Bool = false) : LogicalPlanBuilder
-      LogicalPlanBuilder.new(Plan::SetOp.new(@plan, other.plan, SQL::SetOpKind::Except, all: all))
+      LogicalPlanBuilder.new(Plan::SetOp.new(@plan, other.plan, SqlParser::SetOpKind::Except, all: all))
     end
 
     def window(window_exprs : Array(LogicalExpr)) : LogicalPlanBuilder

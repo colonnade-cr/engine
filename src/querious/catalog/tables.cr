@@ -6,14 +6,14 @@ module Querious
   class MemoryTable
     include TableProvider
 
-    getter schema : Columnar::Schema
-    getter batches : Array(Columnar::RecordBatch)
+    getter schema : Arrow::Schema
+    getter batches : Array(Arrow::RecordBatch)
 
     @cached_stats : TableStatistics? = nil
 
     def initialize(
-      @schema : Columnar::Schema,
-      @batches : Array(Columnar::RecordBatch),
+      @schema : Arrow::Schema,
+      @batches : Array(Arrow::RecordBatch),
       stats : TableStatistics? = nil,
     )
       @cached_stats = stats
@@ -36,8 +36,8 @@ module Querious
     end
 
     def insert_batches(
-      new_batches : Array(Columnar::RecordBatch),
-      pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+      new_batches : Array(Arrow::RecordBatch),
+      pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
     ) : Int64
       inserted = 0_i64
       new_batches.each do |b|
@@ -100,7 +100,7 @@ module Querious
               next
             end
             case col
-            when Columnar::Int64Array
+            when Arrow::Int64Array
               v = col.raw_value(pr)
               distinct_set << v.to_s if track_distinct
               if min_v.nil? || v < min_v.value.as(Int64)
@@ -109,7 +109,7 @@ module Querious
               if max_v.nil? || v > max_v.value.as(Int64)
                 max_v = ScalarValue.new(field.data_type, v)
               end
-            when Columnar::Int32Array
+            when Arrow::Int32Array
               v = col.raw_value(pr)
               distinct_set << v.to_s if track_distinct
               if min_v.nil? || v < min_v.value.as(Int32)
@@ -118,7 +118,7 @@ module Querious
               if max_v.nil? || v > max_v.value.as(Int32)
                 max_v = ScalarValue.new(field.data_type, v)
               end
-            when Columnar::Float64Array
+            when Arrow::Float64Array
               v = col.raw_value(pr)
               next if v.nan?
               distinct_set << v.to_s if track_distinct
@@ -128,7 +128,7 @@ module Querious
               if max_v.nil? || v > max_v.value.as(Float64)
                 max_v = ScalarValue.from(v)
               end
-            when Columnar::Float32Array
+            when Arrow::Float32Array
               v = col.raw_value(pr)
               next if v.nan?
               distinct_set << v.to_s if track_distinct
@@ -138,7 +138,7 @@ module Querious
               if max_v.nil? || v > max_v.value.as(Float32)
                 max_v = ScalarValue.from(v)
               end
-            when Columnar::Utf8ViewArray
+            when Arrow::Utf8ViewArray
               s = String.new(col.raw_bytes(pr))
               distinct_set << s if track_distinct
               if min_v.nil? || s < min_v.value.as(String)
@@ -147,7 +147,7 @@ module Querious
               if max_v.nil? || s > max_v.value.as(String)
                 max_v = ScalarValue.from(s)
               end
-            when Columnar::BooleanArray
+            when Arrow::BooleanArray
               v = col.raw_value(pr)
               distinct_set << (v ? "t" : "f") if track_distinct
             end
@@ -174,10 +174,10 @@ module Querious
   class ChannelTable
     include TableProvider
 
-    getter schema : Columnar::Schema
+    getter schema : Arrow::Schema
     getter channel : Channel(StreamMessage)
 
-    def initialize(@schema : Columnar::Schema, @channel : Channel(StreamMessage))
+    def initialize(@schema : Arrow::Schema, @channel : Channel(StreamMessage))
     end
 
     def boundedness : Boundedness

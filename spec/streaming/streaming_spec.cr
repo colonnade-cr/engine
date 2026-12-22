@@ -3,26 +3,26 @@ require "../spec_helper"
 include Querious::DSL
 
 private def make_events_batch(
-  schema : Querious::Columnar::Schema,
-  pool : Querious::Columnar::MemoryPool,
+  schema : Arrow::Schema,
+  pool : Arrow::MemoryPool,
   timestamps : Array(Int64),
   regions : Array(String),
   prices : Array(Float64),
   qtys : Array(Int64),
-) : Querious::Columnar::RecordBatch
-  ts_col = Querious::Columnar::Int64Array.from_values(timestamps, pool: pool, data_type: Querious::Columnar::DataType.timestamp)
-  reg_col = Querious::Columnar::Utf8ViewArray.from_values(regions, pool: pool)
-  price_col = Querious::Columnar::Float64Array.from_values(prices, pool: pool)
-  qty_col = Querious::Columnar::Int64Array.from_values(qtys, pool: pool)
-  Querious::Columnar::RecordBatch.new(schema, [ts_col, reg_col, price_col, qty_col] of Querious::Columnar::ColumnArray)
+) : Arrow::RecordBatch
+  ts_col = Arrow::Int64Array.from_values(timestamps, pool: pool, data_type: Arrow::DataType.timestamp)
+  reg_col = Arrow::Utf8ViewArray.from_values(regions, pool: pool)
+  price_col = Arrow::Float64Array.from_values(prices, pool: pool)
+  qty_col = Arrow::Int64Array.from_values(qtys, pool: pool)
+  Arrow::RecordBatch.new(schema, [ts_col, reg_col, price_col, qty_col] of Arrow::ColumnArray)
 end
 
 describe "Querious Streaming Execution Engine" do
-  events_schema = Querious::Columnar::Schema.new([
-    Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp, nullable: false),
-    Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-    Querious::Columnar::Field.new("price", Querious::Columnar::DataType.float64, nullable: false),
-    Querious::Columnar::Field.new("qty", Querious::Columnar::DataType.int64, nullable: false),
+  events_schema = Arrow::Schema.new([
+    Arrow::Field.new("ts", Arrow::DataType.timestamp, nullable: false),
+    Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+    Arrow::Field.new("price", Arrow::DataType.float64, nullable: false),
+    Arrow::Field.new("qty", Arrow::DataType.int64, nullable: false),
   ])
 
   it "executes a bounded Session pipeline with optimization, coercion, and zero memory leaks" do
@@ -42,7 +42,7 @@ describe "Querious Streaming Execution Engine" do
       batches = session.collect(query)
       revenues = [] of Float64
       batches.each do |b|
-        revenues.concat(b["revenue"].as(Querious::Columnar::Float64Array).to_a.compact)
+        revenues.concat(b["revenue"].as(Arrow::Float64Array).to_a.compact)
         b.release
       end
 
@@ -85,8 +85,8 @@ describe "Querious Streaming Execution Engine" do
       stream = session.execute_stream(query)
       stream.each_message do |msg|
         case msg
-        when Querious::Columnar::RecordBatch
-          seen_revs.concat(msg["rev"].as(Querious::Columnar::Float64Array).to_a.compact)
+        when Arrow::RecordBatch
+          seen_revs.concat(msg["rev"].as(Arrow::Float64Array).to_a.compact)
           msg.release
         when Querious::Watermark
           seen_watermarks << msg.timestamp
@@ -138,14 +138,14 @@ describe "Querious Streaming Execution Engine" do
 
   it "safely avoids evaluating division on rows already excluded by a SelectionVector" do
     with_checked_pool do |pool|
-      div_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("x", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("y", Querious::Columnar::DataType.int64, nullable: false),
+      div_schema = Arrow::Schema.new([
+        Arrow::Field.new("x", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("y", Arrow::DataType.int64, nullable: false),
       ])
 
-      xs = Querious::Columnar::Int64Array.from_values([0_i64, 2_i64, 5_i64, 0_i64, 10_i64], pool: pool)
-      ys = Querious::Columnar::Int64Array.from_values([100_i64, 100_i64, 100_i64, 100_i64, 100_i64], pool: pool)
-      batch = Querious::Columnar::RecordBatch.new(div_schema, [xs, ys] of Querious::Columnar::ColumnArray)
+      xs = Arrow::Int64Array.from_values([0_i64, 2_i64, 5_i64, 0_i64, 10_i64], pool: pool)
+      ys = Arrow::Int64Array.from_values([100_i64, 100_i64, 100_i64, 100_i64, 100_i64], pool: pool)
+      batch = Arrow::RecordBatch.new(div_schema, [xs, ys] of Arrow::ColumnArray)
 
       session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
       tbl = session.register_batches("nums", div_schema, [batch])
@@ -160,8 +160,8 @@ describe "Querious Streaming Execution Engine" do
       out_batches = f2.execute(0, task_ctx).collect_batches
       results = [] of Int64
       out_batches.each do |b|
-        compacted = Querious::Columnar::Kernels.compact(b, pool)
-        results.concat(compacted["x"].as(Querious::Columnar::Int64Array).to_a.compact)
+        compacted = Arrow::Kernels.compact(b, pool)
+        results.concat(compacted["x"].as(Arrow::Int64Array).to_a.compact)
         compacted.release
         b.release
       end
@@ -196,7 +196,7 @@ describe "Querious Streaming Execution Engine" do
       stream = coalesce.execute(0, Querious::TaskContext.new(env))
       stream.each_message do |msg|
         case msg
-        when Querious::Columnar::RecordBatch
+        when Arrow::RecordBatch
           order << "batch(#{msg.row_count})"
           msg.release
         when Querious::Watermark

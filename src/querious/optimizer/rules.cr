@@ -192,7 +192,7 @@ module Querious
           if lit_expr = ne.as?(LiteralExpr)
             case v = lit_expr.value.value
             when Bool then return LiteralExpr.new(ScalarValue.from(!v))
-            when nil  then return LiteralExpr.new(ScalarValue.null(Columnar::DataType.boolean))
+            when nil  then return LiteralExpr.new(ScalarValue.null(Arrow::DataType.boolean))
             end
           end
           ne.same?(expr.expr) ? expr : NotExpr.new(ne)
@@ -216,7 +216,7 @@ module Querious
               if lit = node.expr.as?(LiteralExpr)
                 case v = lit.value.value
                 when Bool then LiteralExpr.new(ScalarValue.from(!v))
-                when nil  then LiteralExpr.new(ScalarValue.null(Columnar::DataType.boolean))
+                when nil  then LiteralExpr.new(ScalarValue.null(Arrow::DataType.boolean))
                 else           node
                 end
               else
@@ -263,7 +263,7 @@ module Querious
         # Null propagation for non-logical literal binary ops
         if lv.nil? || rv.nil?
           return node if node.op.logical?
-          dt = node.op.comparison? ? Columnar::DataType.boolean : l.value.data_type
+          dt = node.op.comparison? ? Arrow::DataType.boolean : l.value.data_type
           return LiteralExpr.new(ScalarValue.null(dt))
         end
 
@@ -716,7 +716,7 @@ module Querious
       private def rewrite_right_join_columns(
         expr : LogicalExpr,
         right_out_names : Array(String),
-        right_fields : Array(Columnar::Field),
+        right_fields : Array(Arrow::Field),
       ) : LogicalExpr
         case expr
         when ColumnExpr
@@ -1335,7 +1335,7 @@ module Querious
             if sc = short_circuit
               sc
             elsif kept.empty?
-              node.else_expr || LiteralExpr.new(ScalarValue.null(Columnar::DataType.null))
+              node.else_expr || LiteralExpr.new(ScalarValue.null(Arrow::DataType.null))
             elsif kept.size == node.branches.size
               node
             else
@@ -1732,7 +1732,7 @@ module Querious
         rewritten.same?(current.predicate) ? current : Plan::Filter.new(current.input, rewritten)
       end
 
-      private def unwrap_expr(expr : LogicalExpr, schema : Columnar::Schema) : LogicalExpr
+      private def unwrap_expr(expr : LogicalExpr, schema : Arrow::Schema) : LogicalExpr
         expr.transform_up do |n|
           if n.is_a?(BinaryExpr) && n.op.comparison?
             if (cast = n.left.as?(CastExpr)) && (lit = n.right.as?(LiteralExpr))
@@ -1756,7 +1756,7 @@ module Querious
         end
       end
 
-      private def try_narrow(cast : CastExpr, lit : LiteralExpr, schema : Columnar::Schema) : LiteralExpr?
+      private def try_narrow(cast : CastExpr, lit : LiteralExpr, schema : Arrow::Schema) : LiteralExpr?
         return nil if lit.value.null?
         src_dt = begin
           cast.expr.data_type(schema)
@@ -1806,7 +1806,7 @@ module Querious
         end
       end
 
-      private def widening_numeric_cast?(src : Columnar::DataType, dst : Columnar::DataType) : Bool
+      private def widening_numeric_cast?(src : Arrow::DataType, dst : Arrow::DataType) : Bool
         case src.kind
         when .int8?    then dst.kind.int16? || dst.kind.int32? || dst.kind.int64? || dst.kind.float32? || dst.kind.float64?
         when .int16?   then dst.kind.int32? || dst.kind.int64? || dst.kind.float32? || dst.kind.float64?

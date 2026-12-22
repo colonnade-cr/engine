@@ -17,8 +17,8 @@ end
 private class CountingMultiPartitionTable
   include Querious::TableProvider
 
-  getter schema : Querious::Columnar::Schema
-  getter batches : Array(Querious::Columnar::RecordBatch)
+  getter schema : Arrow::Schema
+  getter batches : Array(Arrow::RecordBatch)
   getter scan_executions = ScanCounter.new
   @stats : Querious::TableStatistics?
 
@@ -39,11 +39,11 @@ private class CountingMultiPartitionTable
 end
 
 private class CountingMultiPartExec < Querious::ExecutionPlan
-  getter schema : Querious::Columnar::Schema
+  getter schema : Arrow::Schema
 
   def initialize(
-    @full_schema : Querious::Columnar::Schema,
-    @batches : Array(Querious::Columnar::RecordBatch),
+    @full_schema : Arrow::Schema,
+    @batches : Array(Arrow::RecordBatch),
     @projection : Array(Int32)?,
     @fetch : Int64?,
     @counter : ScanCounter,
@@ -70,7 +70,7 @@ private class CountingMultiPartExec < Querious::ExecutionPlan
 
   def execute(partition : Int32, context : Querious::TaskContext) : Querious::RecordBatchStream
     @counter.inc if partition == 0
-    slice = partition < @batches.size ? [@batches[partition]] : [] of Querious::Columnar::RecordBatch
+    slice = partition < @batches.size ? [@batches[partition]] : [] of Arrow::RecordBatch
     Querious::Physical::MemorySourceExec.new(@full_schema, slice, @projection, @fetch).execute(0, context)
   end
 
@@ -83,8 +83,8 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
   it "keeps MemoryCatalogProvider and MemorySchemaProvider thread-safe under concurrent register/lookup" do
     cat = Querious::MemoryCatalogProvider.new
     schema_p = cat.schema?("public").not_nil!
-    t_schema = Querious::Columnar::Schema.new([
-      Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
+    t_schema = Arrow::Schema.new([
+      Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
     ])
 
     done = Channel(Nil).new(8)
@@ -92,7 +92,7 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
       spawn do
         25.times do |i|
           name = "tbl_#{w}_#{i}"
-          schema_p.register_table(name, Querious::MemoryTable.new(t_schema, [] of Querious::Columnar::RecordBatch))
+          schema_p.register_table(name, Querious::MemoryTable.new(t_schema, [] of Arrow::RecordBatch))
           schema_p.table?(name).should_not be_nil
           schema_p.table_names.size.should be > 0
         end
@@ -106,9 +106,9 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
   it "uses TableStatistics & ColumnStatistics in OptimizeJoinBuildSide and FilterExec selectivity" do
     with_checked_pool do |pool|
       session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("v", Querious::Columnar::DataType.utf8_view, nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("k", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("v", Arrow::DataType.utf8_view, nullable: false),
       ])
 
       # Both tables have 1 batch of 2 rows in memory, but custom stats report left=10 rows (100B) and right=1_000_000 rows (10MB)
@@ -137,14 +137,14 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
         }
       )
 
-      b1 = Querious::Columnar::RecordBatch.new(schema, [
-        Querious::Columnar::Int64Array.from_values([1_i64, 2_i64], pool: pool),
-        Querious::Columnar::Utf8ViewArray.from_values(["a", "b"], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
-      b2 = Querious::Columnar::RecordBatch.new(schema, [
-        Querious::Columnar::Int64Array.from_values([1_i64, 2_i64], pool: pool),
-        Querious::Columnar::Utf8ViewArray.from_values(["x", "y"], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
+      b1 = Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+        Arrow::Utf8ViewArray.from_values(["a", "b"], pool: pool),
+      ] of Arrow::ColumnArray)
+      b2 = Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+        Arrow::Utf8ViewArray.from_values(["x", "y"], pool: pool),
+      ] of Arrow::ColumnArray)
 
       session.register_table("small_t", CountingMultiPartitionTable.new(schema, [b1], small_stats))
       session.register_table("large_t", CountingMultiPartitionTable.new(schema, [b2], large_stats))
@@ -167,21 +167,21 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
   it "pushes filters through Join, Aggregate, and Window in FilterPushdown" do
     with_checked_pool do |pool|
       session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("grp", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("val", Querious::Columnar::DataType.int64, nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("grp", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("val", Arrow::DataType.int64, nullable: false),
       ])
-      b1 = Querious::Columnar::RecordBatch.new(schema, [
-        Querious::Columnar::Int64Array.from_values([1_i64, 2_i64, 3_i64], pool: pool),
-        Querious::Columnar::Utf8ViewArray.from_values(["a", "b", "a"], pool: pool),
-        Querious::Columnar::Int64Array.from_values([10_i64, 20_i64, 30_i64], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
-      b2 = Querious::Columnar::RecordBatch.new(schema, [
-        Querious::Columnar::Int64Array.from_values([1_i64, 2_i64, 3_i64], pool: pool),
-        Querious::Columnar::Utf8ViewArray.from_values(["a", "b", "a"], pool: pool),
-        Querious::Columnar::Int64Array.from_values([100_i64, 200_i64, 300_i64], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
+      b1 = Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values([1_i64, 2_i64, 3_i64], pool: pool),
+        Arrow::Utf8ViewArray.from_values(["a", "b", "a"], pool: pool),
+        Arrow::Int64Array.from_values([10_i64, 20_i64, 30_i64], pool: pool),
+      ] of Arrow::ColumnArray)
+      b2 = Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values([1_i64, 2_i64, 3_i64], pool: pool),
+        Arrow::Utf8ViewArray.from_values(["a", "b", "a"], pool: pool),
+        Arrow::Int64Array.from_values([100_i64, 200_i64, 300_i64], pool: pool),
+      ] of Arrow::ColumnArray)
       t1 = session.register_batches("left_t", schema, [b1])
       t2 = session.register_batches("right_t", schema, [b2])
 
@@ -212,8 +212,8 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
         # Verify results remain exact
         res = session.collect(win_plan)
         begin
-          res[0]["grp"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["a", "a"])
-          res[0]["rn"].as(Querious::Columnar::Int64Array).to_a.should eq([1_i64, 2_i64])
+          res[0]["grp"].as(Arrow::Utf8ViewArray).to_a.should eq(["a", "a"])
+          res[0]["rn"].as(Arrow::Int64Array).to_a.should eq([1_i64, 2_i64])
         ensure
           res.each(&.release)
         end
@@ -228,18 +228,18 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
     with_checked_pool do |pool|
       env = Querious::RuntimeEnv.new(memory_pool: pool, target_partitions: 2)
       session = Querious::Session.new(env)
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("v", Querious::Columnar::DataType.int64, nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("k", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("v", Arrow::DataType.int64, nullable: false),
       ])
-      b1 = Querious::Columnar::RecordBatch.new(schema, [
-        Querious::Columnar::Int64Array.from_values([1_i64, 2_i64], pool: pool),
-        Querious::Columnar::Int64Array.from_values([10_i64, 20_i64], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
-      b2 = Querious::Columnar::RecordBatch.new(schema, [
-        Querious::Columnar::Int64Array.from_values([1_i64, 2_i64], pool: pool),
-        Querious::Columnar::Int64Array.from_values([30_i64, 40_i64], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
+      b1 = Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+        Arrow::Int64Array.from_values([10_i64, 20_i64], pool: pool),
+      ] of Arrow::ColumnArray)
+      b2 = Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+        Arrow::Int64Array.from_values([30_i64, 40_i64], pool: pool),
+      ] of Arrow::ColumnArray)
 
       custom_tbl = CountingMultiPartitionTable.new(schema, [b1, b2])
       session.register_table("mp_data", custom_tbl)
@@ -251,7 +251,7 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
         agg_phys.explain.should contain("mode=Final")
         agg_out = session.collect(session.sql("SELECT k, SUM(v) AS s FROM mp_data GROUP BY k ORDER BY k ASC"))
         begin
-          agg_out[0]["s"].as(Querious::Columnar::Int64Array).to_a.should eq([40_i64, 60_i64])
+          agg_out[0]["s"].as(Arrow::Int64Array).to_a.should eq([40_i64, 60_i64])
         ensure
           agg_out.each(&.release)
         end
@@ -267,7 +267,7 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
         SQL
         begin
           (custom_tbl.scan_executions.get - before_scans).should eq(1)
-          cte_out[0]["doubled"].as(Querious::Columnar::Int64Array).to_a.should eq([80_i64, 120_i64])
+          cte_out[0]["doubled"].as(Arrow::Int64Array).to_a.should eq([80_i64, 120_i64])
         ensure
           cte_out.each(&.release)
         end
@@ -287,18 +287,18 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
       disk = Querious::DiskManager.new
       begin
         # 1. ColumnarSpillCodec round-trip for Int8/16/UInt8/16/32/64 + ListArray + StructArray + accurate string byte estimation
-        nested_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("i8", Querious::Columnar::DataType.int8, nullable: false),
-          Querious::Columnar::Field.new("u16", Querious::Columnar::DataType.uint16, nullable: false),
-          Querious::Columnar::Field.new("str", Querious::Columnar::DataType.utf8_view, nullable: false),
-          Querious::Columnar::Field.new("lst", Querious::Columnar::DataType.list(Querious::Columnar::DataType.int64), nullable: true),
+        nested_schema = Arrow::Schema.new([
+          Arrow::Field.new("i8", Arrow::DataType.int8, nullable: false),
+          Arrow::Field.new("u16", Arrow::DataType.uint16, nullable: false),
+          Arrow::Field.new("str", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("lst", Arrow::DataType.list(Arrow::DataType.int64), nullable: true),
         ])
-        nb = Querious::Columnar::RecordBatch.new(nested_schema, [
-          Querious::Columnar::Int8Array.from_values([1_i8, -2_i8, 3_i8], pool: pool),
-          Querious::Columnar::UInt16Array.from_values([100_u16, 200_u16, 300_u16], pool: pool),
-          Querious::Columnar::Utf8ViewArray.from_values(["a" * 500, "b" * 500, "c" * 500], pool: pool),
-          Querious::Columnar::ListArray.from_int64_lists([[1_i64, 2_i64], nil, [3_i64]], pool: pool),
-        ] of Querious::Columnar::ColumnArray)
+        nb = Arrow::RecordBatch.new(nested_schema, [
+          Arrow::Int8Array.from_values([1_i8, -2_i8, 3_i8], pool: pool),
+          Arrow::UInt16Array.from_values([100_u16, 200_u16, 300_u16], pool: pool),
+          Arrow::Utf8ViewArray.from_values(["a" * 500, "b" * 500, "c" * 500], pool: pool),
+          Arrow::ListArray.from_int64_lists([[1_i64, 2_i64], nil, [3_i64]], pool: pool),
+        ] of Arrow::ColumnArray)
         begin
           # estimate_batch_bytes accounts for the 1500+ string outline bytes!
           Querious::ColumnarSpillCodec.estimate_batch_bytes(nb).should be >= 1500_i64
@@ -307,10 +307,10 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
           begin
             loaded = reader.next_batch.not_nil!
             begin
-              loaded["i8"].as(Querious::Columnar::Int8Array).to_a.should eq([1_i8, -2_i8, 3_i8])
-              loaded["u16"].as(Querious::Columnar::UInt16Array).to_a.should eq([100_u16, 200_u16, 300_u16])
-              loaded["str"].as(Querious::Columnar::Utf8ViewArray)[0].should eq("a" * 500)
-              loaded["lst"].as(Querious::Columnar::ListArray).list_length(0).should eq(2)
+              loaded["i8"].as(Arrow::Int8Array).to_a.should eq([1_i8, -2_i8, 3_i8])
+              loaded["u16"].as(Arrow::UInt16Array).to_a.should eq([100_u16, 200_u16, 300_u16])
+              loaded["str"].as(Arrow::Utf8ViewArray)[0].should eq("a" * 500)
+              loaded["lst"].as(Arrow::ListArray).list_length(0).should eq(2)
               loaded["lst"].null?(1).should be_true
             ensure
               loaded.release
@@ -329,29 +329,29 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
         cfg = Querious::SessionConfig.new(spill_memory_budget: 256_i64, batch_size: 4)
         session = Querious::Session.new(env, config: cfg)
 
-        s_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int32, nullable: false),
-          Querious::Columnar::Field.new("u8", Querious::Columnar::DataType.uint8, nullable: false),
-          Querious::Columnar::Field.new("v", Querious::Columnar::DataType.int64, nullable: false),
+        s_schema = Arrow::Schema.new([
+          Arrow::Field.new("k", Arrow::DataType.int32, nullable: false),
+          Arrow::Field.new("u8", Arrow::DataType.uint8, nullable: false),
+          Arrow::Field.new("v", Arrow::DataType.int64, nullable: false),
         ])
         batches_in = (0...5).map do |bi|
-          Querious::Columnar::RecordBatch.new(s_schema, [
-            Querious::Columnar::Int32Array.from_values((0...10).map { |i| ((bi * 10 + i) % 15).to_i32 }, pool: pool),
-            Querious::Columnar::UInt8Array.from_values((0...10).map { |i| ((bi * 10 + i) % 250).to_u8 }, pool: pool),
-            Querious::Columnar::Int64Array.from_values((0...10).map { |i| (50 - (bi * 10 + i)).to_i64 }, pool: pool),
-          ] of Querious::Columnar::ColumnArray)
+          Arrow::RecordBatch.new(s_schema, [
+            Arrow::Int32Array.from_values((0...10).map { |i| ((bi * 10 + i) % 15).to_i32 }, pool: pool),
+            Arrow::UInt8Array.from_values((0...10).map { |i| ((bi * 10 + i) % 250).to_u8 }, pool: pool),
+            Arrow::Int64Array.from_values((0...10).map { |i| (50 - (bi * 10 + i)).to_i64 }, pool: pool),
+          ] of Arrow::ColumnArray)
         end
         tbl = session.register_batches("spill_t", s_schema, batches_in)
 
-        dim_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("dk", Querious::Columnar::DataType.int32, nullable: false),
-          Querious::Columnar::Field.new("label", Querious::Columnar::DataType.utf8_view, nullable: false),
+        dim_schema = Arrow::Schema.new([
+          Arrow::Field.new("dk", Arrow::DataType.int32, nullable: false),
+          Arrow::Field.new("label", Arrow::DataType.utf8_view, nullable: false),
         ])
         dim_batches = (0...3).map do |bi|
-          Querious::Columnar::RecordBatch.new(dim_schema, [
-            Querious::Columnar::Int32Array.from_values((0...5).map { |i| (bi * 5 + i).to_i32 }, pool: pool),
-            Querious::Columnar::Utf8ViewArray.from_values((0...5).map { |i| "lbl_#{bi * 5 + i}" }, pool: pool),
-          ] of Querious::Columnar::ColumnArray)
+          Arrow::RecordBatch.new(dim_schema, [
+            Arrow::Int32Array.from_values((0...5).map { |i| (bi * 5 + i).to_i32 }, pool: pool),
+            Arrow::Utf8ViewArray.from_values((0...5).map { |i| "lbl_#{bi * 5 + i}" }, pool: pool),
+          ] of Arrow::ColumnArray)
         end
         dim_tbl = session.register_batches("dim_t", dim_schema, dim_batches)
 
@@ -361,7 +361,7 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
           sort_phys.explain.should contain("ExternalSortExec")
           sorted = session.collect(session.sql("SELECT k, u8, v FROM spill_t ORDER BY v ASC"))
           begin
-            all_v = sorted.flat_map { |b| b["v"].as(Querious::Columnar::Int64Array).to_a.compact }
+            all_v = sorted.flat_map { |b| b["v"].as(Arrow::Int64Array).to_a.compact }
             all_v.should eq((1_i64..50_i64).to_a)
           ensure
             sorted.each(&.release)
@@ -372,7 +372,7 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
           agg_out = session.collect(session.sql("SELECT k, SUM(v) AS s, COUNT(*) AS c FROM spill_t GROUP BY k ORDER BY k ASC"))
           begin
             disk.spill_files_created.should be > agg_spills_before
-            total_c = agg_out.sum { |b| b["c"].as(Querious::Columnar::Int64Array).to_a.compact.sum }
+            total_c = agg_out.sum { |b| b["c"].as(Arrow::Int64Array).to_a.compact.sum }
             total_c.should eq(50_i64)
           ensure
             agg_out.each(&.release)
@@ -402,14 +402,14 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
 
   it "enforces max_groups CardinalityLimitError, query_timeout QueryTimeoutError, and cooperative QueryCancelledError" do
     with_checked_pool do |pool|
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("v", Querious::Columnar::DataType.int64, nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("k", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("v", Arrow::DataType.int64, nullable: false),
       ])
-      batch = Querious::Columnar::RecordBatch.new(schema, [
-        Querious::Columnar::Int64Array.from_values((1_i64..20_i64).to_a, pool: pool),
-        Querious::Columnar::Int64Array.from_values((1_i64..20_i64).to_a, pool: pool),
-      ] of Querious::Columnar::ColumnArray)
+      batch = Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values((1_i64..20_i64).to_a, pool: pool),
+        Arrow::Int64Array.from_values((1_i64..20_i64).to_a, pool: pool),
+      ] of Arrow::ColumnArray)
 
       # 1. max_groups raises CardinalityLimitError
       cfg_card = Querious::SessionConfig.new(max_groups: 5_i64)
@@ -464,22 +464,22 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
       disk = Querious::DiskManager.new(io_workers: 4)
       disk.io_workers.should eq(4)
       begin
-        s_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("v", Querious::Columnar::DataType.int64, nullable: false),
+        s_schema = Arrow::Schema.new([
+          Arrow::Field.new("v", Arrow::DataType.int64, nullable: false),
         ])
         env_par = Querious::RuntimeEnv.default_parallel(memory_pool: pool)
         done = Channel(Nil).new(8)
         8.times do |w|
           env_par.spawn_work do
-            b = Querious::Columnar::RecordBatch.new(s_schema, [
-              Querious::Columnar::Int64Array.from_values([w.to_i64, (w * 10).to_i64], pool: pool),
-            ] of Querious::Columnar::ColumnArray)
+            b = Arrow::RecordBatch.new(s_schema, [
+              Arrow::Int64Array.from_values([w.to_i64, (w * 10).to_i64], pool: pool),
+            ] of Arrow::ColumnArray)
             begin
               sf = disk.spill_batches([b], pool)
               loaded = disk.read_spill(sf, s_schema, pool)
               begin
                 loaded.size.should eq(1)
-                loaded[0]["v"].as(Querious::Columnar::Int64Array).to_a.should eq([w.to_i64, (w * 10).to_i64])
+                loaded[0]["v"].as(Arrow::Int64Array).to_a.should eq([w.to_i64, (w * 10).to_i64])
               ensure
                 loaded.each(&.release)
               end
@@ -498,15 +498,15 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
       end
 
       # 2. Per-query scan_bytes_limit raises ScanLimitError on MemorySourceExec & ChannelSourceExec with zero leaks
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("payload", Querious::Columnar::DataType.utf8_view, nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("k", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("payload", Arrow::DataType.utf8_view, nullable: false),
       ])
       batches = (0...4).map do |i|
-        Querious::Columnar::RecordBatch.new(schema, [
-          Querious::Columnar::Int64Array.from_values((0...16).map { |j| (i * 16 + j).to_i64 }, pool: pool),
-          Querious::Columnar::Utf8ViewArray.from_values((0...16).map { |j| "x" * 64 + "#{i}_#{j}" }, pool: pool),
-        ] of Querious::Columnar::ColumnArray)
+        Arrow::RecordBatch.new(schema, [
+          Arrow::Int64Array.from_values((0...16).map { |j| (i * 16 + j).to_i64 }, pool: pool),
+          Arrow::Utf8ViewArray.from_values((0...16).map { |j| "x" * 64 + "#{i}_#{j}" }, pool: pool),
+        ] of Arrow::ColumnArray)
       end
 
       begin
@@ -566,7 +566,7 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
           s_conc.runtime_env.spawn_work do
             20.times do |j|
               s_conc.config = Querious::SessionConfig.new(batch_size: 1024 + i * 100 + j)
-              s_conc.dialect = Querious::SQL::StreamingDialect.new
+              s_conc.dialect = SqlParser::StreamingDialect.new
               s_conc.config.batch_size.should be >= 1024
               s_conc.dialect.should_not be_nil
             end

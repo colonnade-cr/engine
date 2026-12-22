@@ -17,10 +17,10 @@ describe "Querious ObjectStore, Streaming CSV & Binary QIPC I/O" do
       mem_store.put("bucket/sales.csv", csv_data.to_slice)
 
       tbl = session.register_csv("sales", "s3://bucket/sales.csv")
-      tbl.schema.field("id").data_type.should eq(Querious::Columnar::DataType.int64)
-      tbl.schema.field("amount").data_type.should eq(Querious::Columnar::DataType.float64)
-      tbl.schema.field("active").data_type.should eq(Querious::Columnar::DataType.boolean)
-      tbl.schema.field("note").data_type.should eq(Querious::Columnar::DataType.utf8_view)
+      tbl.schema.field("id").data_type.should eq(Arrow::DataType.int64)
+      tbl.schema.field("amount").data_type.should eq(Arrow::DataType.float64)
+      tbl.schema.field("active").data_type.should eq(Arrow::DataType.boolean)
+      tbl.schema.field("note").data_type.should eq(Arrow::DataType.utf8_view)
 
       # Query SQL over s3:// CSV and write filtered result back to s3:// as CSV
       rows_written = session.write_csv(
@@ -32,8 +32,8 @@ describe "Querious ObjectStore, Streaming CSV & Binary QIPC I/O" do
       # Read summary CSV back and verify
       session.register_csv("summary", "s3://bucket/summary.csv")
       out = session.collect(session.sql("SELECT * FROM summary"))
-      out[0]["region"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["north", "east"])
-      out[0]["total"].as(Querious::Columnar::Float64Array).to_a.should eq([50.0, 10.5])
+      out[0]["region"].as(Arrow::Utf8ViewArray).to_a.should eq(["north", "east"])
+      out[0]["total"].as(Arrow::Float64Array).to_a.should eq([50.0, 10.5])
       out.each(&.release)
     end
   end
@@ -41,17 +41,17 @@ describe "Querious ObjectStore, Streaming CSV & Binary QIPC I/O" do
   it "roundtrips lossless QIPC binary streams with Timestamp, Utf8View, nulls, and projection pushdown" do
     with_checked_pool do |pool|
       session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, "UTC"), nullable: false),
-        Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: true),
-        Querious::Columnar::Field.new("price", Querious::Columnar::DataType.float64, nullable: true),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"), nullable: false),
+        Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: true),
+        Arrow::Field.new("price", Arrow::DataType.float64, nullable: true),
       ])
 
-      b = Querious::Columnar::RecordBatch.new(schema, [
-        Querious::Columnar::Int64Array.from_values([100_i64, 200_i64, 300_i64], pool: pool, data_type: schema[0].data_type),
-        Querious::Columnar::Utf8ViewArray.from_nullable(["east", nil, "very-long-out-of-line-region-name"], pool: pool),
-        Querious::Columnar::Float64Array.from_nullable([12.5, 99.0, nil], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
+      b = Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values([100_i64, 200_i64, 300_i64], pool: pool, data_type: schema[0].data_type),
+        Arrow::Utf8ViewArray.from_nullable(["east", nil, "very-long-out-of-line-region-name"], pool: pool),
+        Arrow::Float64Array.from_nullable([12.5, 99.0, nil], pool: pool),
+      ] of Arrow::ColumnArray)
       mem_tbl = session.register_batches("src", schema, [b])
 
       # Write to mem:// binary IPC
@@ -66,8 +66,8 @@ describe "Querious ObjectStore, Streaming CSV & Binary QIPC I/O" do
       session.create_physical_plan(plan).explain.should contain("projection=[ts, region]")
 
       out = session.collect(plan)
-      out[0]["ts"].as(Querious::Columnar::Int64Array).to_a.should eq([100_i64, 200_i64])
-      out[0]["region"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["east", nil])
+      out[0]["ts"].as(Arrow::Int64Array).to_a.should eq([100_i64, 200_i64])
+      out[0]["region"].as(Arrow::Utf8ViewArray).to_a.should eq(["east", nil])
 
       out.each(&.release)
       mem_tbl.release

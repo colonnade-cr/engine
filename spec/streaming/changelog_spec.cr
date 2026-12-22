@@ -1,19 +1,19 @@
 require "../spec_helper"
 
 private def make_changelog_batch(
-  schema : Querious::Columnar::Schema,
-  pool : Querious::Columnar::MemoryPool,
+  schema : Arrow::Schema,
+  pool : Arrow::MemoryPool,
   regions : Array(String),
   amounts : Array(Float64),
   ops : Array(Querious::ChangelogOp)? = nil,
-) : Querious::Columnar::RecordBatch
-  ops_arr = ops ? Querious::Columnar::Int8Array.from_values(ops.map(&.value), pool: pool) : nil
-  Querious::Columnar::RecordBatch.new(
+) : Arrow::RecordBatch
+  ops_arr = ops ? Arrow::Int8Array.from_values(ops.map(&.value), pool: pool) : nil
+  Arrow::RecordBatch.new(
     schema,
     [
-      Querious::Columnar::Utf8ViewArray.from_values(regions, pool: pool),
-      Querious::Columnar::Float64Array.from_values(amounts, pool: pool),
-    ] of Querious::Columnar::ColumnArray,
+      Arrow::Utf8ViewArray.from_values(regions, pool: pool),
+      Arrow::Float64Array.from_values(amounts, pool: pool),
+    ] of Arrow::ColumnArray,
     nil,
     nil,
     ops_arr
@@ -21,9 +21,9 @@ private def make_changelog_batch(
 end
 
 describe "Querious Stateful Streaming Changelog / Retraction (EMIT CHANGES)" do
-  orders_schema = Querious::Columnar::Schema.new([
-    Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-    Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
+  orders_schema = Arrow::Schema.new([
+    Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+    Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
   ])
 
   it "emits +I, -U/+U updates, and -D deletions on an unbounded stream and recovers MIN/MAX on retraction" do
@@ -61,10 +61,10 @@ describe "Querious Stateful Streaming Changelog / Retraction (EMIT CHANGES)" do
         begin
           mv.apply_batch(b)
           ops = b.ops.not_nil!
-          reg = b["region"].as(Querious::Columnar::Utf8ViewArray)
-          tot = b["total"].as(Querious::Columnar::Float64Array)
-          mx = b["max_amt"].as(Querious::Columnar::Float64Array)
-          cnt = b["cnt"].as(Querious::Columnar::Int64Array)
+          reg = b["region"].as(Arrow::Utf8ViewArray)
+          tot = b["total"].as(Arrow::Float64Array)
+          mx = b["max_amt"].as(Arrow::Float64Array)
+          cnt = b["cnt"].as(Arrow::Int64Array)
           b.row_count.times do |i|
             op = Querious::ChangelogOp.from_value(ops.raw_value(i))
             events << {op.tag, reg[i].not_nil!, tot[i].not_nil!, mx[i].not_nil!, cnt[i].not_nil!}

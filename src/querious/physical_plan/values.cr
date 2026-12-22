@@ -9,22 +9,22 @@ module Querious
   class WorkingTableProvider
     include TableProvider
 
-    getter schema : Columnar::Schema
-    @batches = [] of Columnar::RecordBatch
+    getter schema : Arrow::Schema
+    @batches = [] of Arrow::RecordBatch
 
-    def initialize(@schema : Columnar::Schema)
+    def initialize(@schema : Arrow::Schema)
     end
 
     def boundedness : Boundedness
       Boundedness::Bounded
     end
 
-    def set_batches(batches : Array(Columnar::RecordBatch)) : Nil
+    def set_batches(batches : Array(Arrow::RecordBatch)) : Nil
       @batches = batches
     end
 
     def clear_batches : Nil
-      @batches = [] of Columnar::RecordBatch
+      @batches = [] of Arrow::RecordBatch
     end
 
     def scan(
@@ -35,14 +35,14 @@ module Querious
       WorkingTableExec.new(self, @schema, projection, fetch)
     end
 
-    def current_batches : Array(Columnar::RecordBatch)
+    def current_batches : Array(Arrow::RecordBatch)
       @batches
     end
 
     private class WorkingTableExec < ExecutionPlan
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       @provider : WorkingTableProvider
-      @full_schema : Columnar::Schema
+      @full_schema : Arrow::Schema
       @projection : Array(Int32)?
       @fetch : Int64?
 
@@ -72,11 +72,11 @@ module Querious
     # Logical `VALUES (...), (...)` relation evaluating expression rows.
     class Values < LogicalPlan
       getter rows : Array(Array(LogicalExpr))
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
 
       def initialize(
         @rows : Array(Array(LogicalExpr)),
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
       )
       end
 
@@ -91,9 +91,9 @@ module Querious
             raise SchemaError.new("VALUES row #{idx + 1} has #{r.size} columns, expected #{num_cols}")
           end
         end
-        empty_schema = Columnar::Schema.new([] of Columnar::Field)
-        fields = Array(Columnar::Field).new(num_cols) do |c|
-          dt = Columnar::DataType.null
+        empty_schema = Arrow::Schema.new([] of Arrow::Field)
+        fields = Array(Arrow::Field).new(num_cols) do |c|
+          dt = Arrow::DataType.null
           nullable = false
           rows.each do |r|
             cdt = r[c].data_type(empty_schema)
@@ -101,9 +101,9 @@ module Querious
             dt = dt.kind.null? ? cdt : (cdt.kind.null? ? dt : TypeCoercion.common_type(dt, cdt))
           end
           name = c < column_names.size ? column_names[c] : "column#{c + 1}"
-          Columnar::Field.new(name, dt, nullable: nullable)
+          Arrow::Field.new(name, dt, nullable: nullable)
         end
-        new(rows, Columnar::Schema.new(fields))
+        new(rows, Arrow::Schema.new(fields))
       end
 
       def boundedness : Boundedness
@@ -130,7 +130,7 @@ module Querious
       def initialize(@input : LogicalPlan)
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @input.schema
       end
 
@@ -171,7 +171,7 @@ module Querious
       )
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @anchor.schema
       end
 
@@ -198,10 +198,10 @@ module Querious
   module Physical
     # Physical operator materializing static `VALUES` rows directly into `MemoryPool`.
     class ValuesExec < ExecutionPlan
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter rows : Array(Array(PhysicalExpr))
 
-      def initialize(@schema : Columnar::Schema, @rows : Array(Array(PhysicalExpr)))
+      def initialize(@schema : Arrow::Schema, @rows : Array(Array(PhysicalExpr)))
       end
 
       def boundedness : Boundedness
@@ -229,9 +229,9 @@ module Querious
       end
 
       private class ValuesStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
         @rows : Array(Array(PhysicalExpr))
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
         @state = 0
 
         def initialize(@schema, @rows, @pool)
@@ -259,15 +259,15 @@ module Querious
           @state = 3
         end
 
-        private def build_batch : Columnar::RecordBatch
-          empty_schema = Columnar::Schema.new([] of Columnar::Field)
-          one_row = Columnar::RecordBatch.new(empty_schema, [] of Columnar::ColumnArray, 1, nil)
+        private def build_batch : Arrow::RecordBatch
+          empty_schema = Arrow::Schema.new([] of Arrow::Field)
+          one_row = Arrow::RecordBatch.new(empty_schema, [] of Arrow::ColumnArray, 1, nil)
           num_cols = @schema.size
-          cols = Array(Columnar::ColumnArray).new(num_cols)
+          cols = Array(Arrow::ColumnArray).new(num_cols)
           begin
             num_cols.times do |c|
               target_dt = @schema[c].data_type
-              cell_arrays = Array(Columnar::ColumnArray).new(@rows.size)
+              cell_arrays = Array(Arrow::ColumnArray).new(@rows.size)
               begin
                 @rows.each do |row|
                   raw = row[c].evaluate(one_row, @pool)
@@ -275,12 +275,12 @@ module Querious
                   raw.release unless dense.same?(raw)
                   if dense.data_type != target_dt
                     begin
-                      casted = if dense.is_a?(Columnar::NullColumnArray)
+                      casted = if dense.is_a?(Arrow::NullColumnArray)
                                  ScalarValue.null(target_dt).to_array(1, @pool)
                                else
-                                 tmp_batch = Columnar::RecordBatch.new(
-                                   Columnar::Schema.new([Columnar::Field.new("_", dense.data_type)]),
-                                   [dense.retain] of Columnar::ColumnArray
+                                 tmp_batch = Arrow::RecordBatch.new(
+                                   Arrow::Schema.new([Arrow::Field.new("_", dense.data_type)]),
+                                   [dense.retain] of Arrow::ColumnArray
                                  )
                                  begin
                                    PhysicalCast.new(PhysicalColumn.new("_", 0, dense.data_type, true), target_dt).evaluate(tmp_batch, @pool)
@@ -296,12 +296,12 @@ module Querious
                     cell_arrays << dense
                   end
                 end
-                cols << Columnar::Kernels.concat_arrays(cell_arrays, @pool)
+                cols << Arrow::Kernels.concat_arrays(cell_arrays, @pool)
               ensure
                 cell_arrays.each(&.release)
               end
             end
-            Columnar::RecordBatch.new(@schema, cols, @rows.size, nil)
+            Arrow::RecordBatch.new(@schema, cols, @rows.size, nil)
           rescue ex
             cols.each(&.release)
             raise ex
@@ -320,7 +320,7 @@ module Querious
       def initialize(@input : ExecutionPlan)
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @input.schema
       end
 
@@ -352,13 +352,13 @@ module Querious
         def initialize(@input : RecordBatchStream)
         end
 
-        def schema : Columnar::Schema
+        def schema : Arrow::Schema
           @input.schema
         end
 
         def next_message : StreamMessage
           msg = @input.next_message
-          if msg.is_a?(Columnar::RecordBatch)
+          if msg.is_a?(Arrow::RecordBatch)
             @seen_rows += msg.row_count.to_i64
             if @seen_rows > 1_i64
               msg.release
@@ -394,7 +394,7 @@ module Querious
       )
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @anchor.schema
       end
 
@@ -423,7 +423,7 @@ module Querious
       private class RecursiveCteStream < RecordBatchStream
         @plan : RecursiveCteExec
         @context : TaskContext
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
         @ready = Deque(StreamMessage).new
         @computed = false
         @closed = false
@@ -432,7 +432,7 @@ module Querious
           @pool = @context.memory_pool
         end
 
-        def schema : Columnar::Schema
+        def schema : Arrow::Schema
           @plan.schema
         end
 
@@ -451,14 +451,14 @@ module Querious
           @closed = true
           until @ready.empty?
             msg = @ready.shift
-            msg.release if msg.is_a?(Columnar::RecordBatch)
+            msg.release if msg.is_a?(Arrow::RecordBatch)
           end
         end
 
         private def run_fixpoint : Nil
-          seen : Columnar::FlatGroupTable? = @plan.distinct? ? Columnar::FlatGroupTable.new(64, pool: @pool) : nil
-          working = [] of Columnar::RecordBatch
-          accumulated = [] of Columnar::RecordBatch
+          seen : Querious::FlatGroupTable? = @plan.distinct? ? Querious::FlatGroupTable.new(64, pool: @pool) : nil
+          working = [] of Arrow::RecordBatch
+          accumulated = [] of Arrow::RecordBatch
 
           begin
             # 1. Execute anchor query
@@ -503,7 +503,7 @@ module Querious
                 @plan.working_table.clear_batches
               end
 
-              next_working = [] of Columnar::RecordBatch
+              next_working = [] of Arrow::RecordBatch
               begin
                 next_raw.each do |b|
                   next if b.empty?
@@ -544,23 +544,23 @@ module Querious
           end
         end
 
-        private def align_to_schema(batch : Columnar::RecordBatch) : Columnar::RecordBatch
+        private def align_to_schema(batch : Arrow::RecordBatch) : Arrow::RecordBatch
           target = @plan.schema
-          dense = batch.filtered? ? Columnar::Kernels.compact(batch, @pool) : batch.retain
+          dense = batch.filtered? ? Arrow::Kernels.compact(batch, @pool) : batch.retain
           begin
             if dense.schema == target
               return dense.retain
             end
             # Align by column position (SQL UNION/recursive CTE matches columns positionally)
-            cols = Array(Columnar::ColumnArray).new(target.size)
+            cols = Array(Arrow::ColumnArray).new(target.size)
             begin
               target.fields.each_with_index do |tf, i|
                 src = dense[i]
                 if src.data_type == tf.data_type
                   cols << src.retain
                 else
-                  tmp_schema = Columnar::Schema.new([Columnar::Field.new("_", src.data_type)])
-                  tmp_batch = Columnar::RecordBatch.new(tmp_schema, [src.retain] of Columnar::ColumnArray)
+                  tmp_schema = Arrow::Schema.new([Arrow::Field.new("_", src.data_type)])
+                  tmp_batch = Arrow::RecordBatch.new(tmp_schema, [src.retain] of Arrow::ColumnArray)
                   begin
                     cols << PhysicalCast.new(PhysicalColumn.new("_", 0, src.data_type, true), tf.data_type).evaluate(tmp_batch, @pool)
                   ensure
@@ -568,7 +568,7 @@ module Querious
                   end
                 end
               end
-              Columnar::RecordBatch.new(target, cols, dense.row_count, nil)
+              Arrow::RecordBatch.new(target, cols, dense.row_count, nil)
             rescue ex
               cols.each(&.release)
               raise ex
@@ -578,16 +578,16 @@ module Querious
           end
         end
 
-        private def filter_unseen(batch : Columnar::RecordBatch, seen : Columnar::FlatGroupTable) : Columnar::RecordBatch?
+        private def filter_unseen(batch : Arrow::RecordBatch, seen : Querious::FlatGroupTable) : Arrow::RecordBatch?
           rc = batch.row_count
           return nil if rc == 0
-          encoded = Columnar::RowEncoder.encode(batch.columns, rc, @pool)
+          encoded = Arrow::RowEncoder.encode(batch.columns, rc, @pool)
           keep = [] of UInt32
           begin
             rc.times do |r|
               ptr = encoded.row_ptr(r)
               len = encoded.row_len(r)
-              h = Columnar::RowEncoder.hash_bytes(ptr, len)
+              h = Arrow::RowEncoder.hash_bytes(ptr, len)
               _, inserted = seen.find_or_insert(ptr, len, h)
               keep << r.to_u32 if inserted
             end
@@ -596,10 +596,10 @@ module Querious
           end
           return nil if keep.empty?
           return batch.retain if keep.size == rc
-          sel = Columnar::SelectionVector.from_indices(keep, pool: @pool)
+          sel = Arrow::SelectionVector.from_indices(keep, pool: @pool)
           begin
-            cols = batch.columns.map { |c| Columnar::Kernels.take(c, sel, @pool) }
-            Columnar::RecordBatch.new(batch.schema, cols, keep.size, nil)
+            cols = batch.columns.map { |c| Arrow::Kernels.take(c, sel, @pool) }
+            Arrow::RecordBatch.new(batch.schema, cols, keep.size, nil)
           ensure
             sel.release
           end

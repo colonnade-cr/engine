@@ -253,27 +253,27 @@ def duckdb_query(duckdb_bin : String, db_path : String, sql : String) : Array(Ar
   end
 end
 
-def extract_cell(col : Querious::Columnar::ColumnArray, row : Int32) : NormCell
+def extract_cell(col : Arrow::ColumnArray, row : Int32) : NormCell
   return NormCell.null if col.null?(row)
   case col
-  when Querious::Columnar::Int8Array    then NormCell.from_num(col.raw_value(row).to_f64)
-  when Querious::Columnar::Int16Array   then NormCell.from_num(col.raw_value(row).to_f64)
-  when Querious::Columnar::Int32Array   then NormCell.from_num(col.raw_value(row).to_f64)
-  when Querious::Columnar::Int64Array   then NormCell.from_num(col.raw_value(row).to_f64)
-  when Querious::Columnar::UInt8Array   then NormCell.from_num(col.raw_value(row).to_f64)
-  when Querious::Columnar::UInt16Array  then NormCell.from_num(col.raw_value(row).to_f64)
-  when Querious::Columnar::UInt32Array  then NormCell.from_num(col.raw_value(row).to_f64)
-  when Querious::Columnar::UInt64Array  then NormCell.from_num(col.raw_value(row).to_f64)
-  when Querious::Columnar::Float32Array then NormCell.from_num(col.raw_value(row).to_f64)
-  when Querious::Columnar::Float64Array then NormCell.from_num(col.raw_value(row))
-  when Querious::Columnar::BooleanArray then NormCell.from_bool(col.raw_value(row))
-  when Querious::Columnar::Utf8ViewArray
+  when Arrow::Int8Array    then NormCell.from_num(col.raw_value(row).to_f64)
+  when Arrow::Int16Array   then NormCell.from_num(col.raw_value(row).to_f64)
+  when Arrow::Int32Array   then NormCell.from_num(col.raw_value(row).to_f64)
+  when Arrow::Int64Array   then NormCell.from_num(col.raw_value(row).to_f64)
+  when Arrow::UInt8Array   then NormCell.from_num(col.raw_value(row).to_f64)
+  when Arrow::UInt16Array  then NormCell.from_num(col.raw_value(row).to_f64)
+  when Arrow::UInt32Array  then NormCell.from_num(col.raw_value(row).to_f64)
+  when Arrow::UInt64Array  then NormCell.from_num(col.raw_value(row).to_f64)
+  when Arrow::Float32Array then NormCell.from_num(col.raw_value(row).to_f64)
+  when Arrow::Float64Array then NormCell.from_num(col.raw_value(row))
+  when Arrow::BooleanArray then NormCell.from_bool(col.raw_value(row))
+  when Arrow::Utf8ViewArray
     NormCell.from_str(String.new(col.raw_bytes(row)))
-  when Querious::Columnar::DictionaryArray
+  when Arrow::DictionaryArray
     NormCell.from_str(col.value_string_at(row))
-  when Querious::Columnar::NullColumnArray
+  when Arrow::NullColumnArray
     NormCell.null
-  when Querious::Columnar::ConstantArray
+  when Arrow::ConstantArray
     extract_cell(col.value, 0)
   else
     raise "Unsupported column type in differential extractor: #{col.class}"
@@ -422,7 +422,7 @@ puts "=== querious-engine <-> DuckDB CLI Differential SQL Validation ==="
 duckdb_bin = Process.find_executable("duckdb") || raise "duckdb CLI not found in PATH"
 work_dir = File.tempname("querious_engine_duckdb_diff")
 Dir.mkdir_p(work_dir)
-pool = Querious::Columnar::MemoryPool.new
+pool = Arrow::MemoryPool.new
 
 begin
   customers_csv, orders_csv, events_csv = generate_csv_tables(work_dir)

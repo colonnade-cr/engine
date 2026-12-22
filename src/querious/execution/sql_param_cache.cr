@@ -824,7 +824,7 @@ module Querious
       end
     end
 
-    private def coerce_param_scalar(p : ParamValue, dt : Columnar::DataType) : ScalarValue?
+    private def coerce_param_scalar(p : ParamValue, dt : Arrow::DataType) : ScalarValue?
       case p.kind
       when .string?
         return nil unless dt.kind.utf8_view?

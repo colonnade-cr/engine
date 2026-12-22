@@ -1,5 +1,6 @@
+require "sync"
 require "./table_provider"
-require "querious-columnar"
+require "querious-common"
 
 module Querious
   # A named collection of tables/streams (e.g., `public`, `analytics`).
@@ -19,23 +20,23 @@ module Querious
   class MemorySchemaProvider
     include SchemaProvider
 
-    @mutex = Mutex.new
+    @mutex = Sync::RWLock.new
     @tables = {} of String => TableProvider
 
     def table_names : Array(String)
-      @mutex.synchronize { @tables.keys }
+      @mutex.read { @tables.keys }
     end
 
     def table?(name : String) : TableProvider?
-      @mutex.synchronize { @tables[name]? }
+      @mutex.read { @tables[name]? }
     end
 
     def register_table(name : String, provider : TableProvider) : Nil
-      @mutex.synchronize { @tables[name] = provider }
+      @mutex.write { @tables[name] = provider }
     end
 
     def deregister_table(name : String) : TableProvider?
-      @mutex.synchronize { @tables.delete(name) }
+      @mutex.write { @tables.delete(name) }
     end
   end
 
@@ -52,7 +53,7 @@ module Querious
   class MemoryCatalogProvider
     include CatalogProvider
 
-    @mutex = Mutex.new
+    @mutex = Sync::RWLock.new
     @schemas = {} of String => SchemaProvider
 
     def initialize(default_schema : String = "public")
@@ -60,15 +61,15 @@ module Querious
     end
 
     def schema_names : Array(String)
-      @mutex.synchronize { @schemas.keys }
+      @mutex.read { @schemas.keys }
     end
 
     def schema?(name : String) : SchemaProvider?
-      @mutex.synchronize { @schemas[name]? }
+      @mutex.read { @schemas[name]? }
     end
 
     def register_schema(name : String, provider : SchemaProvider) : Nil
-      @mutex.synchronize { @schemas[name] = provider }
+      @mutex.write { @schemas[name] = provider }
     end
   end
 end

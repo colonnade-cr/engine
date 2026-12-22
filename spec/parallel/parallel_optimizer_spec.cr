@@ -1,10 +1,10 @@
 require "../spec_helper"
 
 describe "Querious Parallel Execution & PhysicalOptimizer" do
-  sales_schema = Querious::Columnar::Schema.new([
-    Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp, nullable: false),
-    Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-    Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
+  sales_schema = Arrow::Schema.new([
+    Arrow::Field.new("ts", Arrow::DataType.timestamp, nullable: false),
+    Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+    Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
   ])
 
   it "validates streaming plans at plan time (rejects blocking Sort and unwindowed Agg on unbounded streams)" do
@@ -32,12 +32,12 @@ describe "Querious Parallel Execution & PhysicalOptimizer" do
       session = Querious::Session.new(env)
 
       # 4 batches x 2,500 rows = 10,000 rows across 10 regions
-      batches = Array(Querious::Columnar::RecordBatch).new(4) do |b|
+      batches = Array(Arrow::RecordBatch).new(4) do |b|
         n = 2_500
-        ts = Querious::Columnar::Int64Array.from_values(Array(Int64).new(n) { |i| (b * n + i).to_i64 }, pool: pool, data_type: Querious::Columnar::DataType.timestamp)
-        regs = Querious::Columnar::Utf8ViewArray.from_values(Array(String).new(n) { |i| "r#{i % 10}" }, pool: pool)
-        amts = Querious::Columnar::Float64Array.from_values(Array(Float64).new(n) { |i| ((i % 10) + 1).to_f64 }, pool: pool)
-        Querious::Columnar::RecordBatch.new(sales_schema, [ts, regs, amts] of Querious::Columnar::ColumnArray)
+        ts = Arrow::Int64Array.from_values(Array(Int64).new(n) { |i| (b * n + i).to_i64 }, pool: pool, data_type: Arrow::DataType.timestamp)
+        regs = Arrow::Utf8ViewArray.from_values(Array(String).new(n) { |i| "r#{i % 10}" }, pool: pool)
+        amts = Arrow::Float64Array.from_values(Array(Float64).new(n) { |i| ((i % 10) + 1).to_f64 }, pool: pool)
+        Arrow::RecordBatch.new(sales_schema, [ts, regs, amts] of Arrow::ColumnArray)
       end
       tbl = session.register_batches("sales", sales_schema, batches)
 
@@ -73,13 +73,13 @@ describe "Querious Parallel Execution & PhysicalOptimizer" do
       b = out[0]
       b.row_count.should eq(10)
       # r9 has 1,000 rows * 10.0 = 10,000.0 (avg=10.0); r0 has 1,000 rows * 1.0 = 1,000.0 (avg=1.0)
-      b["region"].as(Querious::Columnar::Utf8ViewArray)[0].should eq("r9")
-      b["total"].as(Querious::Columnar::Float64Array)[0].should eq(10_000.0)
-      b["avg_amt"].as(Querious::Columnar::Float64Array)[0].should eq(10.0)
-      b["cnt"].as(Querious::Columnar::Int64Array)[0].should eq(1_000_i64)
-      b["region"].as(Querious::Columnar::Utf8ViewArray)[9].should eq("r0")
-      b["total"].as(Querious::Columnar::Float64Array)[9].should eq(1_000.0)
-      b["avg_amt"].as(Querious::Columnar::Float64Array)[9].should eq(1.0)
+      b["region"].as(Arrow::Utf8ViewArray)[0].should eq("r9")
+      b["total"].as(Arrow::Float64Array)[0].should eq(10_000.0)
+      b["avg_amt"].as(Arrow::Float64Array)[0].should eq(10.0)
+      b["cnt"].as(Arrow::Int64Array)[0].should eq(1_000_i64)
+      b["region"].as(Arrow::Utf8ViewArray)[9].should eq("r0")
+      b["total"].as(Arrow::Float64Array)[9].should eq(1_000.0)
+      b["avg_amt"].as(Arrow::Float64Array)[9].should eq(1.0)
 
       out.each(&.release)
       tbl.release
@@ -97,20 +97,20 @@ describe "Querious Parallel Execution & PhysicalOptimizer" do
 
       ctx.spawn do
         # Window [0, 10) and [10, 20) across 4 regions
-        b1 = Querious::Columnar::RecordBatch.new(sales_schema, [
-          Querious::Columnar::Int64Array.from_values([1_i64, 2_i64, 3_i64, 4_i64, 5_i64], pool: pool, data_type: Querious::Columnar::DataType.timestamp),
-          Querious::Columnar::Utf8ViewArray.from_values(["east", "west", "north", "south", "east"], pool: pool),
-          Querious::Columnar::Float64Array.from_values([10.0, 20.0, 30.0, 40.0, 15.0], pool: pool),
-        ] of Querious::Columnar::ColumnArray)
+        b1 = Arrow::RecordBatch.new(sales_schema, [
+          Arrow::Int64Array.from_values([1_i64, 2_i64, 3_i64, 4_i64, 5_i64], pool: pool, data_type: Arrow::DataType.timestamp),
+          Arrow::Utf8ViewArray.from_values(["east", "west", "north", "south", "east"], pool: pool),
+          Arrow::Float64Array.from_values([10.0, 20.0, 30.0, 40.0, 15.0], pool: pool),
+        ] of Arrow::ColumnArray)
         ch.send(b1)
         ch.send(Querious::Watermark.new(10_i64))
         ch.send(Querious::CheckpointBarrier.new(1_u64))
 
-        b2 = Querious::Columnar::RecordBatch.new(sales_schema, [
-          Querious::Columnar::Int64Array.from_values([12_i64, 15_i64], pool: pool, data_type: Querious::Columnar::DataType.timestamp),
-          Querious::Columnar::Utf8ViewArray.from_values(["west", "north"], pool: pool),
-          Querious::Columnar::Float64Array.from_values([50.0, 60.0], pool: pool),
-        ] of Querious::Columnar::ColumnArray)
+        b2 = Arrow::RecordBatch.new(sales_schema, [
+          Arrow::Int64Array.from_values([12_i64, 15_i64], pool: pool, data_type: Arrow::DataType.timestamp),
+          Arrow::Utf8ViewArray.from_values(["west", "north"], pool: pool),
+          Arrow::Float64Array.from_values([50.0, 60.0], pool: pool),
+        ] of Arrow::ColumnArray)
         ch.send(b2)
         ch.send(Querious::Watermark.new(20_i64))
         ch.send(Querious::EndOfStream.new)
@@ -128,10 +128,10 @@ describe "Querious Parallel Execution & PhysicalOptimizer" do
 
       session.execute_stream(session.sql(sql)).each_message do |msg|
         case msg
-        when Querious::Columnar::RecordBatch
-          ws = msg["window_start"].as(Querious::Columnar::Int64Array)
-          reg = msg["region"].as(Querious::Columnar::Utf8ViewArray)
-          rev = msg["rev"].as(Querious::Columnar::Float64Array)
+        when Arrow::RecordBatch
+          ws = msg["window_start"].as(Arrow::Int64Array)
+          reg = msg["region"].as(Arrow::Utf8ViewArray)
+          rev = msg["rev"].as(Arrow::Float64Array)
           msg.row_count.times { |i| rows << {ws[i].not_nil!, reg[i].not_nil!, rev[i].not_nil!} }
           msg.release
         when Querious::CheckpointBarrier
@@ -158,7 +158,7 @@ describe "Querious Parallel Execution & PhysicalOptimizer" do
 
   it "eliminates redundant SortExec in EnforceSorting" do
     empty_src = Querious::Physical::EmptyExec.new(sales_schema)
-    col_ts = Querious::PhysicalColumn.new("ts", 0, Querious::Columnar::DataType.timestamp, false)
+    col_ts = Querious::PhysicalColumn.new("ts", 0, Arrow::DataType.timestamp, false)
     s1 = Querious::Physical::SortExec.new(empty_src, [Querious::Physical::PhysicalSortExpr.new(col_ts, asc: true)])
     s2 = Querious::Physical::SortExec.new(s1, [Querious::Physical::PhysicalSortExpr.new(col_ts, asc: true)])
 
@@ -192,11 +192,11 @@ describe "Querious Parallel Execution & PhysicalOptimizer" do
 
       # Verify execute_stream tracks and releases active_queries on completion
       sess = Querious::Session.new(env, config: Querious::SessionConfig.new(target_partitions: 4))
-      b = Querious::Columnar::RecordBatch.new(sales_schema, [
-        Querious::Columnar::Int64Array.from_values([1_i64, 2_i64], pool: pool, data_type: Querious::Columnar::DataType.timestamp),
-        Querious::Columnar::Utf8ViewArray.from_values(["north", "south"], pool: pool),
-        Querious::Columnar::Float64Array.from_values([10.0, 20.0], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
+      b = Arrow::RecordBatch.new(sales_schema, [
+        Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool, data_type: Arrow::DataType.timestamp),
+        Arrow::Utf8ViewArray.from_values(["north", "south"], pool: pool),
+        Arrow::Float64Array.from_values([10.0, 20.0], pool: pool),
+      ] of Arrow::ColumnArray)
       begin
         sess.register_table("s", Querious::MemoryTable.new(sales_schema, [b]))
         stream = sess.execute_stream(sess.sql("SELECT COUNT(*) FROM s").build)
@@ -215,10 +215,10 @@ describe "Querious Parallel Execution & PhysicalOptimizer" do
       env = Querious::RuntimeEnv.new(memory_pool: pool, target_partitions: 8)
       sess = Querious::Session.new(env, config: Querious::SessionConfig.new(target_partitions: 8))
 
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("op", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("sev", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("dur", Querious::Columnar::DataType.int64, nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("op", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("sev", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("dur", Arrow::DataType.int64, nullable: false),
       ])
 
       # All 4 ops share the exact same 4-byte prefix ("GET ") and length (14) to
@@ -227,11 +227,11 @@ describe "Querious Parallel Execution & PhysicalOptimizer" do
       ops = ["GET /v1/orders", "GET /v1/search", "GET /v1/health", "GET /v1/status"]
       sevs = ["INFO", "WARN", "ERROR"]
       n = 1_200
-      b = Querious::Columnar::RecordBatch.new(schema, [
-        Querious::Columnar::Utf8ViewArray.from_values(Array(String).new(n) { |i| ops[i % ops.size] }, pool: pool),
-        Querious::Columnar::Utf8ViewArray.from_values(Array(String).new(n) { |i| sevs[i % sevs.size] }, pool: pool),
-        Querious::Columnar::Int64Array.from_values(Array(Int64).new(n) { |i| (i % 10 + 1).to_i64 }, pool: pool),
-      ] of Querious::Columnar::ColumnArray)
+      b = Arrow::RecordBatch.new(schema, [
+        Arrow::Utf8ViewArray.from_values(Array(String).new(n) { |i| ops[i % ops.size] }, pool: pool),
+        Arrow::Utf8ViewArray.from_values(Array(String).new(n) { |i| sevs[i % sevs.size] }, pool: pool),
+        Arrow::Int64Array.from_values(Array(Int64).new(n) { |i| (i % 10 + 1).to_i64 }, pool: pool),
+      ] of Arrow::ColumnArray)
       begin
         # Single-batch MemoryTable has 1 partition even with target_partitions=8
         sess.register_table("logs", Querious::MemoryTable.new(schema, [b]))
@@ -243,8 +243,8 @@ describe "Querious Parallel Execution & PhysicalOptimizer" do
         begin
           out1.size.should eq(1)
           out1[0].row_count.should eq(4)
-          out1[0]["op"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(ops.sort)
-          out1[0]["cnt"].as(Querious::Columnar::Int64Array).to_a.should eq([300_i64, 300_i64, 300_i64, 300_i64])
+          out1[0]["op"].as(Arrow::Utf8ViewArray).to_a.should eq(ops.sort)
+          out1[0]["cnt"].as(Arrow::Int64Array).to_a.should eq([300_i64, 300_i64, 300_i64, 300_i64])
         ensure
           out1.each(&.release)
         end
@@ -256,7 +256,7 @@ describe "Querious Parallel Execution & PhysicalOptimizer" do
         begin
           out2.size.should eq(1)
           out2[0].row_count.should eq(12)
-          out2[0]["cnt"].as(Querious::Columnar::Int64Array).to_a.all? { |c| c == 100_i64 }.should be_true
+          out2[0]["cnt"].as(Arrow::Int64Array).to_a.all? { |c| c == 100_i64 }.should be_true
         ensure
           out2.each(&.release)
         end
@@ -265,23 +265,23 @@ describe "Querious Parallel Execution & PhysicalOptimizer" do
         2.times do
           out_cached = sess.execute_sql_stream(sql1).collect_batches
           begin
-            out_cached[0]["cnt"].as(Querious::Columnar::Int64Array).to_a.should eq([300_i64, 300_i64, 300_i64, 300_i64])
+            out_cached[0]["cnt"].as(Arrow::Int64Array).to_a.should eq([300_i64, 300_i64, 300_i64, 300_i64])
           ensure
             out_cached.each(&.release)
           end
         end
-        b2 = Querious::Columnar::RecordBatch.new(schema, [
-          Querious::Columnar::Utf8ViewArray.from_values([ops[0]], pool: pool),
-          Querious::Columnar::Utf8ViewArray.from_values([sevs[0]], pool: pool),
-          Querious::Columnar::Int64Array.from_values([42_i64], pool: pool),
-        ] of Querious::Columnar::ColumnArray)
+        b2 = Arrow::RecordBatch.new(schema, [
+          Arrow::Utf8ViewArray.from_values([ops[0]], pool: pool),
+          Arrow::Utf8ViewArray.from_values([sevs[0]], pool: pool),
+          Arrow::Int64Array.from_values([42_i64], pool: pool),
+        ] of Arrow::ColumnArray)
         begin
           sess.register_table("logs", Querious::MemoryTable.new(schema, [b2]))
           out_re = sess.execute_sql_stream(sql1).collect_batches
           begin
             out_re[0].row_count.should eq(1)
-            out_re[0]["cnt"].as(Querious::Columnar::Int64Array)[0].should eq(1_i64)
-            out_re[0]["total"].as(Querious::Columnar::Int64Array)[0].should eq(42_i64)
+            out_re[0]["cnt"].as(Arrow::Int64Array)[0].should eq(1_i64)
+            out_re[0]["total"].as(Arrow::Int64Array)[0].should eq(42_i64)
           ensure
             out_re.each(&.release)
           end

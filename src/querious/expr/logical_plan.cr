@@ -1,6 +1,6 @@
 require "../common/tree_node"
 require "../common/stream_message"
-require "querious-columnar"
+require "querious-common"
 require "./logical_expr"
 require "../catalog/table_provider"
 
@@ -9,7 +9,7 @@ module Querious
   abstract class LogicalPlan
     include TreeNode(LogicalPlan)
 
-    abstract def schema : Columnar::Schema
+    abstract def schema : Arrow::Schema
     abstract def boundedness : Boundedness
     abstract def describe(io : IO, indent : Int32 = 0) : Nil
 
@@ -30,7 +30,7 @@ module Querious
       getter projection : Array(Int32)?
       getter filters : Array(LogicalExpr)
       getter fetch : Int64?
-      getter projected_schema : Columnar::Schema
+      getter projected_schema : Arrow::Schema
 
       def initialize(
         @table_name : String,
@@ -47,7 +47,7 @@ module Querious
                             end
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @projected_schema
       end
 
@@ -115,7 +115,7 @@ module Querious
         Filter.new(new_input, @predicate, validated: true)
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @input.schema
       end
 
@@ -140,21 +140,21 @@ module Querious
     class Projection < LogicalPlan
       getter input : LogicalPlan
       getter exprs : Array(LogicalExpr)
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
 
       def initialize(@input : LogicalPlan, @exprs : Array(LogicalExpr))
         in_schema = @input.schema
         fields = @exprs.map do |expr|
-          Columnar::Field.new(
+          Arrow::Field.new(
             expr.output_name,
             expr.data_type(in_schema),
             nullable: expr.nullable?(in_schema)
           )
         end
-        @schema = Columnar::Schema.new(fields)
+        @schema = Arrow::Schema.new(fields)
       end
 
-      protected def initialize(@input : LogicalPlan, @exprs : Array(LogicalExpr), @schema : Columnar::Schema)
+      protected def initialize(@input : LogicalPlan, @exprs : Array(LogicalExpr), @schema : Arrow::Schema)
       end
 
       def with_input_preserving_schema(new_input : LogicalPlan) : Projection
@@ -191,7 +191,7 @@ module Querious
         end
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @input.schema
       end
 
@@ -233,7 +233,7 @@ module Querious
         end
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @input.schema
       end
 
@@ -256,10 +256,10 @@ module Querious
     end
 
     class EmptyRelation < LogicalPlan
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter? produce_one_row : Bool
 
-      def initialize(@schema : Columnar::Schema, @produce_one_row : Bool = false)
+      def initialize(@schema : Arrow::Schema, @produce_one_row : Bool = false)
       end
 
       def boundedness : Boundedness
@@ -286,7 +286,7 @@ module Querious
       def initialize(@input : LogicalPlan)
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @input.schema
       end
 
@@ -312,14 +312,14 @@ module Querious
     class SetOp < LogicalPlan
       getter left : LogicalPlan
       getter right : LogicalPlan
-      getter kind : SQL::SetOpKind
+      getter kind : SqlParser::SetOpKind
       getter? all : Bool
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
 
       def initialize(
         @left : LogicalPlan,
         @right : LogicalPlan,
-        @kind : SQL::SetOpKind,
+        @kind : SqlParser::SetOpKind,
         @all : Bool = false,
       )
         ls = @left.schema
@@ -327,13 +327,13 @@ module Querious
         unless ls.size == rs.size
           raise SchemaError.new("SetOp #{@kind} requires equal column counts, got #{ls.size} and #{rs.size}")
         end
-        fields = Array(Columnar::Field).new(ls.size) do |i|
+        fields = Array(Arrow::Field).new(ls.size) do |i|
           lf = ls[i]
           rf = rs[i]
           common = lf.data_type == rf.data_type ? lf.data_type : TypeCoercion.common_type(lf.data_type, rf.data_type)
-          Columnar::Field.new(lf.name, common, nullable: lf.nullable? || rf.nullable?)
+          Arrow::Field.new(lf.name, common, nullable: lf.nullable? || rf.nullable?)
         end
-        @schema = Columnar::Schema.new(fields)
+        @schema = Arrow::Schema.new(fields)
       end
 
       def boundedness : Boundedness
@@ -365,7 +365,7 @@ module Querious
       getter left : LogicalPlan
       getter right : LogicalPlan
       getter right_suffix : String
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter right_output_names : Array(String)
 
       def initialize(
@@ -373,7 +373,7 @@ module Querious
         @right : LogicalPlan,
         @right_suffix : String = "_right",
       )
-        fields = [] of Columnar::Field
+        fields = [] of Arrow::Field
         used = Set(String).new
         @left.schema.fields.each do |f|
           fields << f
@@ -384,16 +384,16 @@ module Querious
           out_name = used.includes?(f.name) ? "#{f.name}#{@right_suffix}" : f.name
           @right_output_names << out_name
           used << out_name
-          fields << Columnar::Field.new(out_name, f.data_type, nullable: f.nullable?, qualifier: f.qualifier, metadata: f.metadata)
+          fields << Arrow::Field.new(out_name, f.data_type, nullable: f.nullable?, qualifier: f.qualifier, metadata: f.metadata)
         end
-        @schema = Columnar::Schema.new(fields)
+        @schema = Arrow::Schema.new(fields)
       end
 
       protected def initialize(
         @left : LogicalPlan,
         @right : LogicalPlan,
         @right_suffix : String,
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
         @right_output_names : Array(String),
       )
       end
@@ -430,7 +430,7 @@ module Querious
       getter input : LogicalPlan
       getter column_name : String
       getter output_name : String
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
 
       def initialize(
         @input : LogicalPlan,
@@ -445,14 +445,14 @@ module Querious
           raise TypeError.new("Unnest column #{@column_name.inspect} must be List, got #{list_field.data_type}")
         end
         elem_type = list_field.data_type.list_element_type
-        out_fields = Array(Columnar::Field).new(in_schema.size) do |i|
+        out_fields = Array(Arrow::Field).new(in_schema.size) do |i|
           if i == idx
-            Columnar::Field.new(@output_name, elem_type, nullable: true)
+            Arrow::Field.new(@output_name, elem_type, nullable: true)
           else
             in_schema[i]
           end
         end
-        @schema = Columnar::Schema.new(out_fields)
+        @schema = Arrow::Schema.new(out_fields)
       end
 
       def boundedness : Boundedness
@@ -484,7 +484,7 @@ module Querious
       def initialize(@name : String, @input : LogicalPlan, @cte_id : UInt64, @consumer_count : Int32 = 2)
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @input.schema
       end
 

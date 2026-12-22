@@ -1,4 +1,4 @@
-require "querious-columnar"
+require "querious-common"
 require "./sketches"
 
 module Querious
@@ -79,11 +79,11 @@ module Querious
   # contiguous per-group state arrays indexed directly by `group_id` in off-GC
   # `AlignedBuffer`s managed by `MemoryPool`.
   abstract class GroupsAccumulator
-    abstract def output_type : Columnar::DataType
+    abstract def output_type : Arrow::DataType
 
     # Updates groups for all rows `0...row_count` where `group_ids[i]` is row `i`'s group.
     abstract def update_batch(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
@@ -93,7 +93,7 @@ module Querious
     # reads `values[row_indices[k]]` and accumulates into `group_ids[k]`.
     # Used by windowed aggregation when a single batch spans multiple windows.
     abstract def update_batch_indexed(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       row_indices : Pointer(Int32),
       group_ids : Pointer(Int32),
       count : Int32,
@@ -101,16 +101,16 @@ module Querious
     ) : Nil
 
     # Materializes the accumulated result array of length `total_groups`.
-    abstract def evaluate(total_groups : Int32, pool : Columnar::MemoryPool) : Columnar::ColumnArray
+    abstract def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
 
     # Emits intermediate partial state columns for two-phase Partial -> Final aggregation.
-    def state(total_groups : Int32, pool : Columnar::MemoryPool) : Array(Columnar::ColumnArray)
-      [evaluate(total_groups, pool)] of Columnar::ColumnArray
+    def state(total_groups : Int32, pool : Arrow::MemoryPool) : Array(Arrow::ColumnArray)
+      [evaluate(total_groups, pool)] of Arrow::ColumnArray
     end
 
     # Merges intermediate partial state columns into this Final accumulator.
     def merge_batch(
-      states : Array(Columnar::ColumnArray),
+      states : Array(Arrow::ColumnArray),
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
@@ -120,8 +120,8 @@ module Querious
 
     # Updates groups for a two-argument aggregate (e.g., `CORR(y, x)`, `COVAR_POP(y, x)`).
     def update_batch_pair(
-      left : Columnar::ColumnArray,
-      right : Columnar::ColumnArray,
+      left : Arrow::ColumnArray,
+      right : Arrow::ColumnArray,
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
@@ -130,8 +130,8 @@ module Querious
     end
 
     def update_batch_pair_indexed(
-      left : Columnar::ColumnArray,
-      right : Columnar::ColumnArray,
+      left : Arrow::ColumnArray,
+      right : Arrow::ColumnArray,
       row_indices : Pointer(Int32),
       group_ids : Pointer(Int32),
       count : Int32,
@@ -147,13 +147,13 @@ module Querious
   # Helper for growing an off-GC state buffer of element type `T`.
   private module StateBufferHelper
     def self.grow_buffer(
-      buf : Columnar::AlignedBuffer?,
+      buf : Arrow::AlignedBuffer?,
       current_cap : Int32,
       needed : Int32,
       type : T.class,
-      pool : Columnar::MemoryPool,
+      pool : Arrow::MemoryPool,
       zero : Bool = true,
-    ) : {Columnar::AlignedBuffer, Int32} forall T
+    ) : {Arrow::AlignedBuffer, Int32} forall T
       if buf && needed <= current_cap
         return {buf, current_cap}
       end
@@ -161,10 +161,10 @@ module Querious
       new_cap = current_cap == 0 ? 64 : current_cap * 2
       new_cap = needed if new_cap < needed
 
-      new_buf = Columnar::AlignedBuffer.allocate(new_cap * sizeof(T), pool: pool, zero: zero)
+      new_buf = Arrow::AlignedBuffer.allocate(new_cap * sizeof(T), pool: pool, zero: zero)
       if old = buf
         if current_cap > 0
-          Columnar::AlignedLibC.memcpy(
+          Arrow::AlignedLibC.memcpy(
             new_buf.data_ptr.as(Void*),
             old.data_ptr.as(Void*),
             (current_cap * sizeof(T)).to_u64
@@ -178,20 +178,20 @@ module Querious
 
   # Vectorized `COUNT(*)` and `COUNT(col)` accumulator -> `Int64` (non-null).
   class CountGroupsAccumulator < GroupsAccumulator
-    @pool : Columnar::MemoryPool
+    @pool : Arrow::MemoryPool
     @count_all : Bool
-    @counts : Columnar::AlignedBuffer? = nil
+    @counts : Arrow::AlignedBuffer? = nil
     @cap : Int32 = 0
 
-    def initialize(@count_all : Bool, @pool : Columnar::MemoryPool = Columnar::MemoryPool.default)
+    def initialize(@count_all : Bool, @pool : Arrow::MemoryPool = Arrow::MemoryPool.default)
     end
 
-    def output_type : Columnar::DataType
-      Columnar::DataType.int64
+    def output_type : Arrow::DataType
+      Arrow::DataType.int64
     end
 
     def update_batch(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
@@ -206,7 +206,7 @@ module Querious
           c_ptr[group_ids[i]] &+= 1_i64
           i += 1
         end
-      elsif values.is_a?(Columnar::DictionaryArray) && values.values.null_count > 0
+      elsif values.is_a?(Arrow::DictionaryArray) && values.values.null_count > 0
         dict_valid = values.validity
         vals_valid = values.values.validity.not_nil!
         keys_ptr = values.keys.values_ptr
@@ -234,7 +234,7 @@ module Querious
     end
 
     def update_batch_indexed(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       row_indices : Pointer(Int32),
       group_ids : Pointer(Int32),
       count : Int32,
@@ -250,7 +250,7 @@ module Querious
           c_ptr[group_ids[k]] &+= 1_i64
           k += 1
         end
-      elsif values.is_a?(Columnar::DictionaryArray) && values.values.null_count > 0
+      elsif values.is_a?(Arrow::DictionaryArray) && values.values.null_count > 0
         dict_valid = values.validity
         vals_valid = values.values.validity.not_nil!
         keys_ptr = values.keys.values_ptr
@@ -278,23 +278,23 @@ module Querious
       end
     end
 
-    def evaluate(total_groups : Int32, pool : Columnar::MemoryPool) : Columnar::ColumnArray
-      out_buf = Columnar::AlignedBuffer.allocate(total_groups * sizeof(Int64), pool: pool, zero: true)
+    def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
+      out_buf = Arrow::AlignedBuffer.allocate(total_groups * sizeof(Int64), pool: pool, zero: true)
       if total_groups > 0 && (src = @counts)
-        Columnar::AlignedLibC.memcpy(out_buf.data_ptr.as(Void*), src.data_ptr.as(Void*), (total_groups * sizeof(Int64)).to_u64)
+        Arrow::AlignedLibC.memcpy(out_buf.data_ptr.as(Void*), src.data_ptr.as(Void*), (total_groups * sizeof(Int64)).to_u64)
       end
-      Columnar::Int64Array.new(out_buf, total_groups, nil)
+      Arrow::Int64Array.new(out_buf, total_groups, nil)
     end
 
     # Merging partial counts sums the partial `Int64` counts per group.
     def merge_batch(
-      states : Array(Columnar::ColumnArray),
+      states : Array(Arrow::ColumnArray),
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
     ) : Nil
       return if row_count == 0
-      arr = states[0].as(Columnar::Int64Array)
+      arr = states[0].as(Arrow::Int64Array)
       ensure_capacity(total_groups)
       c_ptr = @counts.not_nil!.as_ptr(Int64)
       v_ptr = arr.values_ptr
@@ -319,26 +319,26 @@ module Querious
   # Vectorized `SUM(col)` accumulator over primitive numeric types (`Int64`, `Float64`, `Int32`, `Float32`).
   # Sums integers in `Int64` and floats in `Float64` to avoid overflow/precision loss.
   class SumGroupsAccumulator(Src, Acc) < GroupsAccumulator
-    @pool : Columnar::MemoryPool
-    @sums : Columnar::AlignedBuffer? = nil
-    @seen : Columnar::AlignedBuffer? = nil # UInt8[cap] (1 if group saw >= 1 non-null)
+    @pool : Arrow::MemoryPool
+    @sums : Arrow::AlignedBuffer? = nil
+    @seen : Arrow::AlignedBuffer? = nil # UInt8[cap] (1 if group saw >= 1 non-null)
     @cap : Int32 = 0
 
-    def initialize(@pool : Columnar::MemoryPool = Columnar::MemoryPool.default)
+    def initialize(@pool : Arrow::MemoryPool = Arrow::MemoryPool.default)
     end
 
-    def output_type : Columnar::DataType
-      Columnar::PrimitiveArray(Acc).default_data_type
+    def output_type : Arrow::DataType
+      Arrow::PrimitiveArray(Acc).default_data_type
     end
 
     def update_batch(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
     ) : Nil
       return if row_count == 0
-      arr = values.not_nil!.as(Columnar::PrimitiveArray(Src))
+      arr = values.not_nil!.as(Arrow::PrimitiveArray(Src))
       ensure_capacity(total_groups)
       s_ptr = @sums.not_nil!.as_ptr(Acc)
       seen_ptr = @seen.not_nil!.data_ptr
@@ -386,14 +386,14 @@ module Querious
     end
 
     def update_batch_indexed(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       row_indices : Pointer(Int32),
       group_ids : Pointer(Int32),
       count : Int32,
       total_groups : Int32,
     ) : Nil
       return if count == 0
-      arr = values.not_nil!.as(Columnar::PrimitiveArray(Src))
+      arr = values.not_nil!.as(Arrow::PrimitiveArray(Src))
       ensure_capacity(total_groups)
       s_ptr = @sums.not_nil!.as_ptr(Acc)
       seen_ptr = @seen.not_nil!.data_ptr
@@ -422,28 +422,28 @@ module Querious
       end
     end
 
-    def evaluate(total_groups : Int32, pool : Columnar::MemoryPool) : Columnar::ColumnArray
-      out_buf = Columnar::AlignedBuffer.allocate(total_groups * sizeof(Acc), pool: pool, zero: true)
-      vb = Columnar::ValidityBitmapBuilder.new(total_groups, pool: pool)
+    def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
+      out_buf = Arrow::AlignedBuffer.allocate(total_groups * sizeof(Acc), pool: pool, zero: true)
+      vb = Arrow::ValidityBitmapBuilder.new(total_groups, pool: pool)
       if total_groups > 0 && (src = @sums) && (seen = @seen)
-        Columnar::AlignedLibC.memcpy(out_buf.data_ptr.as(Void*), src.data_ptr.as(Void*), (total_groups * sizeof(Acc)).to_u64)
+        Arrow::AlignedLibC.memcpy(out_buf.data_ptr.as(Void*), src.data_ptr.as(Void*), (total_groups * sizeof(Acc)).to_u64)
         seen_ptr = seen.data_ptr
         total_groups.times { |g| vb.append(seen_ptr[g] != 0_u8) }
       else
         total_groups.times { vb.append(false) }
       end
-      Columnar::PrimitiveArray(Acc).new(out_buf, total_groups, vb.finish)
+      Arrow::PrimitiveArray(Acc).new(out_buf, total_groups, vb.finish)
     end
 
     # Merging partial sums reads already-widened `Acc` partial sums.
     def merge_batch(
-      states : Array(Columnar::ColumnArray),
+      states : Array(Arrow::ColumnArray),
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
     ) : Nil
       return if row_count == 0
-      arr = states[0].as(Columnar::PrimitiveArray(Acc))
+      arr = states[0].as(Arrow::PrimitiveArray(Acc))
       ensure_capacity(total_groups)
       s_ptr = @sums.not_nil!.as_ptr(Acc)
       seen_ptr = @seen.not_nil!.data_ptr
@@ -496,31 +496,31 @@ module Querious
     end
 
     @mode : Mode
-    @data_type : Columnar::DataType
-    @pool : Columnar::MemoryPool
-    @vals : Columnar::AlignedBuffer? = nil
-    @seen : Columnar::AlignedBuffer? = nil
+    @data_type : Arrow::DataType
+    @pool : Arrow::MemoryPool
+    @vals : Arrow::AlignedBuffer? = nil
+    @seen : Arrow::AlignedBuffer? = nil
     @cap : Int32 = 0
 
     def initialize(
       @mode : Mode,
-      @data_type : Columnar::DataType = Columnar::PrimitiveArray(T).default_data_type,
-      @pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+      @data_type : Arrow::DataType = Arrow::PrimitiveArray(T).default_data_type,
+      @pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
     )
     end
 
-    def output_type : Columnar::DataType
+    def output_type : Arrow::DataType
       @data_type
     end
 
     def update_batch(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
     ) : Nil
       return if row_count == 0
-      arr = values.not_nil!.as(Columnar::PrimitiveArray(T))
+      arr = values.not_nil!.as(Arrow::PrimitiveArray(T))
       ensure_capacity(total_groups)
       out_ptr = @vals.not_nil!.as_ptr(T)
       seen_ptr = @seen.not_nil!.data_ptr
@@ -586,14 +586,14 @@ module Querious
     end
 
     def update_batch_indexed(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       row_indices : Pointer(Int32),
       group_ids : Pointer(Int32),
       count : Int32,
       total_groups : Int32,
     ) : Nil
       return if count == 0
-      arr = values.not_nil!.as(Columnar::PrimitiveArray(T))
+      arr = values.not_nil!.as(Arrow::PrimitiveArray(T))
       ensure_capacity(total_groups)
       out_ptr = @vals.not_nil!.as_ptr(T)
       seen_ptr = @seen.not_nil!.data_ptr
@@ -610,17 +610,17 @@ module Querious
       end
     end
 
-    def evaluate(total_groups : Int32, pool : Columnar::MemoryPool) : Columnar::ColumnArray
-      out_buf = Columnar::AlignedBuffer.allocate(total_groups * sizeof(T), pool: pool, zero: true)
-      vb = Columnar::ValidityBitmapBuilder.new(total_groups, pool: pool)
+    def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
+      out_buf = Arrow::AlignedBuffer.allocate(total_groups * sizeof(T), pool: pool, zero: true)
+      vb = Arrow::ValidityBitmapBuilder.new(total_groups, pool: pool)
       if total_groups > 0 && (src = @vals) && (seen = @seen)
-        Columnar::AlignedLibC.memcpy(out_buf.data_ptr.as(Void*), src.data_ptr.as(Void*), (total_groups * sizeof(T)).to_u64)
+        Arrow::AlignedLibC.memcpy(out_buf.data_ptr.as(Void*), src.data_ptr.as(Void*), (total_groups * sizeof(T)).to_u64)
         seen_ptr = seen.data_ptr
         total_groups.times { |g| vb.append(seen_ptr[g] != 0_u8) }
       else
         total_groups.times { vb.append(false) }
       end
-      Columnar::PrimitiveArray(T).new(out_buf, total_groups, vb.finish, @data_type)
+      Arrow::PrimitiveArray(T).new(out_buf, total_groups, vb.finish, @data_type)
     end
 
     def release : Nil
@@ -656,26 +656,26 @@ module Querious
 
   # Vectorized `AVG(col)` accumulator -> `Float64` (`NULL` when count == 0).
   class AvgGroupsAccumulator(Src) < GroupsAccumulator
-    @pool : Columnar::MemoryPool
-    @sums : Columnar::AlignedBuffer? = nil
-    @counts : Columnar::AlignedBuffer? = nil
+    @pool : Arrow::MemoryPool
+    @sums : Arrow::AlignedBuffer? = nil
+    @counts : Arrow::AlignedBuffer? = nil
     @cap : Int32 = 0
 
-    def initialize(@pool : Columnar::MemoryPool = Columnar::MemoryPool.default)
+    def initialize(@pool : Arrow::MemoryPool = Arrow::MemoryPool.default)
     end
 
-    def output_type : Columnar::DataType
-      Columnar::DataType.float64
+    def output_type : Arrow::DataType
+      Arrow::DataType.float64
     end
 
     def update_batch(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
     ) : Nil
       return if row_count == 0
-      arr = values.not_nil!.as(Columnar::PrimitiveArray(Src))
+      arr = values.not_nil!.as(Arrow::PrimitiveArray(Src))
       ensure_capacity(total_groups)
       s_ptr = @sums.not_nil!.as_ptr(Float64)
       c_ptr = @counts.not_nil!.as_ptr(Int64)
@@ -704,14 +704,14 @@ module Querious
     end
 
     def update_batch_indexed(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       row_indices : Pointer(Int32),
       group_ids : Pointer(Int32),
       count : Int32,
       total_groups : Int32,
     ) : Nil
       return if count == 0
-      arr = values.not_nil!.as(Columnar::PrimitiveArray(Src))
+      arr = values.not_nil!.as(Arrow::PrimitiveArray(Src))
       ensure_capacity(total_groups)
       s_ptr = @sums.not_nil!.as_ptr(Float64)
       c_ptr = @counts.not_nil!.as_ptr(Int64)
@@ -730,10 +730,10 @@ module Querious
       end
     end
 
-    def evaluate(total_groups : Int32, pool : Columnar::MemoryPool) : Columnar::ColumnArray
-      out_buf = Columnar::AlignedBuffer.allocate(total_groups * sizeof(Float64), pool: pool, zero: true)
+    def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
+      out_buf = Arrow::AlignedBuffer.allocate(total_groups * sizeof(Float64), pool: pool, zero: true)
       out_ptr = out_buf.as_ptr(Float64)
-      vb = Columnar::ValidityBitmapBuilder.new(total_groups, pool: pool)
+      vb = Arrow::ValidityBitmapBuilder.new(total_groups, pool: pool)
 
       if total_groups > 0 && (s = @sums) && (c = @counts)
         s_ptr = s.as_ptr(Float64)
@@ -751,36 +751,36 @@ module Querious
         total_groups.times { vb.append(false) }
       end
 
-      Columnar::Float64Array.new(out_buf, total_groups, vb.finish)
+      Arrow::Float64Array.new(out_buf, total_groups, vb.finish)
     end
 
     # Emits two intermediate state columns: `[partial_sums : Float64, partial_counts : Int64]`.
-    def state(total_groups : Int32, pool : Columnar::MemoryPool) : Array(Columnar::ColumnArray)
-      sum_buf = Columnar::AlignedBuffer.allocate(total_groups * sizeof(Float64), pool: pool, zero: true)
-      cnt_buf = Columnar::AlignedBuffer.allocate(total_groups * sizeof(Int64), pool: pool, zero: true)
+    def state(total_groups : Int32, pool : Arrow::MemoryPool) : Array(Arrow::ColumnArray)
+      sum_buf = Arrow::AlignedBuffer.allocate(total_groups * sizeof(Float64), pool: pool, zero: true)
+      cnt_buf = Arrow::AlignedBuffer.allocate(total_groups * sizeof(Int64), pool: pool, zero: true)
       if total_groups > 0
         if s = @sums
-          Columnar::AlignedLibC.memcpy(sum_buf.data_ptr.as(Void*), s.data_ptr.as(Void*), (total_groups * sizeof(Float64)).to_u64)
+          Arrow::AlignedLibC.memcpy(sum_buf.data_ptr.as(Void*), s.data_ptr.as(Void*), (total_groups * sizeof(Float64)).to_u64)
         end
         if c = @counts
-          Columnar::AlignedLibC.memcpy(cnt_buf.data_ptr.as(Void*), c.data_ptr.as(Void*), (total_groups * sizeof(Int64)).to_u64)
+          Arrow::AlignedLibC.memcpy(cnt_buf.data_ptr.as(Void*), c.data_ptr.as(Void*), (total_groups * sizeof(Int64)).to_u64)
         end
       end
       [
-        Columnar::Float64Array.new(sum_buf, total_groups, nil),
-        Columnar::Int64Array.new(cnt_buf, total_groups, nil),
-      ] of Columnar::ColumnArray
+        Arrow::Float64Array.new(sum_buf, total_groups, nil),
+        Arrow::Int64Array.new(cnt_buf, total_groups, nil),
+      ] of Arrow::ColumnArray
     end
 
     def merge_batch(
-      states : Array(Columnar::ColumnArray),
+      states : Array(Arrow::ColumnArray),
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
     ) : Nil
       return if row_count == 0
-      sums_arr = states[0].as(Columnar::Float64Array)
-      cnts_arr = states[1].as(Columnar::Int64Array)
+      sums_arr = states[0].as(Arrow::Float64Array)
+      cnts_arr = states[1].as(Arrow::Int64Array)
       ensure_capacity(total_groups)
       s_ptr = @sums.not_nil!.as_ptr(Float64)
       c_ptr = @counts.not_nil!.as_ptr(Int64)
@@ -814,24 +814,24 @@ module Querious
   # Vectorized `PERCENTILE(col, q)` / `MEDIAN(col)` accumulator -> `Float64` (`NULL` when empty).
   class PercentileGroupsAccumulator(Src) < GroupsAccumulator
     @quantile : Float64
-    @pool : Columnar::MemoryPool
+    @pool : Arrow::MemoryPool
     @groups = [] of Array(Float64)
 
-    def initialize(@quantile : Float64 = 0.5, @pool : Columnar::MemoryPool = Columnar::MemoryPool.default)
+    def initialize(@quantile : Float64 = 0.5, @pool : Arrow::MemoryPool = Arrow::MemoryPool.default)
     end
 
-    def output_type : Columnar::DataType
-      Columnar::DataType.float64
+    def output_type : Arrow::DataType
+      Arrow::DataType.float64
     end
 
     def update_batch(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
     ) : Nil
       return if row_count == 0
-      arr = values.not_nil!.as(Columnar::PrimitiveArray(Src))
+      arr = values.not_nil!.as(Arrow::PrimitiveArray(Src))
       ensure_groups(total_groups)
       v_ptr = arr.values_ptr
       valid = arr.validity
@@ -847,14 +847,14 @@ module Querious
     end
 
     def update_batch_indexed(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       row_indices : Pointer(Int32),
       group_ids : Pointer(Int32),
       count : Int32,
       total_groups : Int32,
     ) : Nil
       return if count == 0
-      arr = values.not_nil!.as(Columnar::PrimitiveArray(Src))
+      arr = values.not_nil!.as(Arrow::PrimitiveArray(Src))
       ensure_groups(total_groups)
       v_ptr = arr.values_ptr
       valid = arr.validity
@@ -870,10 +870,10 @@ module Querious
       end
     end
 
-    def evaluate(total_groups : Int32, pool : Columnar::MemoryPool) : Columnar::ColumnArray
-      out_buf = Columnar::AlignedBuffer.allocate(total_groups * sizeof(Float64), pool: pool, zero: true)
+    def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
+      out_buf = Arrow::AlignedBuffer.allocate(total_groups * sizeof(Float64), pool: pool, zero: true)
       out_ptr = out_buf.as_ptr(Float64)
-      vb = Columnar::ValidityBitmapBuilder.new(total_groups, pool: pool)
+      vb = Arrow::ValidityBitmapBuilder.new(total_groups, pool: pool)
       q = @quantile.clamp(0.0, 1.0)
 
       total_groups.times do |g|
@@ -896,12 +896,12 @@ module Querious
         end
       end
 
-      Columnar::Float64Array.new(out_buf, total_groups, vb.finish)
+      Arrow::Float64Array.new(out_buf, total_groups, vb.finish)
     end
 
     # Serializes exact samples per group as binary Float64 slices for Partial -> Final merge.
-    def state(total_groups : Int32, pool : Columnar::MemoryPool) : Array(Columnar::ColumnArray)
-      builder = Columnar::Utf8ViewArrayBuilder.new(total_groups, pool: pool)
+    def state(total_groups : Int32, pool : Arrow::MemoryPool) : Array(Arrow::ColumnArray)
+      builder = Arrow::Utf8ViewArrayBuilder.new(total_groups, pool: pool)
       begin
         total_groups.times do |g|
           vals = g < @groups.size ? @groups[g] : nil
@@ -913,7 +913,7 @@ module Querious
             builder.append_null
           end
         end
-        [builder.finish] of Columnar::ColumnArray
+        [builder.finish] of Arrow::ColumnArray
       rescue ex
         builder.release
         raise ex
@@ -921,13 +921,13 @@ module Querious
     end
 
     def merge_batch(
-      states : Array(Columnar::ColumnArray),
+      states : Array(Arrow::ColumnArray),
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
     ) : Nil
       return if row_count == 0
-      arr = states[0].as(Columnar::Utf8ViewArray)
+      arr = states[0].as(Arrow::Utf8ViewArray)
       ensure_groups(total_groups)
       row_count.times do |i|
         next if arr.null?(i)
@@ -954,28 +954,28 @@ module Querious
   class ApproxPercentileGroupsAccumulator(Src) < GroupsAccumulator
     @quantile : Float64
     @compression : Float64
-    @pool : Columnar::MemoryPool
+    @pool : Arrow::MemoryPool
     @digests = [] of TDigest
 
     def initialize(
       @quantile : Float64 = 0.5,
-      @pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+      @pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
       @compression : Float64 = 100.0,
     )
     end
 
-    def output_type : Columnar::DataType
-      Columnar::DataType.float64
+    def output_type : Arrow::DataType
+      Arrow::DataType.float64
     end
 
     def update_batch(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
     ) : Nil
       return if row_count == 0
-      arr = values.not_nil!.as(Columnar::PrimitiveArray(Src))
+      arr = values.not_nil!.as(Arrow::PrimitiveArray(Src))
       ensure_groups(total_groups)
       v_ptr = arr.values_ptr
       valid = arr.validity
@@ -991,14 +991,14 @@ module Querious
     end
 
     def update_batch_indexed(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       row_indices : Pointer(Int32),
       group_ids : Pointer(Int32),
       count : Int32,
       total_groups : Int32,
     ) : Nil
       return if count == 0
-      arr = values.not_nil!.as(Columnar::PrimitiveArray(Src))
+      arr = values.not_nil!.as(Arrow::PrimitiveArray(Src))
       ensure_groups(total_groups)
       v_ptr = arr.values_ptr
       valid = arr.validity
@@ -1014,10 +1014,10 @@ module Querious
       end
     end
 
-    def evaluate(total_groups : Int32, pool : Columnar::MemoryPool) : Columnar::ColumnArray
-      out_buf = Columnar::AlignedBuffer.allocate(total_groups * sizeof(Float64), pool: pool, zero: true)
+    def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
+      out_buf = Arrow::AlignedBuffer.allocate(total_groups * sizeof(Float64), pool: pool, zero: true)
       out_ptr = out_buf.as_ptr(Float64)
-      vb = Columnar::ValidityBitmapBuilder.new(total_groups, pool: pool)
+      vb = Arrow::ValidityBitmapBuilder.new(total_groups, pool: pool)
       q = @quantile.clamp(0.0, 1.0)
 
       total_groups.times do |g|
@@ -1030,11 +1030,11 @@ module Querious
         end
       end
 
-      Columnar::Float64Array.new(out_buf, total_groups, vb.finish)
+      Arrow::Float64Array.new(out_buf, total_groups, vb.finish)
     end
 
-    def state(total_groups : Int32, pool : Columnar::MemoryPool) : Array(Columnar::ColumnArray)
-      builder = Columnar::Utf8ViewArrayBuilder.new(total_groups, pool: pool)
+    def state(total_groups : Int32, pool : Arrow::MemoryPool) : Array(Arrow::ColumnArray)
+      builder = Arrow::Utf8ViewArrayBuilder.new(total_groups, pool: pool)
       begin
         total_groups.times do |g|
           td = g < @digests.size ? @digests[g] : nil
@@ -1044,7 +1044,7 @@ module Querious
             builder.append_null
           end
         end
-        [builder.finish] of Columnar::ColumnArray
+        [builder.finish] of Arrow::ColumnArray
       rescue ex
         builder.release
         raise ex
@@ -1052,13 +1052,13 @@ module Querious
     end
 
     def merge_batch(
-      states : Array(Columnar::ColumnArray),
+      states : Array(Arrow::ColumnArray),
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
     ) : Nil
       return if row_count == 0
-      arr = states[0].as(Columnar::Utf8ViewArray)
+      arr = states[0].as(Arrow::Utf8ViewArray)
       ensure_groups(total_groups)
       row_count.times do |i|
         next if arr.null?(i)
@@ -1080,18 +1080,18 @@ module Querious
 
   # Constant-memory mergeable `APPROX_COUNT_DISTINCT(col)` accumulator backed by `HyperLogLog`.
   class ApproxCountDistinctGroupsAccumulator < GroupsAccumulator
-    @pool : Columnar::MemoryPool
+    @pool : Arrow::MemoryPool
     @sketches = [] of HyperLogLog
 
-    def initialize(@pool : Columnar::MemoryPool = Columnar::MemoryPool.default)
+    def initialize(@pool : Arrow::MemoryPool = Arrow::MemoryPool.default)
     end
 
-    def output_type : Columnar::DataType
-      Columnar::DataType.int64
+    def output_type : Arrow::DataType
+      Arrow::DataType.int64
     end
 
     def update_batch(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
@@ -1109,7 +1109,7 @@ module Querious
     end
 
     def update_batch_indexed(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       row_indices : Pointer(Int32),
       group_ids : Pointer(Int32),
       count : Int32,
@@ -1128,17 +1128,17 @@ module Querious
       end
     end
 
-    def evaluate(total_groups : Int32, pool : Columnar::MemoryPool) : Columnar::ColumnArray
-      out_buf = Columnar::AlignedBuffer.allocate(total_groups * sizeof(Int64), pool: pool, zero: true)
+    def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
+      out_buf = Arrow::AlignedBuffer.allocate(total_groups * sizeof(Int64), pool: pool, zero: true)
       out_ptr = out_buf.as_ptr(Int64)
       total_groups.times do |g|
         out_ptr[g] = g < @sketches.size ? @sketches[g].estimate.round.to_i64 : 0_i64
       end
-      Columnar::Int64Array.new(out_buf, total_groups, nil)
+      Arrow::Int64Array.new(out_buf, total_groups, nil)
     end
 
-    def state(total_groups : Int32, pool : Columnar::MemoryPool) : Array(Columnar::ColumnArray)
-      builder = Columnar::Utf8ViewArrayBuilder.new(total_groups, pool: pool)
+    def state(total_groups : Int32, pool : Arrow::MemoryPool) : Array(Arrow::ColumnArray)
+      builder = Arrow::Utf8ViewArrayBuilder.new(total_groups, pool: pool)
       begin
         total_groups.times do |g|
           if g < @sketches.size
@@ -1147,7 +1147,7 @@ module Querious
             builder.append_null
           end
         end
-        [builder.finish] of Columnar::ColumnArray
+        [builder.finish] of Arrow::ColumnArray
       rescue ex
         builder.release
         raise ex
@@ -1155,13 +1155,13 @@ module Querious
     end
 
     def merge_batch(
-      states : Array(Columnar::ColumnArray),
+      states : Array(Arrow::ColumnArray),
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
     ) : Nil
       return if row_count == 0
-      arr = states[0].as(Columnar::Utf8ViewArray)
+      arr = states[0].as(Arrow::Utf8ViewArray)
       ensure_groups(total_groups)
       row_count.times do |i|
         next if arr.null?(i)
@@ -1180,20 +1180,20 @@ module Querious
     end
 
     @[AlwaysInline]
-    private def add_cell(hll : HyperLogLog, arr : Columnar::ColumnArray, row : Int32) : Nil
+    private def add_cell(hll : HyperLogLog, arr : Arrow::ColumnArray, row : Int32) : Nil
       case arr
-      when Columnar::Utf8ViewArray then hll.add(arr.raw_bytes(row))
-      when Columnar::Int64Array    then hll.add(arr.raw_value(row))
-      when Columnar::Int32Array    then hll.add(arr.raw_value(row).to_i64)
-      when Columnar::Int16Array    then hll.add(arr.raw_value(row).to_i64)
-      when Columnar::Int8Array     then hll.add(arr.raw_value(row).to_i64)
-      when Columnar::UInt64Array   then hll.add(arr.raw_value(row))
-      when Columnar::UInt32Array   then hll.add(arr.raw_value(row).to_u64)
-      when Columnar::UInt16Array   then hll.add(arr.raw_value(row).to_u64)
-      when Columnar::UInt8Array    then hll.add(arr.raw_value(row).to_u64)
-      when Columnar::Float64Array  then hll.add(arr.raw_value(row))
-      when Columnar::Float32Array  then hll.add(arr.raw_value(row).to_f64)
-      when Columnar::BooleanArray  then hll.add(arr.raw_value(row))
+      when Arrow::Utf8ViewArray then hll.add(arr.raw_bytes(row))
+      when Arrow::Int64Array    then hll.add(arr.raw_value(row))
+      when Arrow::Int32Array    then hll.add(arr.raw_value(row).to_i64)
+      when Arrow::Int16Array    then hll.add(arr.raw_value(row).to_i64)
+      when Arrow::Int8Array     then hll.add(arr.raw_value(row).to_i64)
+      when Arrow::UInt64Array   then hll.add(arr.raw_value(row))
+      when Arrow::UInt32Array   then hll.add(arr.raw_value(row).to_u64)
+      when Arrow::UInt16Array   then hll.add(arr.raw_value(row).to_u64)
+      when Arrow::UInt8Array    then hll.add(arr.raw_value(row).to_u64)
+      when Arrow::Float64Array  then hll.add(arr.raw_value(row))
+      when Arrow::Float32Array  then hll.add(arr.raw_value(row).to_f64)
+      when Arrow::BooleanArray  then hll.add(arr.raw_value(row))
       else
         raise UnsupportedError.new("APPROX_COUNT_DISTINCT not supported for #{arr.data_type}")
       end
@@ -1215,14 +1215,14 @@ module Querious
     FIB_MULT   = 11400714819323198485_u64
     GROUP_SALT =  5871781006564002453_u64
 
-    @pool : Columnar::MemoryPool
+    @pool : Arrow::MemoryPool
     @mode : UInt8 = MODE_UNINIT
     @sets = [] of Set(String)
 
     # Off-GC primitive distinct table state (mode == MODE_PRIM)
-    @prim_keys : Columnar::AlignedBuffer? = nil   # UInt64[@table_cap]
-    @prim_gids : Columnar::AlignedBuffer? = nil   # Int32[@table_cap], -1 = empty
-    @prim_counts : Columnar::AlignedBuffer? = nil # Int64[@group_cap]
+    @prim_keys : Arrow::AlignedBuffer? = nil   # UInt64[@table_cap]
+    @prim_gids : Arrow::AlignedBuffer? = nil   # Int32[@table_cap], -1 = empty
+    @prim_counts : Arrow::AlignedBuffer? = nil # Int64[@group_cap]
     @table_cap : Int32 = 0
     @table_shift : Int32 = 56
     @table_mask : Int32 = 0
@@ -1230,15 +1230,15 @@ module Querious
     @entry_count : Int32 = 0
     @group_cap : Int32 = 0
 
-    def initialize(@pool : Columnar::MemoryPool = Columnar::MemoryPool.default)
+    def initialize(@pool : Arrow::MemoryPool = Arrow::MemoryPool.default)
     end
 
-    def output_type : Columnar::DataType
-      Columnar::DataType.int64
+    def output_type : Arrow::DataType
+      Arrow::DataType.int64
     end
 
     def update_batch(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
@@ -1262,7 +1262,7 @@ module Querious
     end
 
     def update_batch_indexed(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       row_indices : Pointer(Int32),
       group_ids : Pointer(Int32),
       count : Int32,
@@ -1287,13 +1287,13 @@ module Querious
       end
     end
 
-    def evaluate(total_groups : Int32, pool : Columnar::MemoryPool) : Columnar::ColumnArray
-      out_buf = Columnar::AlignedBuffer.allocate(total_groups.to_i64 * sizeof(Int64), pool: pool, zero: true)
+    def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
+      out_buf = Arrow::AlignedBuffer.allocate(total_groups.to_i64 * sizeof(Int64), pool: pool, zero: true)
       if @mode == MODE_PRIM
         if total_groups > 0 && (counts = @prim_counts)
           copy_n = Math.min(total_groups, @group_cap)
           if copy_n > 0
-            Columnar::AlignedLibC.memcpy(out_buf.data_ptr.as(Void*), counts.data_ptr.as(Void*), (copy_n.to_i64 * sizeof(Int64)).to_u64)
+            Arrow::AlignedLibC.memcpy(out_buf.data_ptr.as(Void*), counts.data_ptr.as(Void*), (copy_n.to_i64 * sizeof(Int64)).to_u64)
           end
         end
       elsif @mode == MODE_STRING
@@ -1302,11 +1302,11 @@ module Querious
           out_ptr[g] = g < @sets.size ? @sets[g].size.to_i64 : 0_i64
         end
       end
-      Columnar::Int64Array.new(out_buf, total_groups, nil)
+      Arrow::Int64Array.new(out_buf, total_groups, nil)
     end
 
-    def state(total_groups : Int32, pool : Columnar::MemoryPool) : Array(Columnar::ColumnArray)
-      builder = Columnar::Utf8ViewArrayBuilder.new(total_groups, pool: pool)
+    def state(total_groups : Int32, pool : Arrow::MemoryPool) : Array(Arrow::ColumnArray)
+      builder = Arrow::Utf8ViewArrayBuilder.new(total_groups, pool: pool)
       begin
         if @mode == MODE_PRIM && @entry_count > 0
           counts_ptr = @prim_counts.not_nil!.as_ptr(Int64)
@@ -1320,7 +1320,7 @@ module Querious
           end
           offsets[total_groups] = running
 
-          packed_buf = Columnar::AlignedBuffer.allocate(running.to_i64 * sizeof(UInt64), pool: @pool, zero: false)
+          packed_buf = Arrow::AlignedBuffer.allocate(running.to_i64 * sizeof(UInt64), pool: @pool, zero: false)
           begin
             packed = packed_buf.as_ptr(UInt64)
             write_pos = offsets.dup
@@ -1347,7 +1347,7 @@ module Querious
                   dst[0] = TAG_PRIM
                   cnt_u32 = cnt.to_u32
                   Intrinsics.memcpy((dst + 1).as(Void*), pointerof(cnt_u32).as(Void*), 4_u64, false)
-                  Columnar::AlignedLibC.memcpy((dst + 5).as(Void*), (packed + lo).as(Void*), (cnt.to_i64 * 8).to_u64)
+                  Arrow::AlignedLibC.memcpy((dst + 5).as(Void*), (packed + lo).as(Void*), (cnt.to_i64 * 8).to_u64)
                 end
               else
                 builder.append_null
@@ -1373,7 +1373,7 @@ module Querious
             end
           end
         end
-        [builder.finish] of Columnar::ColumnArray
+        [builder.finish] of Arrow::ColumnArray
       rescue ex
         builder.release
         raise ex
@@ -1381,13 +1381,13 @@ module Querious
     end
 
     def merge_batch(
-      states : Array(Columnar::ColumnArray),
+      states : Array(Arrow::ColumnArray),
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
     ) : Nil
       return if row_count == 0
-      arr = states[0].as(Columnar::Utf8ViewArray)
+      arr = states[0].as(Arrow::Utf8ViewArray)
       row_count.times do |i|
         next if arr.null?(i)
         raw = arr.raw_bytes(i)
@@ -1442,12 +1442,12 @@ module Querious
       @mode = MODE_PRIM
       if @table_cap == 0
         init_cap = 256
-        kb : Columnar::AlignedBuffer? = nil
-        gb : Columnar::AlignedBuffer? = nil
+        kb : Arrow::AlignedBuffer? = nil
+        gb : Arrow::AlignedBuffer? = nil
         begin
-          kb = Columnar::AlignedBuffer.allocate(init_cap.to_i64 * sizeof(UInt64), pool: @pool, zero: false)
-          gb = Columnar::AlignedBuffer.allocate(init_cap.to_i64 * sizeof(Int32), pool: @pool, zero: false)
-          Columnar::AlignedLibC.memset(gb.data_ptr.as(Void*), 0xFF, (init_cap.to_i64 * sizeof(Int32)).to_u64)
+          kb = Arrow::AlignedBuffer.allocate(init_cap.to_i64 * sizeof(UInt64), pool: @pool, zero: false)
+          gb = Arrow::AlignedBuffer.allocate(init_cap.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+          Arrow::AlignedLibC.memset(gb.data_ptr.as(Void*), 0xFF, (init_cap.to_i64 * sizeof(Int32)).to_u64)
         rescue ex
           kb.try(&.release)
           gb.try(&.release)
@@ -1472,12 +1472,12 @@ module Querious
       new_shift = @table_shift - 1
       new_mask = new_cap - 1
 
-      new_keys : Columnar::AlignedBuffer? = nil
-      new_gids : Columnar::AlignedBuffer? = nil
+      new_keys : Arrow::AlignedBuffer? = nil
+      new_gids : Arrow::AlignedBuffer? = nil
       begin
-        new_keys = Columnar::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(UInt64), pool: @pool, zero: false)
-        new_gids = Columnar::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Int32), pool: @pool, zero: false)
-        Columnar::AlignedLibC.memset(new_gids.data_ptr.as(Void*), 0xFF, (new_cap.to_i64 * sizeof(Int32)).to_u64)
+        new_keys = Arrow::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(UInt64), pool: @pool, zero: false)
+        new_gids = Arrow::AlignedBuffer.allocate(new_cap.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+        Arrow::AlignedLibC.memset(new_gids.data_ptr.as(Void*), 0xFF, (new_cap.to_i64 * sizeof(Int32)).to_u64)
       rescue ex
         new_keys.try(&.release)
         new_gids.try(&.release)
@@ -1537,33 +1537,33 @@ module Querious
     end
 
     private def update_batch_prim?(
-      arr : Columnar::ColumnArray,
+      arr : Arrow::ColumnArray,
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
     ) : Bool
       case arr
-      when Columnar::Int64Array
+      when Arrow::Int64Array
         update_prim_loop(arr, group_ids, row_count, total_groups) { |v| v.to_u64! }
-      when Columnar::UInt64Array
+      when Arrow::UInt64Array
         update_prim_loop(arr, group_ids, row_count, total_groups) { |v| v }
-      when Columnar::Int32Array
+      when Arrow::Int32Array
         update_prim_loop(arr, group_ids, row_count, total_groups) { |v| v.to_i64.to_u64! }
-      when Columnar::UInt32Array
+      when Arrow::UInt32Array
         update_prim_loop(arr, group_ids, row_count, total_groups) { |v| v.to_u64 }
-      when Columnar::Int16Array
+      when Arrow::Int16Array
         update_prim_loop(arr, group_ids, row_count, total_groups) { |v| v.to_i64.to_u64! }
-      when Columnar::UInt16Array
+      when Arrow::UInt16Array
         update_prim_loop(arr, group_ids, row_count, total_groups) { |v| v.to_u64 }
-      when Columnar::Int8Array
+      when Arrow::Int8Array
         update_prim_loop(arr, group_ids, row_count, total_groups) { |v| v.to_i64.to_u64! }
-      when Columnar::UInt8Array
+      when Arrow::UInt8Array
         update_prim_loop(arr, group_ids, row_count, total_groups) { |v| v.to_u64 }
-      when Columnar::Float64Array
-        update_prim_loop(arr, group_ids, row_count, total_groups) { |v| Columnar::RowEncoder.canonical_f64_bits(v) }
-      when Columnar::Float32Array
-        update_prim_loop(arr, group_ids, row_count, total_groups) { |v| Columnar::RowEncoder.canonical_f32_bits(v).to_u64 }
-      when Columnar::BooleanArray
+      when Arrow::Float64Array
+        update_prim_loop(arr, group_ids, row_count, total_groups) { |v| Arrow::RowEncoder.canonical_f64_bits(v) }
+      when Arrow::Float32Array
+        update_prim_loop(arr, group_ids, row_count, total_groups) { |v| Arrow::RowEncoder.canonical_f32_bits(v).to_u64 }
+      when Arrow::BooleanArray
         ensure_prim_ready(total_groups)
         valid = arr.validity
         has_nulls = !valid.nil? && arr.null_count > 0
@@ -1581,7 +1581,7 @@ module Querious
     end
 
     private def update_prim_loop(
-      arr : Columnar::PrimitiveArray(T),
+      arr : Arrow::PrimitiveArray(T),
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
@@ -1664,34 +1664,34 @@ module Querious
     end
 
     private def update_batch_prim_indexed?(
-      arr : Columnar::ColumnArray,
+      arr : Arrow::ColumnArray,
       row_indices : Pointer(Int32),
       group_ids : Pointer(Int32),
       count : Int32,
       total_groups : Int32,
     ) : Bool
       case arr
-      when Columnar::Int64Array
+      when Arrow::Int64Array
         update_prim_indexed_loop(arr, row_indices, group_ids, count, total_groups) { |v| v.to_u64! }
-      when Columnar::UInt64Array
+      when Arrow::UInt64Array
         update_prim_indexed_loop(arr, row_indices, group_ids, count, total_groups) { |v| v }
-      when Columnar::Int32Array
+      when Arrow::Int32Array
         update_prim_indexed_loop(arr, row_indices, group_ids, count, total_groups) { |v| v.to_i64.to_u64! }
-      when Columnar::UInt32Array
+      when Arrow::UInt32Array
         update_prim_indexed_loop(arr, row_indices, group_ids, count, total_groups) { |v| v.to_u64 }
-      when Columnar::Int16Array
+      when Arrow::Int16Array
         update_prim_indexed_loop(arr, row_indices, group_ids, count, total_groups) { |v| v.to_i64.to_u64! }
-      when Columnar::UInt16Array
+      when Arrow::UInt16Array
         update_prim_indexed_loop(arr, row_indices, group_ids, count, total_groups) { |v| v.to_u64 }
-      when Columnar::Int8Array
+      when Arrow::Int8Array
         update_prim_indexed_loop(arr, row_indices, group_ids, count, total_groups) { |v| v.to_i64.to_u64! }
-      when Columnar::UInt8Array
+      when Arrow::UInt8Array
         update_prim_indexed_loop(arr, row_indices, group_ids, count, total_groups) { |v| v.to_u64 }
-      when Columnar::Float64Array
-        update_prim_indexed_loop(arr, row_indices, group_ids, count, total_groups) { |v| Columnar::RowEncoder.canonical_f64_bits(v) }
-      when Columnar::Float32Array
-        update_prim_indexed_loop(arr, row_indices, group_ids, count, total_groups) { |v| Columnar::RowEncoder.canonical_f32_bits(v).to_u64 }
-      when Columnar::BooleanArray
+      when Arrow::Float64Array
+        update_prim_indexed_loop(arr, row_indices, group_ids, count, total_groups) { |v| Arrow::RowEncoder.canonical_f64_bits(v) }
+      when Arrow::Float32Array
+        update_prim_indexed_loop(arr, row_indices, group_ids, count, total_groups) { |v| Arrow::RowEncoder.canonical_f32_bits(v).to_u64 }
+      when Arrow::BooleanArray
         ensure_prim_ready(total_groups)
         valid = arr.validity
         has_nulls = !valid.nil? && arr.null_count > 0
@@ -1710,7 +1710,7 @@ module Querious
     end
 
     private def update_prim_indexed_loop(
-      arr : Columnar::PrimitiveArray(T),
+      arr : Arrow::PrimitiveArray(T),
       row_indices : Pointer(Int32),
       group_ids : Pointer(Int32),
       count : Int32,
@@ -1737,20 +1737,20 @@ module Querious
       end
     end
 
-    private def encode_key(arr : Columnar::ColumnArray, row : Int32) : String
+    private def encode_key(arr : Arrow::ColumnArray, row : Int32) : String
       case arr
-      when Columnar::Utf8ViewArray then String.new(arr.raw_bytes(row))
-      when Columnar::Int64Array    then arr.raw_value(row).to_s
-      when Columnar::Int32Array    then arr.raw_value(row).to_s
-      when Columnar::Int16Array    then arr.raw_value(row).to_s
-      when Columnar::Int8Array     then arr.raw_value(row).to_s
-      when Columnar::UInt64Array   then arr.raw_value(row).to_s
-      when Columnar::UInt32Array   then arr.raw_value(row).to_s
-      when Columnar::UInt16Array   then arr.raw_value(row).to_s
-      when Columnar::UInt8Array    then arr.raw_value(row).to_s
-      when Columnar::Float64Array  then arr.raw_value(row).to_s
-      when Columnar::Float32Array  then arr.raw_value(row).to_s
-      when Columnar::BooleanArray  then arr.raw_value(row) ? "t" : "f"
+      when Arrow::Utf8ViewArray then String.new(arr.raw_bytes(row))
+      when Arrow::Int64Array    then arr.raw_value(row).to_s
+      when Arrow::Int32Array    then arr.raw_value(row).to_s
+      when Arrow::Int16Array    then arr.raw_value(row).to_s
+      when Arrow::Int8Array     then arr.raw_value(row).to_s
+      when Arrow::UInt64Array   then arr.raw_value(row).to_s
+      when Arrow::UInt32Array   then arr.raw_value(row).to_s
+      when Arrow::UInt16Array   then arr.raw_value(row).to_s
+      when Arrow::UInt8Array    then arr.raw_value(row).to_s
+      when Arrow::Float64Array  then arr.raw_value(row).to_s
+      when Arrow::Float32Array  then arr.raw_value(row).to_s
+      when Arrow::BooleanArray  then arr.raw_value(row) ? "t" : "f"
       else
         raise UnsupportedError.new("COUNT(DISTINCT) not supported for #{arr.data_type}")
       end
@@ -1768,27 +1768,27 @@ module Querious
     end
 
     @mode : Mode
-    @pool : Columnar::MemoryPool
-    @counts : Columnar::AlignedBuffer? = nil
-    @means : Columnar::AlignedBuffer? = nil
-    @m2s : Columnar::AlignedBuffer? = nil
+    @pool : Arrow::MemoryPool
+    @counts : Arrow::AlignedBuffer? = nil
+    @means : Arrow::AlignedBuffer? = nil
+    @m2s : Arrow::AlignedBuffer? = nil
     @cap : Int32 = 0
 
-    def initialize(@mode : Mode, @pool : Columnar::MemoryPool = Columnar::MemoryPool.default)
+    def initialize(@mode : Mode, @pool : Arrow::MemoryPool = Arrow::MemoryPool.default)
     end
 
-    def output_type : Columnar::DataType
-      Columnar::DataType.float64
+    def output_type : Arrow::DataType
+      Arrow::DataType.float64
     end
 
     def update_batch(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
     ) : Nil
       return if row_count == 0
-      arr = values.not_nil!.as(Columnar::PrimitiveArray(Src))
+      arr = values.not_nil!.as(Arrow::PrimitiveArray(Src))
       ensure_capacity(total_groups)
       c_ptr = @counts.not_nil!.as_ptr(Int64)
       m_ptr = @means.not_nil!.as_ptr(Float64)
@@ -1816,14 +1816,14 @@ module Querious
     end
 
     def update_batch_indexed(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       row_indices : Pointer(Int32),
       group_ids : Pointer(Int32),
       count : Int32,
       total_groups : Int32,
     ) : Nil
       return if count == 0
-      arr = values.not_nil!.as(Columnar::PrimitiveArray(Src))
+      arr = values.not_nil!.as(Arrow::PrimitiveArray(Src))
       ensure_capacity(total_groups)
       c_ptr = @counts.not_nil!.as_ptr(Int64)
       m_ptr = @means.not_nil!.as_ptr(Float64)
@@ -1851,10 +1851,10 @@ module Querious
       end
     end
 
-    def evaluate(total_groups : Int32, pool : Columnar::MemoryPool) : Columnar::ColumnArray
-      out_buf = Columnar::AlignedBuffer.allocate(total_groups * sizeof(Float64), pool: pool, zero: true)
+    def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
+      out_buf = Arrow::AlignedBuffer.allocate(total_groups * sizeof(Float64), pool: pool, zero: true)
       out_ptr = out_buf.as_ptr(Float64)
-      vb = Columnar::ValidityBitmapBuilder.new(total_groups, pool: pool)
+      vb = Arrow::ValidityBitmapBuilder.new(total_groups, pool: pool)
 
       if total_groups > 0 && (c = @counts) && (m2 = @m2s)
         c_ptr = c.as_ptr(Int64)
@@ -1878,41 +1878,41 @@ module Querious
         total_groups.times { vb.append(false) }
       end
 
-      Columnar::Float64Array.new(out_buf, total_groups, vb.finish)
+      Arrow::Float64Array.new(out_buf, total_groups, vb.finish)
     end
 
-    def state(total_groups : Int32, pool : Columnar::MemoryPool) : Array(Columnar::ColumnArray)
-      c_buf = Columnar::AlignedBuffer.allocate(total_groups * sizeof(Int64), pool: pool, zero: true)
-      m_buf = Columnar::AlignedBuffer.allocate(total_groups * sizeof(Float64), pool: pool, zero: true)
-      m2_buf = Columnar::AlignedBuffer.allocate(total_groups * sizeof(Float64), pool: pool, zero: true)
+    def state(total_groups : Int32, pool : Arrow::MemoryPool) : Array(Arrow::ColumnArray)
+      c_buf = Arrow::AlignedBuffer.allocate(total_groups * sizeof(Int64), pool: pool, zero: true)
+      m_buf = Arrow::AlignedBuffer.allocate(total_groups * sizeof(Float64), pool: pool, zero: true)
+      m2_buf = Arrow::AlignedBuffer.allocate(total_groups * sizeof(Float64), pool: pool, zero: true)
       if total_groups > 0
         if src = @counts
-          Columnar::AlignedLibC.memcpy(c_buf.data_ptr.as(Void*), src.data_ptr.as(Void*), (total_groups * sizeof(Int64)).to_u64)
+          Arrow::AlignedLibC.memcpy(c_buf.data_ptr.as(Void*), src.data_ptr.as(Void*), (total_groups * sizeof(Int64)).to_u64)
         end
         if src = @means
-          Columnar::AlignedLibC.memcpy(m_buf.data_ptr.as(Void*), src.data_ptr.as(Void*), (total_groups * sizeof(Float64)).to_u64)
+          Arrow::AlignedLibC.memcpy(m_buf.data_ptr.as(Void*), src.data_ptr.as(Void*), (total_groups * sizeof(Float64)).to_u64)
         end
         if src = @m2s
-          Columnar::AlignedLibC.memcpy(m2_buf.data_ptr.as(Void*), src.data_ptr.as(Void*), (total_groups * sizeof(Float64)).to_u64)
+          Arrow::AlignedLibC.memcpy(m2_buf.data_ptr.as(Void*), src.data_ptr.as(Void*), (total_groups * sizeof(Float64)).to_u64)
         end
       end
       [
-        Columnar::Int64Array.new(c_buf, total_groups, nil),
-        Columnar::Float64Array.new(m_buf, total_groups, nil),
-        Columnar::Float64Array.new(m2_buf, total_groups, nil),
-      ] of Columnar::ColumnArray
+        Arrow::Int64Array.new(c_buf, total_groups, nil),
+        Arrow::Float64Array.new(m_buf, total_groups, nil),
+        Arrow::Float64Array.new(m2_buf, total_groups, nil),
+      ] of Arrow::ColumnArray
     end
 
     def merge_batch(
-      states : Array(Columnar::ColumnArray),
+      states : Array(Arrow::ColumnArray),
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
     ) : Nil
       return if row_count == 0
-      in_c = states[0].as(Columnar::Int64Array).values_ptr
-      in_m = states[1].as(Columnar::Float64Array).values_ptr
-      in_m2 = states[2].as(Columnar::Float64Array).values_ptr
+      in_c = states[0].as(Arrow::Int64Array).values_ptr
+      in_m = states[1].as(Arrow::Float64Array).values_ptr
+      in_m2 = states[2].as(Arrow::Float64Array).values_ptr
       ensure_capacity(total_groups)
       c_ptr = @counts.not_nil!.as_ptr(Int64)
       m_ptr = @means.not_nil!.as_ptr(Float64)
@@ -1961,21 +1961,21 @@ module Querious
   # `STRING_AGG(col, delimiter [ORDER BY ...])` accumulator -> `Utf8ViewArray` (mergeable).
   class StringAggGroupsAccumulator < GroupsAccumulator
     @delimiter : String
-    @pool : Columnar::MemoryPool
+    @pool : Arrow::MemoryPool
     @parts = [] of Array(String)
     @ordered_parts = [] of Array({String, Array(ScalarValue)})
     @order_dirs = [] of {Bool, Bool} # {asc, nulls_first}
     @has_order = false
 
-    def initialize(@delimiter : String = ",", @pool : Columnar::MemoryPool = Columnar::MemoryPool.default)
+    def initialize(@delimiter : String = ",", @pool : Arrow::MemoryPool = Arrow::MemoryPool.default)
     end
 
-    def output_type : Columnar::DataType
-      Columnar::DataType.utf8_view
+    def output_type : Arrow::DataType
+      Arrow::DataType.utf8_view
     end
 
     def update_batch(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
@@ -1990,7 +1990,7 @@ module Querious
     end
 
     def update_batch_indexed(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       row_indices : Pointer(Int32),
       group_ids : Pointer(Int32),
       count : Int32,
@@ -2007,8 +2007,8 @@ module Querious
     end
 
     def update_batch_ordered(
-      values : Columnar::ColumnArray,
-      order_cols : Array(Columnar::ColumnArray),
+      values : Arrow::ColumnArray,
+      order_cols : Array(Arrow::ColumnArray),
       order_dirs : Array({Bool, Bool}),
       row_indices : Array(Int32)?,
       group_ids : Pointer(Int32),
@@ -2027,8 +2027,8 @@ module Querious
       end
     end
 
-    def evaluate(total_groups : Int32, pool : Columnar::MemoryPool) : Columnar::ColumnArray
-      builder = Columnar::Utf8ViewArrayBuilder.new(total_groups, pool: pool)
+    def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
+      builder = Arrow::Utf8ViewArrayBuilder.new(total_groups, pool: pool)
       begin
         total_groups.times do |g|
           if @has_order
@@ -2072,44 +2072,44 @@ module Querious
       end
     end
 
-    private def cell_to_string(arr : Columnar::ColumnArray, row : Int32) : String
+    private def cell_to_string(arr : Arrow::ColumnArray, row : Int32) : String
       case arr
-      when Columnar::Utf8ViewArray   then String.new(arr.raw_bytes(row))
-      when Columnar::Int64Array      then arr.raw_value(row).to_s
-      when Columnar::Int32Array      then arr.raw_value(row).to_s
-      when Columnar::Int16Array      then arr.raw_value(row).to_s
-      when Columnar::Int8Array       then arr.raw_value(row).to_s
-      when Columnar::UInt64Array     then arr.raw_value(row).to_s
-      when Columnar::UInt32Array     then arr.raw_value(row).to_s
-      when Columnar::UInt16Array     then arr.raw_value(row).to_s
-      when Columnar::UInt8Array      then arr.raw_value(row).to_s
-      when Columnar::Float64Array    then arr.raw_value(row).to_s
-      when Columnar::Float32Array    then arr.raw_value(row).to_s
-      when Columnar::BooleanArray    then arr.raw_value(row).to_s
-      when Columnar::Decimal128Array then arr.format_value(row)
-      else                                raise UnsupportedError.new("STRING_AGG not supported for #{arr.data_type}")
+      when Arrow::Utf8ViewArray   then String.new(arr.raw_bytes(row))
+      when Arrow::Int64Array      then arr.raw_value(row).to_s
+      when Arrow::Int32Array      then arr.raw_value(row).to_s
+      when Arrow::Int16Array      then arr.raw_value(row).to_s
+      when Arrow::Int8Array       then arr.raw_value(row).to_s
+      when Arrow::UInt64Array     then arr.raw_value(row).to_s
+      when Arrow::UInt32Array     then arr.raw_value(row).to_s
+      when Arrow::UInt16Array     then arr.raw_value(row).to_s
+      when Arrow::UInt8Array      then arr.raw_value(row).to_s
+      when Arrow::Float64Array    then arr.raw_value(row).to_s
+      when Arrow::Float32Array    then arr.raw_value(row).to_s
+      when Arrow::BooleanArray    then arr.raw_value(row).to_s
+      when Arrow::Decimal128Array then arr.format_value(row)
+      else                             raise UnsupportedError.new("STRING_AGG not supported for #{arr.data_type}")
       end
     end
   end
 
   # `ARRAY_AGG(col [ORDER BY ...])` accumulator -> `ListArray` (preserves NULL elements, mergeable).
   class ArrayAggGroupsAccumulator < GroupsAccumulator
-    @elem_type : Columnar::DataType
-    @pool : Columnar::MemoryPool
+    @elem_type : Arrow::DataType
+    @pool : Arrow::MemoryPool
     @groups = [] of Array(ScalarValue)
     @ordered_groups = [] of Array({ScalarValue, Array(ScalarValue)})
     @order_dirs = [] of {Bool, Bool}
     @has_order = false
 
-    def initialize(@elem_type : Columnar::DataType, @pool : Columnar::MemoryPool = Columnar::MemoryPool.default)
+    def initialize(@elem_type : Arrow::DataType, @pool : Arrow::MemoryPool = Arrow::MemoryPool.default)
     end
 
-    def output_type : Columnar::DataType
-      Columnar::DataType.list(@elem_type)
+    def output_type : Arrow::DataType
+      Arrow::DataType.list(@elem_type)
     end
 
     def update_batch(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
@@ -2123,7 +2123,7 @@ module Querious
     end
 
     def update_batch_indexed(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       row_indices : Pointer(Int32),
       group_ids : Pointer(Int32),
       count : Int32,
@@ -2139,8 +2139,8 @@ module Querious
     end
 
     def update_batch_ordered(
-      values : Columnar::ColumnArray,
-      order_cols : Array(Columnar::ColumnArray),
+      values : Arrow::ColumnArray,
+      order_cols : Array(Arrow::ColumnArray),
       order_dirs : Array({Bool, Bool}),
       row_indices : Array(Int32)?,
       group_ids : Pointer(Int32),
@@ -2159,8 +2159,8 @@ module Querious
       end
     end
 
-    def evaluate(total_groups : Int32, pool : Columnar::MemoryPool) : Columnar::ColumnArray
-      list_builder = Columnar::ListArrayBuilder.new(total_groups, pool: pool)
+    def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
+      list_builder = Arrow::ListArrayBuilder.new(total_groups, pool: pool)
       flat_vals = [] of ScalarValue
       begin
         total_groups.times do |g|
@@ -2185,7 +2185,7 @@ module Querious
         end
         child = build_flat_values(flat_vals, pool)
         begin
-          list_builder.finish(child, Columnar::DataType.list(@elem_type))
+          list_builder.finish(child, Arrow::DataType.list(@elem_type))
         rescue ex
           child.release
           raise ex
@@ -2197,13 +2197,13 @@ module Querious
     end
 
     def merge_batch(
-      states : Array(Columnar::ColumnArray),
+      states : Array(Arrow::ColumnArray),
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
     ) : Nil
       return if row_count == 0
-      list_arr = states[0].as(Columnar::ListArray)
+      list_arr = states[0].as(Arrow::ListArray)
       ensure_groups(total_groups)
       row_count.times do |i|
         next if list_arr.null?(i)
@@ -2222,26 +2222,26 @@ module Querious
       @ordered_groups.clear
     end
 
-    def self.read_scalar_nullable(arr : Columnar::ColumnArray, row : Int32) : ScalarValue
+    def self.read_scalar_nullable(arr : Arrow::ColumnArray, row : Int32) : ScalarValue
       return ScalarValue.null(arr.data_type) if arr.null?(row)
       case arr
-      when Columnar::Int8Array       then ScalarValue.from(arr.raw_value(row))
-      when Columnar::Int16Array      then ScalarValue.from(arr.raw_value(row))
-      when Columnar::Int32Array      then ScalarValue.new(arr.data_type, arr.raw_value(row))
-      when Columnar::Int64Array      then ScalarValue.new(arr.data_type, arr.raw_value(row))
-      when Columnar::UInt8Array      then ScalarValue.from(arr.raw_value(row))
-      when Columnar::UInt16Array     then ScalarValue.from(arr.raw_value(row))
-      when Columnar::UInt32Array     then ScalarValue.from(arr.raw_value(row))
-      when Columnar::UInt64Array     then ScalarValue.from(arr.raw_value(row))
-      when Columnar::Float32Array    then ScalarValue.from(arr.raw_value(row))
-      when Columnar::Float64Array    then ScalarValue.from(arr.raw_value(row))
-      when Columnar::BooleanArray    then ScalarValue.from(arr.raw_value(row))
-      when Columnar::Utf8ViewArray   then ScalarValue.from(String.new(arr.raw_bytes(row)))
-      when Columnar::BinaryViewArray then ScalarValue.from(arr.raw_bytes(row).dup)
-      when Columnar::Decimal128Array then ScalarValue.new(arr.data_type, arr.raw_value(row))
-      when Columnar::IntervalArray   then ScalarValue.new(arr.data_type, arr[row])
-      when Columnar::NullColumnArray then ScalarValue.null
-      else                                raise UnsupportedError.new("ARRAY_AGG not supported for #{arr.data_type}")
+      when Arrow::Int8Array       then ScalarValue.from(arr.raw_value(row))
+      when Arrow::Int16Array      then ScalarValue.from(arr.raw_value(row))
+      when Arrow::Int32Array      then ScalarValue.new(arr.data_type, arr.raw_value(row))
+      when Arrow::Int64Array      then ScalarValue.new(arr.data_type, arr.raw_value(row))
+      when Arrow::UInt8Array      then ScalarValue.from(arr.raw_value(row))
+      when Arrow::UInt16Array     then ScalarValue.from(arr.raw_value(row))
+      when Arrow::UInt32Array     then ScalarValue.from(arr.raw_value(row))
+      when Arrow::UInt64Array     then ScalarValue.from(arr.raw_value(row))
+      when Arrow::Float32Array    then ScalarValue.from(arr.raw_value(row))
+      when Arrow::Float64Array    then ScalarValue.from(arr.raw_value(row))
+      when Arrow::BooleanArray    then ScalarValue.from(arr.raw_value(row))
+      when Arrow::Utf8ViewArray   then ScalarValue.from(String.new(arr.raw_bytes(row)))
+      when Arrow::BinaryViewArray then ScalarValue.from(arr.raw_bytes(row).dup)
+      when Arrow::Decimal128Array then ScalarValue.new(arr.data_type, arr.raw_value(row))
+      when Arrow::IntervalArray   then ScalarValue.new(arr.data_type, arr[row])
+      when Arrow::NullColumnArray then ScalarValue.null
+      else                             raise UnsupportedError.new("ARRAY_AGG not supported for #{arr.data_type}")
       end
     end
 
@@ -2291,29 +2291,29 @@ module Querious
       end
     end
 
-    private def build_flat_values(vals : Array(ScalarValue), pool : Columnar::MemoryPool) : Columnar::ColumnArray
+    private def build_flat_values(vals : Array(ScalarValue), pool : Arrow::MemoryPool) : Arrow::ColumnArray
       case @elem_type.kind
-      when .int8?  then Columnar::Int8Array.from_nullable(vals.map(&.value.as?(Int8)), pool: pool)
-      when .int16? then Columnar::Int16Array.from_nullable(vals.map(&.value.as?(Int16)), pool: pool)
+      when .int8?  then Arrow::Int8Array.from_nullable(vals.map(&.value.as?(Int8)), pool: pool)
+      when .int16? then Arrow::Int16Array.from_nullable(vals.map(&.value.as?(Int16)), pool: pool)
       when .int32?, .date32?
-        Columnar::Int32Array.from_nullable(vals.map(&.value.as?(Int32)), pool: pool, data_type: @elem_type)
+        Arrow::Int32Array.from_nullable(vals.map(&.value.as?(Int32)), pool: pool, data_type: @elem_type)
       when .int64?, .timestamp?, .duration?
-        Columnar::Int64Array.from_nullable(vals.map(&.value.as?(Int64)), pool: pool, data_type: @elem_type)
-      when .uint8?       then Columnar::UInt8Array.from_nullable(vals.map(&.value.as?(UInt8)), pool: pool)
-      when .uint16?      then Columnar::UInt16Array.from_nullable(vals.map(&.value.as?(UInt16)), pool: pool)
-      when .uint32?      then Columnar::UInt32Array.from_nullable(vals.map(&.value.as?(UInt32)), pool: pool)
-      when .uint64?      then Columnar::UInt64Array.from_nullable(vals.map(&.value.as?(UInt64)), pool: pool)
-      when .float32?     then Columnar::Float32Array.from_nullable(vals.map(&.value.as?(Float32)), pool: pool)
-      when .float64?     then Columnar::Float64Array.from_nullable(vals.map(&.value.as?(Float64)), pool: pool)
-      when .boolean?     then Columnar::BooleanArray.from_nullable(vals.map(&.value.as?(Bool)), pool: pool)
-      when .utf8_view?   then Columnar::Utf8ViewArray.from_nullable(vals.map(&.value.as?(String)), pool: pool)
-      when .binary_view? then Columnar::BinaryViewArray.from_nullable(vals.map(&.value.as?(Bytes)), pool: pool)
+        Arrow::Int64Array.from_nullable(vals.map(&.value.as?(Int64)), pool: pool, data_type: @elem_type)
+      when .uint8?       then Arrow::UInt8Array.from_nullable(vals.map(&.value.as?(UInt8)), pool: pool)
+      when .uint16?      then Arrow::UInt16Array.from_nullable(vals.map(&.value.as?(UInt16)), pool: pool)
+      when .uint32?      then Arrow::UInt32Array.from_nullable(vals.map(&.value.as?(UInt32)), pool: pool)
+      when .uint64?      then Arrow::UInt64Array.from_nullable(vals.map(&.value.as?(UInt64)), pool: pool)
+      when .float32?     then Arrow::Float32Array.from_nullable(vals.map(&.value.as?(Float32)), pool: pool)
+      when .float64?     then Arrow::Float64Array.from_nullable(vals.map(&.value.as?(Float64)), pool: pool)
+      when .boolean?     then Arrow::BooleanArray.from_nullable(vals.map(&.value.as?(Bool)), pool: pool)
+      when .utf8_view?   then Arrow::Utf8ViewArray.from_nullable(vals.map(&.value.as?(String)), pool: pool)
+      when .binary_view? then Arrow::BinaryViewArray.from_nullable(vals.map(&.value.as?(Bytes)), pool: pool)
       when .decimal128?
-        Columnar::Decimal128Array.from_nullable(vals.map(&.value.as?(Int128)), pool: pool, data_type: @elem_type)
+        Arrow::Decimal128Array.from_nullable(vals.map(&.value.as?(Int128)), pool: pool, data_type: @elem_type)
       when .interval?
-        Columnar::IntervalArray.from_month_day_nano(vals.map(&.value.as?(Columnar::IntervalMonthDayNano)), pool: pool)
+        Arrow::IntervalArray.from_month_day_nano(vals.map(&.value.as?(Arrow::IntervalMonthDayNano)), pool: pool)
       when .null?
-        Columnar::NullColumnArray.new(vals.size)
+        Arrow::NullColumnArray.new(vals.size)
       else
         raise UnsupportedError.new("ARRAY_AGG not supported for #{@elem_type}")
       end
@@ -2323,24 +2323,24 @@ module Querious
   # `MIN` / `MAX` / `FIRST` / `LAST` accumulator for `Utf8ViewArray` string columns.
   class Utf8ExtremumGroupsAccumulator < GroupsAccumulator
     @mode : ExtremumGroupsAccumulator::Mode
-    @pool : Columnar::MemoryPool
+    @pool : Arrow::MemoryPool
     @vals = [] of String?
 
-    def initialize(@mode : ExtremumGroupsAccumulator::Mode, @pool : Columnar::MemoryPool = Columnar::MemoryPool.default)
+    def initialize(@mode : ExtremumGroupsAccumulator::Mode, @pool : Arrow::MemoryPool = Arrow::MemoryPool.default)
     end
 
-    def output_type : Columnar::DataType
-      Columnar::DataType.utf8_view
+    def output_type : Arrow::DataType
+      Arrow::DataType.utf8_view
     end
 
     def update_batch(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       group_ids : Pointer(Int32),
       row_count : Int32,
       total_groups : Int32,
     ) : Nil
       return if row_count == 0
-      arr = values.not_nil!.as(Columnar::Utf8ViewArray)
+      arr = values.not_nil!.as(Arrow::Utf8ViewArray)
       ensure_groups(total_groups)
       row_count.times do |i|
         next if arr.null?(i)
@@ -2349,14 +2349,14 @@ module Querious
     end
 
     def update_batch_indexed(
-      values : Columnar::ColumnArray?,
+      values : Arrow::ColumnArray?,
       row_indices : Pointer(Int32),
       group_ids : Pointer(Int32),
       count : Int32,
       total_groups : Int32,
     ) : Nil
       return if count == 0
-      arr = values.not_nil!.as(Columnar::Utf8ViewArray)
+      arr = values.not_nil!.as(Arrow::Utf8ViewArray)
       ensure_groups(total_groups)
       count.times do |k|
         row = row_indices[k]
@@ -2365,8 +2365,8 @@ module Querious
       end
     end
 
-    def evaluate(total_groups : Int32, pool : Columnar::MemoryPool) : Columnar::ColumnArray
-      builder = Columnar::Utf8ViewArrayBuilder.new(total_groups, pool: pool)
+    def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
+      builder = Arrow::Utf8ViewArrayBuilder.new(total_groups, pool: pool)
       begin
         total_groups.times do |g|
           if g < @vals.size && (v = @vals[g])
@@ -2413,35 +2413,35 @@ module Querious
 
     def output_type(
       func : AggregateFunc,
-      arg_type : Columnar::DataType?,
+      arg_type : Arrow::DataType?,
       udaf : AggregateUDF? = nil,
-      second_arg_type : Columnar::DataType? = nil,
-    ) : Columnar::DataType
+      second_arg_type : Arrow::DataType? = nil,
+    ) : Arrow::DataType
       case func
       when .count_all?, .count?, .count_distinct?, .approx_count_distinct?
-        Columnar::DataType.int64
+        Arrow::DataType.int64
       when .avg?, .avg_distinct?, .percentile?, .percentile_disc?, .approx_percentile?,
            .stddev_pop?, .stddev_samp?, .variance_pop?, .variance_samp?,
            .corr?, .covar_pop?, .covar_samp?
-        Columnar::DataType.float64
+        Arrow::DataType.float64
       when .bool_and?, .bool_or?
-        Columnar::DataType.boolean
+        Arrow::DataType.boolean
       when .bit_and?, .bit_or?, .bit_xor?
         dt = arg_type || raise TypeError.new("#{func.sql_name} requires an argument")
         raise TypeError.new("#{func.sql_name} requires an integer argument, got #{dt}") unless dt.integer?
         dt
       when .string_agg?
-        Columnar::DataType.utf8_view
+        Arrow::DataType.utf8_view
       when .array_agg?
         dt = arg_type || raise TypeError.new("ARRAY_AGG requires an argument")
-        Columnar::DataType.list(dt)
+        Arrow::DataType.list(dt)
       when .sum?, .sum_distinct?
         dt = arg_type || raise TypeError.new("SUM requires an argument")
         case dt.kind
-        when .int8?, .int16?, .int32?, .int64?, .uint8?, .uint16?, .uint32? then Columnar::DataType.int64
-        when .uint64?                                                       then Columnar::DataType.uint64
-        when .float32?, .float64?                                           then Columnar::DataType.float64
-        when .decimal128?                                                   then Columnar::DataType.decimal128(38, dt.decimal_scale)
+        when .int8?, .int16?, .int32?, .int64?, .uint8?, .uint16?, .uint32? then Arrow::DataType.int64
+        when .uint64?                                                       then Arrow::DataType.uint64
+        when .float32?, .float64?                                           then Arrow::DataType.float64
+        when .decimal128?                                                   then Arrow::DataType.decimal128(38, dt.decimal_scale)
         else
           raise TypeError.new("SUM does not support #{dt}")
         end
@@ -2449,7 +2449,7 @@ module Querious
         arg_type || raise TypeError.new("#{func.sql_name} requires an argument")
       when .udf?
         u = udaf || raise UnsupportedError.new("AggregateFunc::Udf missing AggregateUDF implementation")
-        args = [] of Columnar::DataType
+        args = [] of Arrow::DataType
         args << arg_type if arg_type
         args << second_arg_type if second_arg_type
         u.return_type(args)
@@ -2477,30 +2477,30 @@ module Querious
 
     def state_types(
       func : AggregateFunc,
-      arg_type : Columnar::DataType?,
+      arg_type : Arrow::DataType?,
       udaf : AggregateUDF? = nil,
-      second_arg_type : Columnar::DataType? = nil,
-    ) : Array(Columnar::DataType)
+      second_arg_type : Arrow::DataType? = nil,
+    ) : Array(Arrow::DataType)
       case func
       when .avg?
-        [Columnar::DataType.float64, Columnar::DataType.int64]
+        [Arrow::DataType.float64, Arrow::DataType.int64]
       when .stddev_pop?, .stddev_samp?, .variance_pop?, .variance_samp?
-        [Columnar::DataType.int64, Columnar::DataType.float64, Columnar::DataType.float64]
+        [Arrow::DataType.int64, Arrow::DataType.float64, Arrow::DataType.float64]
       when .corr?, .covar_pop?, .covar_samp?
         [
-          Columnar::DataType.int64,
-          Columnar::DataType.float64,
-          Columnar::DataType.float64,
-          Columnar::DataType.float64,
-          Columnar::DataType.float64,
-          Columnar::DataType.float64,
+          Arrow::DataType.int64,
+          Arrow::DataType.float64,
+          Arrow::DataType.float64,
+          Arrow::DataType.float64,
+          Arrow::DataType.float64,
+          Arrow::DataType.float64,
         ]
       when .approx_count_distinct?, .count_distinct?, .sum_distinct?, .avg_distinct?,
            .approx_percentile?, .percentile?, .percentile_disc?
-        [Columnar::DataType.utf8_view]
+        [Arrow::DataType.utf8_view]
       when .udf?
         u = udaf || raise UnsupportedError.new("AggregateFunc::Udf missing AggregateUDF implementation")
-        args = [] of Columnar::DataType
+        args = [] of Arrow::DataType
         args << arg_type if arg_type
         args << second_arg_type if second_arg_type
         u.state_types(args)
@@ -2511,12 +2511,12 @@ module Querious
 
     def create(
       func : AggregateFunc,
-      arg_type : Columnar::DataType?,
-      pool : Columnar::MemoryPool,
+      arg_type : Arrow::DataType?,
+      pool : Arrow::MemoryPool,
       quantile : Float64 = 0.5,
       delimiter : String = ",",
       udaf : AggregateUDF? = nil,
-      second_arg_type : Columnar::DataType? = nil,
+      second_arg_type : Arrow::DataType? = nil,
     ) : GroupsAccumulator
       case func
       when .count_all?
@@ -2529,7 +2529,7 @@ module Querious
         out_dt = output_type(func, arg_type)
         DistinctNumericGroupsAccumulator.new(false, out_dt, pool)
       when .avg_distinct?
-        DistinctNumericGroupsAccumulator.new(true, Columnar::DataType.float64, pool)
+        DistinctNumericGroupsAccumulator.new(true, Arrow::DataType.float64, pool)
       when .approx_count_distinct?
         ApproxCountDistinctGroupsAccumulator.new(pool)
       when .bool_and?
@@ -2691,7 +2691,7 @@ module Querious
         end
       when .udf?
         u = udaf || raise UnsupportedError.new("AggregateFunc::Udf missing AggregateUDF implementation")
-        args = [] of Columnar::DataType
+        args = [] of Arrow::DataType
         args << arg_type if arg_type
         args << second_arg_type if second_arg_type
         u.create_accumulator(args, pool)

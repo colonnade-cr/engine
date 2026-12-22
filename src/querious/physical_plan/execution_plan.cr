@@ -1,13 +1,15 @@
 require "../common/stream_message"
 require "../execution/disk_manager"
 require "../execution/state_store"
-require "querious-columnar"
+require "querious-common"
 
 module Querious
   # Pull-based / channel-backed stream of `StreamMessage` values produced by
   # an `ExecutionPlan` partition.
   abstract class RecordBatchStream
-    abstract def schema : Columnar::Schema
+    include Arrow::BatchStream
+
+    abstract def schema : Arrow::Schema
 
     # Returns the next `StreamMessage` (`RecordBatch`, `Watermark`,
     # `CheckpointBarrier`, or `EndOfStream`). Raises if the upstream producer
@@ -17,6 +19,24 @@ module Querious
     # Idempotent teardown: signals cooperative cancellation and releases any
     # buffered `RecordBatch`es so early exits (e.g. `LIMIT`) leak zero memory.
     abstract def close : Nil
+
+    # Pulls the next `Arrow::RecordBatch` (skipping `Watermark`/`CheckpointBarrier`),
+    # returning `nil` at `EndOfStream`. Satisfies `Arrow::BatchStream`.
+    def next_batch : Arrow::RecordBatch?
+      loop do
+        msg = next_message
+        case msg
+        when Arrow::RecordBatch
+          return msg
+        when EndOfStream
+          return nil
+        when StreamError
+          raise msg.exception
+        else
+          # Skip Watermark / CheckpointBarrier
+        end
+      end
+    end
 
     # Iterates over every non-terminal `StreamMessage` until `EndOfStream`.
     # Always closes the stream on normal exit or exception.
@@ -43,14 +63,14 @@ module Querious
     # it when finished.
     def each_batch(&) : Nil
       each_message do |msg|
-        yield msg if msg.is_a?(Columnar::RecordBatch)
+        yield msg if msg.is_a?(Arrow::RecordBatch)
       end
     end
 
     # Collects all remaining `RecordBatch`es into an `Array`.
     # Intended for bounded streams or bounded slices (`Limit`).
-    def collect_batches : Array(Columnar::RecordBatch)
-      out = [] of Columnar::RecordBatch
+    def collect_batches : Array(Arrow::RecordBatch)
+      out = [] of Arrow::RecordBatch
       begin
         each_batch { |b| out << b }
       rescue ex
@@ -58,6 +78,38 @@ module Querious
         raise ex
       end
       out
+    end
+  end
+
+  # Adapts any pure `Arrow::BatchStream` into a `Querious::RecordBatchStream`.
+  class ArrowBatchStreamAdapter < RecordBatchStream
+    @inner : Arrow::BatchStream
+    @closed = false
+
+    def initialize(@inner : Arrow::BatchStream)
+    end
+
+    def schema : Arrow::Schema
+      @inner.schema
+    end
+
+    def next_message : StreamMessage
+      return EndOfStream.new if @closed
+      if batch = @inner.next_batch
+        batch
+      else
+        close
+        EndOfStream.new
+      end
+    rescue ex
+      close
+      StreamError.new(ex)
+    end
+
+    def close : Nil
+      return if @closed
+      @closed = true
+      @inner.close
     end
   end
 
@@ -127,7 +179,7 @@ module Querious
   # Crystal `Fiber::ExecutionContext`, default batch & channel sizing,
   # optional disk spill manager and checkpoint state store).
   class RuntimeEnv
-    getter memory_pool : Columnar::MemoryPool
+    getter memory_pool : Arrow::MemoryPool
     getter execution_context : Fiber::ExecutionContext
     getter default_channel_capacity : Int32
     getter default_batch_size : Int32
@@ -138,7 +190,7 @@ module Querious
     @active_queries = Atomic(Int32).new(0)
 
     def initialize(
-      @memory_pool : Columnar::MemoryPool = Columnar::MemoryPool.new,
+      @memory_pool : Arrow::MemoryPool = Arrow::MemoryPool.new,
       @execution_context : Fiber::ExecutionContext = Fiber::ExecutionContext.default,
       @default_channel_capacity : Int32 = 4,
       @default_batch_size : Int32 = 8_192,
@@ -203,7 +255,7 @@ module Querious
     # Builds a multi-core `RuntimeEnv` sized to `System.cpu_count`, using
     # `Fiber::ExecutionContext::Parallel` when compiled with `-Dexecution_context`.
     def self.default_parallel(
-      memory_pool : Columnar::MemoryPool = Columnar::MemoryPool.new,
+      memory_pool : Arrow::MemoryPool = Arrow::MemoryPool.new,
       target_partitions : Int32? = nil,
       disk_manager : DiskManager? = nil,
       spill_memory_budget : Int64? = nil,
@@ -243,7 +295,7 @@ module Querious
     @spill_memory_budget : Int64?
     @state_store : StateStore?
     @scanned_bytes = Atomic(Int64).new(0_i64)
-    @query_memory_pool : Columnar::MemoryPool?
+    @query_memory_pool : Arrow::MemoryPool?
 
     def initialize(
       @runtime_env : RuntimeEnv = RuntimeEnv.new,
@@ -269,13 +321,13 @@ module Querious
       @query_memory_pool = if ml = @memory_limit_bytes
                              env_limit = @runtime_env.memory_pool.limit_bytes
                              eff = env_limit ? Math.min(env_limit, ml) : ml
-                             Columnar::MemoryPool.new(limit_bytes: eff, max_cache_bytes: 0_i64)
+                             Arrow::MemoryPool.new(limit_bytes: eff, max_cache_bytes: 0_i64)
                            else
                              nil
                            end
     end
 
-    def memory_pool : Columnar::MemoryPool
+    def memory_pool : Arrow::MemoryPool
       @query_memory_pool || @runtime_env.memory_pool
     end
 
@@ -347,7 +399,7 @@ module Querious
 
   # Physical operator contract (Crystal equivalent of DataFusion's `ExecutionPlan`).
   abstract class ExecutionPlan
-    abstract def schema : Columnar::Schema
+    abstract def schema : Arrow::Schema
     abstract def boundedness : Boundedness
     abstract def children : Array(ExecutionPlan)
     abstract def execute(partition : Int32, context : TaskContext) : RecordBatchStream
@@ -415,9 +467,9 @@ module Querious
     # or constructs a matching `Schema` (preserving field names & nullability)
     # when any column is dictionary-encoded (`DictionaryArray`).
     def self.schema_for_columns(
-      base_schema : Columnar::Schema,
-      cols : Array(Columnar::ColumnArray),
-    ) : Columnar::Schema
+      base_schema : Arrow::Schema,
+      cols : Array(Arrow::ColumnArray),
+    ) : Arrow::Schema
       mismatch = false
       cols.each_with_index do |col, i|
         if col.data_type != base_schema[i].data_type
@@ -427,25 +479,25 @@ module Querious
       end
       return base_schema unless mismatch
 
-      fields = Array(Columnar::Field).new(base_schema.size) do |i|
+      fields = Array(Arrow::Field).new(base_schema.size) do |i|
         f = base_schema[i]
         col_dt = cols[i].data_type
         if col_dt == f.data_type
           f
         else
-          Columnar::Field.new(f.name, col_dt, nullable: f.nullable?)
+          Arrow::Field.new(f.name, col_dt, nullable: f.nullable?)
         end
       end
-      Columnar::Schema.new(fields)
+      Arrow::Schema.new(fields)
     end
 
     # Variant of `schema_for_columns` for zero-copy column projection without
     # allocating an intermediate `RecordBatch` or `Array(ColumnArray)`.
     def self.schema_for_projected_columns(
-      base_schema : Columnar::Schema,
-      batch : Columnar::RecordBatch,
+      base_schema : Arrow::Schema,
+      batch : Arrow::RecordBatch,
       indices : Array(Int32),
-    ) : Columnar::Schema
+    ) : Arrow::Schema
       mismatch = false
       indices.each_with_index do |src_i, out_i|
         if batch[src_i].data_type != base_schema[out_i].data_type
@@ -455,16 +507,16 @@ module Querious
       end
       return base_schema unless mismatch
 
-      fields = Array(Columnar::Field).new(base_schema.size) do |out_i|
+      fields = Array(Arrow::Field).new(base_schema.size) do |out_i|
         f = base_schema[out_i]
         col_dt = batch[indices[out_i]].data_type
         if col_dt == f.data_type
           f
         else
-          Columnar::Field.new(f.name, col_dt, nullable: f.nullable?)
+          Arrow::Field.new(f.name, col_dt, nullable: f.nullable?)
         end
       end
-      Columnar::Schema.new(fields)
+      Arrow::Schema.new(fields)
     end
 
     def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan

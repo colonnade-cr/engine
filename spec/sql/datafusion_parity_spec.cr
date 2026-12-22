@@ -5,7 +5,7 @@ private def collect_i64(session : Querious::Session, sql : String, col : Int32 =
   batches = session.collect(session.sql(sql))
   begin
     batches.each do |b|
-      arr = b[col].as(Querious::Columnar::Int64Array)
+      arr = b[col].as(Arrow::Int64Array)
       if sel = b.selection
         ptr = sel.indices_ptr
         sel.length.times { |k| out << arr[ptr[k].to_i32] }
@@ -24,7 +24,7 @@ private def collect_str(session : Querious::Session, sql : String, col : Int32 =
   batches = session.collect(session.sql(sql))
   begin
     batches.each do |b|
-      arr = b[col].as(Querious::Columnar::Utf8ViewArray)
+      arr = b[col].as(Arrow::Utf8ViewArray)
       if sel = b.selection
         ptr = sel.indices_ptr
         sel.length.times { |k| out << arr[ptr[k].to_i32] }
@@ -163,10 +163,10 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
           r_batches.each do |b|
             b.row_count.times do |r|
               rows << {
-                b[0].as(Querious::Columnar::Utf8ViewArray)[r],
-                b[1].as(Querious::Columnar::Utf8ViewArray)[r],
-                b[2].as(Querious::Columnar::Int64Array)[r],
-                b[3].as(Querious::Columnar::Int64Array)[r],
+                b[0].as(Arrow::Utf8ViewArray)[r],
+                b[1].as(Arrow::Utf8ViewArray)[r],
+                b[2].as(Arrow::Int64Array)[r],
+                b[3].as(Arrow::Int64Array)[r],
               }
             end
           end
@@ -225,7 +225,7 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
         begin
           scores = [] of Int64?
           nl_batches.each do |b|
-            arr = b[1].as(Querious::Columnar::Int64Array)
+            arr = b[1].as(Arrow::Int64Array)
             b.row_count.times { |r| scores << arr[r] }
           end
           scores.should eq([nil, 25_i64, nil])
@@ -334,9 +334,9 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
         # 3. SortMergeJoinExec + EnforceSorting automatically inserting SortExec on unsorted inputs!
         l_exec = session.create_physical_plan(session.table("left_m"))
         r_exec = session.create_physical_plan(session.table("right_m"))
-        out_schema = Querious::Columnar::Schema.new(l_exec.schema.fields + [
-          Querious::Columnar::Field.new("k_right", Querious::Columnar::DataType.int64, nullable: true),
-          Querious::Columnar::Field.new("rv", Querious::Columnar::DataType.int64, nullable: true),
+        out_schema = Arrow::Schema.new(l_exec.schema.fields + [
+          Arrow::Field.new("k_right", Arrow::DataType.int64, nullable: true),
+          Arrow::Field.new("rv", Arrow::DataType.int64, nullable: true),
         ])
         smj = Querious::Physical::SortMergeJoinExec.new(l_exec, r_exec, [0], [0], Querious::JoinType::Left, out_schema)
         opt_smj = Querious::PhysicalOptimizer.default.optimize(smj, Querious::PhysicalOptimizerConfig.new)
@@ -347,8 +347,8 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
         begin
           pairs = [] of {Int64?, Int64?}
           smj_batches.each do |b|
-            ka = b[0].as(Querious::Columnar::Int64Array)
-            ra = b[3].as(Querious::Columnar::Int64Array)
+            ka = b[0].as(Arrow::Int64Array)
+            ra = b[3].as(Arrow::Int64Array)
             b.row_count.times { |r| pairs << {ka[r], ra[r]} }
           end
           pairs.should eq([{1_i64, 100_i64}, {2_i64, 200_i64}, {2_i64, 201_i64}, {3_i64, nil}, {4_i64, nil}])
@@ -357,16 +357,16 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
         end
 
         # 4. BoundedWindowAggExec + EnforceSorting automatically inserting SortExec!
-        bw_schema = Querious::Columnar::Schema.new(l_exec.schema.fields + [
-          Querious::Columnar::Field.new("rn", Querious::Columnar::DataType.int64, nullable: false),
+        bw_schema = Arrow::Schema.new(l_exec.schema.fields + [
+          Arrow::Field.new("rn", Arrow::DataType.int64, nullable: false),
         ])
         wspec = Querious::Physical::PhysicalWindowSpec.new(
           Querious::WindowFunc::RowNumber,
           [] of Querious::PhysicalExpr,
           [] of Querious::PhysicalExpr,
-          [Querious::Physical::PhysicalSortExpr.new(Querious::PhysicalColumn.new("k", 0, Querious::Columnar::DataType.int64, false))],
+          [Querious::Physical::PhysicalSortExpr.new(Querious::PhysicalColumn.new("k", 0, Arrow::DataType.int64, false))],
           "rn",
-          Querious::Columnar::DataType.int64,
+          Arrow::DataType.int64,
         )
         bw = Querious::Physical::BoundedWindowAggExec.new(l_exec, [wspec], bw_schema)
         opt_bw = Querious::PhysicalOptimizer.default.optimize(bw, Querious::PhysicalOptimizerConfig.new)
@@ -375,7 +375,7 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
         begin
           rns = [] of Int64?
           bw_batches.each do |b|
-            arr = b[2].as(Querious::Columnar::Int64Array)
+            arr = b[2].as(Arrow::Int64Array)
             b.row_count.times { |r| rns << arr[r] }
           end
           rns.should eq([1_i64, 2_i64, 3_i64, 4_i64])
@@ -384,18 +384,18 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
         end
 
         # 5. SortPreservingMergeExec across 2 sorted partitions
-        s_schema = Querious::Columnar::Schema.new([Querious::Columnar::Field.new("v", Querious::Columnar::DataType.int64, nullable: false)])
-        p0 = Querious::Columnar::RecordBatch.new(s_schema, [Querious::Columnar::Int64Array.from_values([1_i64, 4_i64, 7_i64], pool: pool)] of Querious::Columnar::ColumnArray)
-        p1 = Querious::Columnar::RecordBatch.new(s_schema, [Querious::Columnar::Int64Array.from_values([2_i64, 3_i64, 9_i64], pool: pool)] of Querious::Columnar::ColumnArray)
+        s_schema = Arrow::Schema.new([Arrow::Field.new("v", Arrow::DataType.int64, nullable: false)])
+        p0 = Arrow::RecordBatch.new(s_schema, [Arrow::Int64Array.from_values([1_i64, 4_i64, 7_i64], pool: pool)] of Arrow::ColumnArray)
+        p1 = Arrow::RecordBatch.new(s_schema, [Arrow::Int64Array.from_values([2_i64, 3_i64, 9_i64], pool: pool)] of Arrow::ColumnArray)
         begin
           src = Querious::Physical::MemorySourceExec.new(s_schema, [p0, p1], partitions: 2)
-          se = [Querious::Physical::PhysicalSortExpr.new(Querious::PhysicalColumn.new("v", 0, Querious::Columnar::DataType.int64, false))]
+          se = [Querious::Physical::PhysicalSortExpr.new(Querious::PhysicalColumn.new("v", 0, Arrow::DataType.int64, false))]
           spm = Querious::Physical::SortPreservingMergeExec.new(src, se)
           merged = spm.execute(0, ctx).collect_batches
           begin
             vals = [] of Int64
             merged.each do |b|
-              arr = b[0].as(Querious::Columnar::Int64Array)
+              arr = b[0].as(Arrow::Int64Array)
               b.row_count.times { |r| vals << arr.raw_value(r) }
             end
             vals.should eq([1_i64, 2_i64, 3_i64, 4_i64, 7_i64, 9_i64])
@@ -417,28 +417,28 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
     with_checked_pool do |pool|
       store = Querious::MemoryStateStore.new
       env = Querious::RuntimeEnv.new(memory_pool: pool, state_store: store)
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("k", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("v", Querious::Columnar::DataType.int64, nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("k", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("v", Arrow::DataType.int64, nullable: false),
       ])
-      out_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("k", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("s", Querious::Columnar::DataType.int64, nullable: true),
+      out_schema = Arrow::Schema.new([
+        Arrow::Field.new("k", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("s", Arrow::DataType.int64, nullable: true),
       ])
 
       # Phase 1: stream 1 batch + CheckpointBarrier(epoch: 1) then terminate early
       ch1 = Channel(Querious::StreamMessage).new(4)
-      b1 = Querious::Columnar::RecordBatch.new(schema, [
-        Querious::Columnar::Utf8ViewArray.from_nullable(["a", "b"], pool: pool),
-        Querious::Columnar::Int64Array.from_values([10_i64, 20_i64], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
+      b1 = Arrow::RecordBatch.new(schema, [
+        Arrow::Utf8ViewArray.from_nullable(["a", "b"], pool: pool),
+        Arrow::Int64Array.from_values([10_i64, 20_i64], pool: pool),
+      ] of Arrow::ColumnArray)
       ch1.send(b1)
       ch1.send(Querious::CheckpointBarrier.new(1_u64))
       ch1.send(Querious::EndOfStream.new)
 
       src1 = Querious::Physical::ChannelSourceExec.new(schema, ch1)
-      grp = [Querious::PhysicalColumn.new("k", 0, Querious::Columnar::DataType.utf8_view, false).as(Querious::PhysicalExpr)]
-      spec = [Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::Sum, Querious::PhysicalColumn.new("v", 1, Querious::Columnar::DataType.int64, false), "s")]
+      grp = [Querious::PhysicalColumn.new("k", 0, Arrow::DataType.utf8_view, false).as(Querious::PhysicalExpr)]
+      spec = [Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::Sum, Querious::PhysicalColumn.new("v", 1, Arrow::DataType.int64, false), "s")]
       agg1 = Querious::Physical::HashAggregateExec.new(src1, grp, spec, out_schema, emit_mode: Querious::EmitMode::Final, operator_id: "agg_ckpt")
 
       ctx1 = Querious::TaskContext.new(env, state_store: store)
@@ -446,7 +446,7 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
       begin
         loop do
           m = s1.next_message
-          m.release if m.is_a?(Querious::Columnar::RecordBatch)
+          m.release if m.is_a?(Arrow::RecordBatch)
           break if m.is_a?(Querious::EndOfStream)
         end
       ensure
@@ -455,10 +455,10 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
 
       # Phase 2: restore from epoch 1 and feed delta batch ("a" += 5)
       ch2 = Channel(Querious::StreamMessage).new(4)
-      b2 = Querious::Columnar::RecordBatch.new(schema, [
-        Querious::Columnar::Utf8ViewArray.from_nullable(["a"], pool: pool),
-        Querious::Columnar::Int64Array.from_values([5_i64], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
+      b2 = Arrow::RecordBatch.new(schema, [
+        Arrow::Utf8ViewArray.from_nullable(["a"], pool: pool),
+        Arrow::Int64Array.from_values([5_i64], pool: pool),
+      ] of Arrow::ColumnArray)
       ch2.send(b2)
       ch2.send(Querious::EndOfStream.new)
 
@@ -469,8 +469,8 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
       begin
         totals = {} of String => Int64?
         res.each do |b|
-          ka = b[0].as(Querious::Columnar::Utf8ViewArray)
-          sa = b[1].as(Querious::Columnar::Int64Array)
+          ka = b[0].as(Arrow::Utf8ViewArray)
+          sa = b[1].as(Arrow::Int64Array)
           b.row_count.times { |r| totals[ka[r].not_nil!] = sa[r] }
         end
         totals["a"].should eq(15_i64)
@@ -486,24 +486,24 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
       session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
 
       # Register UDAF: sum_plus_100
-      session.register_udaf("sum_plus_100", Querious::Columnar::DataType.int64) do |_p|
+      session.register_udaf("sum_plus_100", Arrow::DataType.int64) do |_p|
         Querious::SumGroupsAccumulator(Int64, Int64).new
       end
 
       # Register UDWF: double_val(v) OVER (...)
-      session.register_udwf("double_val", Querious::Columnar::DataType.int64) do |args, part_rows, p|
-        arr = args[0].as(Querious::Columnar::Int64Array)
+      session.register_udwf("double_val", Arrow::DataType.int64) do |args, part_rows, p|
+        arr = args[0].as(Arrow::Int64Array)
         vals = part_rows.map { |r| arr.null?(r) ? nil : arr.raw_value(r) * 2 }
-        Querious::Columnar::Int64Array.from_nullable(vals, pool: p)
+        Arrow::Int64Array.from_nullable(vals, pool: p)
       end
 
       # Register UDTF: range_gen(start, stop)
       session.register_udtf("range_gen") do |args, p|
         s = args[0].value.as(Int64)
         e = args[1].value.as(Int64)
-        sch = Querious::Columnar::Schema.new([Querious::Columnar::Field.new("n", Querious::Columnar::DataType.int64, nullable: false)])
+        sch = Arrow::Schema.new([Arrow::Field.new("n", Arrow::DataType.int64, nullable: false)])
         vals = (s..e).to_a
-        batch = Querious::Columnar::RecordBatch.new(sch, [Querious::Columnar::Int64Array.from_values(vals, pool: p)] of Querious::Columnar::ColumnArray)
+        batch = Arrow::RecordBatch.new(sch, [Arrow::Int64Array.from_values(vals, pool: p)] of Arrow::ColumnArray)
         Querious::MemoryTable.new(sch, [batch])
       end
 
@@ -515,7 +515,7 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
       session.register_udtf("seq_tvf") do |args, _p|
         s = args[0].value.as(Int64)
         e = args[1].value.as(Int64)
-        sch = Querious::Columnar::Schema.new([Querious::Columnar::Field.new("n", Querious::Columnar::DataType.int64, nullable: false)])
+        sch = Arrow::Schema.new([Arrow::Field.new("n", Arrow::DataType.int64, nullable: false)])
         Querious::InlineRangeTable.new(sch, s, e)
       end
       collect_i64(session, "SELECT x FROM seq_tvf(1, 4) AS g(x) ORDER BY x").should eq([1_i64, 2_i64, 3_i64, 4_i64])
@@ -604,9 +604,9 @@ end
 module Querious
   class InlineRangeTable
     include TableProvider
-    getter schema : Columnar::Schema
+    getter schema : Arrow::Schema
 
-    def initialize(@schema : Columnar::Schema, @start : Int64, @stop : Int64)
+    def initialize(@schema : Arrow::Schema, @start : Int64, @stop : Int64)
     end
 
     def boundedness : Boundedness
@@ -616,7 +616,7 @@ module Querious
     def scan(projection : Array(Int32)?, filters : Array(LogicalExpr), fetch : Int64?) : ExecutionPlan
       Physical::VirtualTableExec.new("inline_range", @schema, projection, fetch) do |pool|
         vals = (@start..@stop).to_a
-        Columnar::RecordBatch.new(@schema, [Columnar::Int64Array.from_values(vals, pool: pool)] of Columnar::ColumnArray)
+        Arrow::RecordBatch.new(@schema, [Arrow::Int64Array.from_values(vals, pool: pool)] of Arrow::ColumnArray)
       end
     end
   end

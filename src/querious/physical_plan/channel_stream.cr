@@ -20,7 +20,7 @@ module Querious
     # `RecordBatch` payload and returns `false` so the producer can stop cleanly.
     def send(msg : StreamMessage) : Bool
       if @cancellation.cancelled?
-        msg.release if msg.is_a?(Columnar::RecordBatch)
+        msg.release if msg.is_a?(Arrow::RecordBatch)
         return false
       end
 
@@ -28,7 +28,7 @@ module Querious
         @channel.send(msg)
         true
       rescue Channel::ClosedError
-        msg.release if msg.is_a?(Columnar::RecordBatch)
+        msg.release if msg.is_a?(Arrow::RecordBatch)
         false
       end
     end
@@ -43,7 +43,7 @@ module Querious
   # - Zero leaked off-GC buffers on early `#close` / cancellation (drains and
   #   releases all queued `RecordBatch`es and unblocks any waiting producer)
   class ChannelBatchStream < RecordBatchStream
-    getter schema : Columnar::Schema
+    getter schema : Arrow::Schema
 
     @channel : Channel(StreamMessage)
     @cancellation : CancellationToken
@@ -51,7 +51,7 @@ module Querious
 
     # Spawns a producer fiber on `context.execution_context` feeding this stream.
     def self.spawn(
-      schema : Columnar::Schema,
+      schema : Arrow::Schema,
       context : TaskContext,
       capacity : Int32 = context.channel_capacity,
       &producer : StreamSender -> Nil
@@ -82,7 +82,7 @@ module Querious
     end
 
     def initialize(
-      @schema : Columnar::Schema,
+      @schema : Arrow::Schema,
       @channel : Channel(StreamMessage),
       @cancellation : CancellationToken = CancellationToken.new,
     )
@@ -115,7 +115,7 @@ module Querious
       @cancellation.cancel
       @channel.close
       while (queued = @channel.receive?)
-        queued.release if queued.is_a?(Columnar::RecordBatch)
+        queued.release if queued.is_a?(Arrow::RecordBatch)
       end
     end
   end

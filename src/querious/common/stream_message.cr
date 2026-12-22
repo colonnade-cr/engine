@@ -1,4 +1,5 @@
-require "querious-columnar"
+require "sync"
+require "querious-common"
 
 module Querious
   {% unless @type.has_constant?("ExecutionError") %}
@@ -79,79 +80,15 @@ module Querious
   end
 
   # Unified message currency flowing through every Querious physical operator.
-  alias StreamMessage = Columnar::RecordBatch | Watermark | CheckpointBarrier | EndOfStream | StreamError
+  alias StreamMessage = Arrow::RecordBatch | Watermark | CheckpointBarrier | EndOfStream | StreamError
 
   # Raised when a query is cooperatively cancelled via `CancellationToken`.
-  class QueryCancelledError < Error
-  end
+  alias QueryCancelledError = Arrow::CancelledError
 
   # Raised when a query exceeds its configured `query_timeout` deadline.
-  class QueryTimeoutError < QueryCancelledError
-  end
+  alias QueryTimeoutError = Arrow::TimeoutError
 
   # Thread-safe cooperative cancellation token shared across a query pipeline,
   # supporting optional wall-clock timeout deadlines.
-  class CancellationToken
-    getter timeout : Time::Span?
-    getter deadline_utc : Time?
-
-    @cancelled = Atomic(Bool).new(false)
-    @reason : String? = nil
-    @mutex = Mutex.new
-
-    def initialize(@timeout : Time::Span? = nil)
-      if t = @timeout
-        @deadline_utc = Time.utc + t
-      end
-    end
-
-    def apply_timeout!(timeout : Time::Span) : Nil
-      @mutex.synchronize do
-        if @deadline_utc.nil?
-          @timeout = timeout
-          @deadline_utc = Time.utc + timeout
-        end
-      end
-    end
-
-    @[AlwaysInline]
-    def cancel(reason : String? = nil) : Nil
-      if reason
-        @mutex.synchronize { @reason ||= reason }
-      end
-      @cancelled.set(true)
-    end
-
-    def reason : String?
-      @mutex.synchronize { @reason }
-    end
-
-    @[AlwaysInline]
-    def timed_out? : Bool
-      if dl = @deadline_utc
-        Time.utc >= dl
-      else
-        false
-      end
-    end
-
-    @[AlwaysInline]
-    def cancelled? : Bool
-      @cancelled.get || timed_out?
-    end
-
-    # Raises `QueryTimeoutError` if the deadline elapsed or `QueryCancelledError`
-    # if cooperatively cancelled. Safe to call in hot operator loops.
-    @[AlwaysInline]
-    def check! : Nil
-      if timed_out?
-        @cancelled.set(true)
-        raise QueryTimeoutError.new("Query timed out after #{@timeout}")
-      end
-      if @cancelled.get
-        r = reason
-        raise QueryCancelledError.new(r ? "Query cancelled: #{r}" : "Query cancelled")
-      end
-    end
-  end
+  alias CancellationToken = Arrow::CancellationToken
 end

@@ -15,7 +15,7 @@ module Querious
       FILE_MAGIC = 0x5149_5043_u32 # "QIPC"
       VERSION    =           1_u16
 
-      def write_schema(io : IO, schema : Columnar::Schema) : Nil
+      def write_schema(io : IO, schema : Arrow::Schema) : Nil
         io.write_bytes(FILE_MAGIC, IO::ByteFormat::LittleEndian)
         io.write_bytes(VERSION, IO::ByteFormat::LittleEndian)
         io.write_bytes(schema.size.to_i32, IO::ByteFormat::LittleEndian)
@@ -33,22 +33,22 @@ module Querious
         end
       end
 
-      def read_schema(io : IO) : Columnar::Schema
+      def read_schema(io : IO) : Arrow::Schema
         magic = io.read_bytes(UInt32, IO::ByteFormat::LittleEndian)
         raise Error.new("Invalid QIPC magic: 0x#{magic.to_s(16)}") unless magic == FILE_MAGIC
         ver = io.read_bytes(UInt16, IO::ByteFormat::LittleEndian)
         raise Error.new("Unsupported QIPC version: #{ver}") unless ver == VERSION
 
         field_count = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
-        fields = Array(Columnar::Field).new(field_count) do
+        fields = Array(Arrow::Field).new(field_count) do
           name_len = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
           name_buf = Bytes.new(name_len)
           io.read_fully(name_buf)
           name = String.new(name_buf)
 
-          kind = Columnar::TypeKind.from_value(io.read_byte.not_nil!)
+          kind = Arrow::TypeKind.from_value(io.read_byte.not_nil!)
           tu_raw = io.read_byte.not_nil!
-          tu = tu_raw == 255_u8 ? nil : Columnar::TimeUnit.from_value(tu_raw)
+          tu = tu_raw == 255_u8 ? nil : Arrow::TimeUnit.from_value(tu_raw)
 
           tz_len = io.read_bytes(Int32, IO::ByteFormat::LittleEndian)
           tz = if tz_len > 0
@@ -60,14 +60,14 @@ module Querious
                end
 
           nullable = io.read_byte.not_nil! != 0_u8
-          dt = Columnar::DataType.new(kind, tu, tz)
-          Columnar::Field.new(name, dt, nullable: nullable)
+          dt = Arrow::DataType.new(kind, tu, tz)
+          Arrow::Field.new(name, dt, nullable: nullable)
         end
 
-        Columnar::Schema.new(fields)
+        Arrow::Schema.new(fields)
       end
 
-      def write_stream(stream : RecordBatchStream, io : IO, pool : Columnar::MemoryPool) : Int64
+      def write_stream(stream : RecordBatchStream, io : IO, pool : Arrow::MemoryPool) : Int64
         write_schema(io, stream.schema)
         rows = 0_i64
         stream.each_batch do |batch|
@@ -90,7 +90,7 @@ module Querious
 
       getter store : IOStore::ObjectStore
       getter path : String
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
 
       def initialize(@store : IOStore::ObjectStore, @path : String)
         @schema = @store.open_read(@path) { |io| IpcCodec.read_schema(io) }
@@ -112,15 +112,15 @@ module Querious
     class IpcScanExec < ExecutionPlan
       getter store : IOStore::ObjectStore
       getter path : String
-      getter full_schema : Columnar::Schema
-      getter schema : Columnar::Schema
+      getter full_schema : Arrow::Schema
+      getter schema : Arrow::Schema
       getter projection : Array(Int32)?
       getter fetch : Int64?
 
       def initialize(
         @store : IOStore::ObjectStore,
         @path : String,
-        @full_schema : Columnar::Schema,
+        @full_schema : Arrow::Schema,
         @projection : Array(Int32)? = nil,
         @fetch : Int64? = nil,
       )

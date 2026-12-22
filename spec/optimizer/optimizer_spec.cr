@@ -5,10 +5,10 @@ include Querious::DSL
 private class PushdownTestTable
   include Querious::TableProvider
 
-  getter schema : Querious::Columnar::Schema
+  getter schema : Arrow::Schema
   @mode : Querious::FilterPushdown
 
-  def initialize(@schema : Querious::Columnar::Schema, @mode : Querious::FilterPushdown)
+  def initialize(@schema : Arrow::Schema, @mode : Querious::FilterPushdown)
   end
 
   def supports_filter_pushdown(filters : Array(Querious::LogicalExpr)) : Array(Querious::FilterPushdown)
@@ -21,12 +21,12 @@ private class PushdownTestTable
 end
 
 describe Querious::LogicalOptimizer do
-  schema = Querious::Columnar::Schema.new([
-    Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp, nullable: false),
-    Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-    Querious::Columnar::Field.new("price", Querious::Columnar::DataType.float64, nullable: false),
-    Querious::Columnar::Field.new("qty", Querious::Columnar::DataType.int64, nullable: false),
-    Querious::Columnar::Field.new("unused", Querious::Columnar::DataType.int64, nullable: true),
+  schema = Arrow::Schema.new([
+    Arrow::Field.new("ts", Arrow::DataType.timestamp, nullable: false),
+    Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+    Arrow::Field.new("price", Arrow::DataType.float64, nullable: false),
+    Arrow::Field.new("qty", Arrow::DataType.int64, nullable: false),
+    Arrow::Field.new("unused", Arrow::DataType.int64, nullable: true),
   ])
 
   it "folds constant expressions and eliminates always-true / always-false filters" do

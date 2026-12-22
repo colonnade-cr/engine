@@ -9,19 +9,19 @@ module Querious
     # block (used by built-in `information_schema` tables with zero extra deps).
     class VirtualTableExec < ExecutionPlan
       getter name : String
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter projection : Array(Int32)?
       getter fetch : Int64?
 
-      @full_schema : Columnar::Schema
-      @producer : Proc(Columnar::MemoryPool, Columnar::RecordBatch?)
+      @full_schema : Arrow::Schema
+      @producer : Proc(Arrow::MemoryPool, Arrow::RecordBatch?)
 
       def initialize(
         @name : String,
-        full_schema : Columnar::Schema,
+        full_schema : Arrow::Schema,
         @projection : Array(Int32)? = nil,
         @fetch : Int64? = nil,
-        &producer : Columnar::MemoryPool -> Columnar::RecordBatch?
+        &producer : Arrow::MemoryPool -> Arrow::RecordBatch?
       )
         @full_schema = full_schema
         @schema = @projection ? full_schema.project(@projection.not_nil!) : full_schema
@@ -45,11 +45,11 @@ module Querious
       end
 
       private class VirtualTableStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
         @projection : Array(Int32)?
         @fetch : Int64?
-        @producer : Proc(Columnar::MemoryPool, Columnar::RecordBatch?)
-        @pool : Columnar::MemoryPool
+        @producer : Proc(Arrow::MemoryPool, Arrow::RecordBatch?)
+        @pool : Arrow::MemoryPool
         @state = 0
 
         def initialize(@schema, @projection, @fetch, @producer, @pool)
@@ -97,14 +97,14 @@ module Querious
   class ViewTable
     include TableProvider
 
-    getter query : SQL::Query
+    getter query : SqlParser::Query
     getter column_aliases : Array(String)
-    getter schema : Columnar::Schema
+    getter schema : Arrow::Schema
     @session : Session
 
     def initialize(
       @session : Session,
-      @query : SQL::Query,
+      @query : SqlParser::Query,
       @column_aliases : Array(String) = [] of String,
     )
       plan = build_plan
@@ -151,11 +151,11 @@ module Querious
   class NdjsonTable
     include TableProvider
 
-    getter schema : Columnar::Schema
+    getter schema : Arrow::Schema
     @store : IOStore::ObjectStore
     @path : String
 
-    def initialize(@store : IOStore::ObjectStore, @path : String, schema : Columnar::Schema? = nil)
+    def initialize(@store : IOStore::ObjectStore, @path : String, schema : Arrow::Schema? = nil)
       @schema = schema || infer_schema
     end
 
@@ -176,8 +176,8 @@ module Querious
       end
     end
 
-    private def infer_schema : Columnar::Schema
-      fields = [] of Columnar::Field
+    private def infer_schema : Arrow::Schema
+      fields = [] of Arrow::Field
       @store.open_read(@path) do |io|
         while line = io.gets
           stripped = line.strip
@@ -185,25 +185,25 @@ module Querious
           obj = JSON.parse(stripped).as_h
           obj.each do |k, v|
             dt = case v.raw
-                 when Bool    then Columnar::DataType.boolean
-                 when Int64   then Columnar::DataType.int64
-                 when Float64 then Columnar::DataType.float64
-                 else              Columnar::DataType.utf8_view
+                 when Bool    then Arrow::DataType.boolean
+                 when Int64   then Arrow::DataType.int64
+                 when Float64 then Arrow::DataType.float64
+                 else              Arrow::DataType.utf8_view
                  end
-            fields << Columnar::Field.new(k, dt, nullable: true)
+            fields << Arrow::Field.new(k, dt, nullable: true)
           end
           break
         end
       end
-      Columnar::Schema.new(fields)
+      Arrow::Schema.new(fields)
     end
 
     def self.read_batch(
       store : IOStore::ObjectStore,
       path : String,
-      schema : Columnar::Schema,
-      pool : Columnar::MemoryPool,
-    ) : Columnar::RecordBatch?
+      schema : Arrow::Schema,
+      pool : Arrow::MemoryPool,
+    ) : Arrow::RecordBatch?
       rows = [] of Hash(String, JSON::Any)
       store.open_read(path) do |io|
         while line = io.gets
@@ -214,12 +214,12 @@ module Querious
       end
       return nil if rows.empty?
 
-      cols = Array(Columnar::ColumnArray).new(schema.size)
+      cols = Array(Arrow::ColumnArray).new(schema.size)
       begin
         schema.fields.each do |field|
           cols << build_col(field, rows, pool)
         end
-        Columnar::RecordBatch.new(schema, cols)
+        Arrow::RecordBatch.new(schema, cols)
       rescue ex
         cols.each(&.release)
         raise ex
@@ -227,18 +227,18 @@ module Querious
     end
 
     private def self.build_col(
-      field : Columnar::Field,
+      field : Arrow::Field,
       rows : Array(Hash(String, JSON::Any)),
-      pool : Columnar::MemoryPool,
-    ) : Columnar::ColumnArray
+      pool : Arrow::MemoryPool,
+    ) : Arrow::ColumnArray
       name = field.name
       case field.data_type.kind
       when .int64?
         vals = rows.map { |r| v = r[name]?; v && !v.raw.nil? ? v.as_i64 : nil }
-        Columnar::Int64Array.from_nullable(vals, pool: pool)
+        Arrow::Int64Array.from_nullable(vals, pool: pool)
       when .int32?
         vals = rows.map { |r| v = r[name]?; v && !v.raw.nil? ? v.as_i64.to_i32 : nil }
-        Columnar::Int32Array.from_nullable(vals, pool: pool)
+        Arrow::Int32Array.from_nullable(vals, pool: pool)
       when .float64?
         vals = rows.map do |r|
           v = r[name]?
@@ -249,13 +249,13 @@ module Querious
             nil
           end
         end
-        Columnar::Float64Array.from_nullable(vals, pool: pool)
+        Arrow::Float64Array.from_nullable(vals, pool: pool)
       when .boolean?
         vals = rows.map { |r| v = r[name]?; v && !v.raw.nil? ? v.as_bool : nil }
-        Columnar::BooleanArray.from_nullable(vals, pool: pool)
+        Arrow::BooleanArray.from_nullable(vals, pool: pool)
       else
         vals = rows.map { |r| v = r[name]?; v && !v.raw.nil? ? (v.as_s? || v.to_s) : nil }
-        Columnar::Utf8ViewArray.from_nullable(vals, pool: pool)
+        Arrow::Utf8ViewArray.from_nullable(vals, pool: pool)
       end
     end
   end
@@ -288,11 +288,11 @@ module Querious
   class EngineInfoSchemaTablesTable
     include TableProvider
 
-    SCHEMA = Columnar::Schema.new([
-      Columnar::Field.new("table_catalog", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("table_schema", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("table_name", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("table_type", Columnar::DataType.utf8_view, nullable: false),
+    SCHEMA = Arrow::Schema.new([
+      Arrow::Field.new("table_catalog", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("table_schema", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("table_name", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("table_type", Arrow::DataType.utf8_view, nullable: false),
     ])
 
     @session : Session
@@ -300,7 +300,7 @@ module Querious
     def initialize(@session : Session)
     end
 
-    def schema : Columnar::Schema
+    def schema : Arrow::Schema
       SCHEMA
     end
 
@@ -332,13 +332,13 @@ module Querious
         end
 
         next nil if names.empty?
-        cols = Array(Columnar::ColumnArray).new(4)
+        cols = Array(Arrow::ColumnArray).new(4)
         begin
-          cols << Columnar::Utf8ViewArray.from_values(catalogs, pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(schemas, pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(names, pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(types, pool: pool)
-          Columnar::RecordBatch.new(SCHEMA, cols)
+          cols << Arrow::Utf8ViewArray.from_values(catalogs, pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(schemas, pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(names, pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(types, pool: pool)
+          Arrow::RecordBatch.new(SCHEMA, cols)
         rescue ex
           cols.each(&.release)
           raise ex
@@ -350,14 +350,14 @@ module Querious
   class EngineInfoSchemaColumnsTable
     include TableProvider
 
-    SCHEMA = Columnar::Schema.new([
-      Columnar::Field.new("table_catalog", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("table_schema", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("table_name", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("column_name", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("ordinal_position", Columnar::DataType.int32, nullable: false),
-      Columnar::Field.new("is_nullable", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("data_type", Columnar::DataType.utf8_view, nullable: false),
+    SCHEMA = Arrow::Schema.new([
+      Arrow::Field.new("table_catalog", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("table_schema", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("table_name", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("column_name", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("ordinal_position", Arrow::DataType.int32, nullable: false),
+      Arrow::Field.new("is_nullable", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("data_type", Arrow::DataType.utf8_view, nullable: false),
     ])
 
     @session : Session
@@ -365,7 +365,7 @@ module Querious
     def initialize(@session : Session)
     end
 
-    def schema : Columnar::Schema
+    def schema : Arrow::Schema
       SCHEMA
     end
 
@@ -401,16 +401,16 @@ module Querious
         end
 
         next nil if col_names.empty?
-        cols = Array(Columnar::ColumnArray).new(7)
+        cols = Array(Arrow::ColumnArray).new(7)
         begin
-          cols << Columnar::Utf8ViewArray.from_values(catalogs, pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(schemas, pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(tables, pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(col_names, pool: pool)
-          cols << Columnar::Int32Array.from_values(ordinals, pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(nullables, pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(data_types, pool: pool)
-          Columnar::RecordBatch.new(SCHEMA, cols)
+          cols << Arrow::Utf8ViewArray.from_values(catalogs, pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(schemas, pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(tables, pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(col_names, pool: pool)
+          cols << Arrow::Int32Array.from_values(ordinals, pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(nullables, pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(data_types, pool: pool)
+          Arrow::RecordBatch.new(SCHEMA, cols)
         rescue ex
           cols.each(&.release)
           raise ex
@@ -422,9 +422,9 @@ module Querious
   class EngineInfoSchemaSchemataTable
     include TableProvider
 
-    SCHEMA = Columnar::Schema.new([
-      Columnar::Field.new("catalog_name", Columnar::DataType.utf8_view, nullable: false),
-      Columnar::Field.new("schema_name", Columnar::DataType.utf8_view, nullable: false),
+    SCHEMA = Arrow::Schema.new([
+      Arrow::Field.new("catalog_name", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("schema_name", Arrow::DataType.utf8_view, nullable: false),
     ])
 
     @session : Session
@@ -432,7 +432,7 @@ module Querious
     def initialize(@session : Session)
     end
 
-    def schema : Columnar::Schema
+    def schema : Arrow::Schema
       SCHEMA
     end
 
@@ -442,11 +442,11 @@ module Querious
         cat_name = session.default_catalog_name
         sch_names = session.default_catalog.schema_names.sort
         next nil if sch_names.empty?
-        cols = Array(Columnar::ColumnArray).new(2)
+        cols = Array(Arrow::ColumnArray).new(2)
         begin
-          cols << Columnar::Utf8ViewArray.from_values(Array(String).new(sch_names.size, cat_name), pool: pool)
-          cols << Columnar::Utf8ViewArray.from_values(sch_names, pool: pool)
-          Columnar::RecordBatch.new(SCHEMA, cols)
+          cols << Arrow::Utf8ViewArray.from_values(Array(String).new(sch_names.size, cat_name), pool: pool)
+          cols << Arrow::Utf8ViewArray.from_values(sch_names, pool: pool)
+          Arrow::RecordBatch.new(SCHEMA, cols)
         rescue ex
           cols.each(&.release)
           raise ex

@@ -1,33 +1,33 @@
 require "../spec_helper"
 
 describe "Querious SQL Frontend, Catalogs & Vectorized UDFs" do
-  sales_schema = Querious::Columnar::Schema.new([
-    Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp, nullable: false),
-    Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: true),
-    Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: true),
-    Querious::Columnar::Field.new("qty", Querious::Columnar::DataType.int64, nullable: false),
+  sales_schema = Arrow::Schema.new([
+    Arrow::Field.new("ts", Arrow::DataType.timestamp, nullable: false),
+    Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: true),
+    Arrow::Field.new("amount", Arrow::DataType.float64, nullable: true),
+    Arrow::Field.new("qty", Arrow::DataType.int64, nullable: false),
   ])
 
   it "respects SQL dialect differences and reports line:col parse errors" do
     # AnsiDialect rejects Postgres `::` cast syntax
-    expect_raises(Querious::SQL::ParseError, /1:9/) do
-      Querious::SQL::Parser.parse("SELECT x::INT FROM t", Querious::SQL::AnsiDialect.new)
+    expect_raises(SqlParser::ParseError, /1:9/) do
+      SqlParser::Parser.parse("SELECT x::INT FROM t", SqlParser::AnsiDialect.new)
     end
 
     # PostgresDialect and StreamingDialect accept `::` cast syntax
-    stmt = Querious::SQL::Parser.parse("SELECT x::FLOAT64 FROM t", Querious::SQL::PostgresDialect.new)
-    stmt.should be_a(Querious::SQL::QueryStatement)
+    stmt = SqlParser::Parser.parse("SELECT x::FLOAT64 FROM t", SqlParser::PostgresDialect.new)
+    stmt.should be_a(SqlParser::QueryStatement)
   end
 
   it "executes full analytical SQL with WHERE, GROUP BY, HAVING, CASE, IS NOT NULL, ORDER BY, LIMIT" do
     with_checked_pool do |pool|
       session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-      batch = Querious::Columnar::RecordBatch.new(sales_schema, [
-        Querious::Columnar::Int64Array.from_values([1_i64, 2_i64, 3_i64, 4_i64, 5_i64], pool: pool, data_type: Querious::Columnar::DataType.timestamp),
-        Querious::Columnar::Utf8ViewArray.from_nullable(["east", "west", "east", "north", nil], pool: pool),
-        Querious::Columnar::Float64Array.from_nullable([10.0, 100.0, 40.0, 20.0, 500.0], pool: pool),
-        Querious::Columnar::Int64Array.from_values([2_i64, 1_i64, 3_i64, 1_i64, 1_i64], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
+      batch = Arrow::RecordBatch.new(sales_schema, [
+        Arrow::Int64Array.from_values([1_i64, 2_i64, 3_i64, 4_i64, 5_i64], pool: pool, data_type: Arrow::DataType.timestamp),
+        Arrow::Utf8ViewArray.from_nullable(["east", "west", "east", "north", nil], pool: pool),
+        Arrow::Float64Array.from_nullable([10.0, 100.0, 40.0, 20.0, 500.0], pool: pool),
+        Arrow::Int64Array.from_values([2_i64, 1_i64, 3_i64, 1_i64, 1_i64], pool: pool),
+      ] of Arrow::ColumnArray)
       tbl = session.register_batches("sales", sales_schema, [batch])
 
       sql = <<-SQL
@@ -50,10 +50,10 @@ describe "Querious SQL Frontend, Catalogs & Vectorized UDFs" do
       b = out[0]
 
       # east: 10*2 + 40*3 = 140.0 ('high'), west: 100*1 = 100.0 ('normal'), north: 20.0 (excluded by HAVING)
-      b["region"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["east", "west"])
-      b["revenue"].as(Querious::Columnar::Float64Array).to_a.should eq([140.0, 100.0])
-      b["orders"].as(Querious::Columnar::Int64Array).to_a.should eq([2_i64, 1_i64])
-      b["tier"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["high", "normal"])
+      b["region"].as(Arrow::Utf8ViewArray).to_a.should eq(["east", "west"])
+      b["revenue"].as(Arrow::Float64Array).to_a.should eq([140.0, 100.0])
+      b["orders"].as(Arrow::Int64Array).to_a.should eq([2_i64, 1_i64])
+      b["tier"].as(Arrow::Utf8ViewArray).to_a.should eq(["high", "normal"])
 
       out.each(&.release)
       tbl.release
@@ -65,30 +65,30 @@ describe "Querious SQL Frontend, Catalogs & Vectorized UDFs" do
       session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
       session.register_schema("analytics")
 
-      users_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("name", Querious::Columnar::DataType.utf8_view, nullable: false),
+      users_schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: false),
       ])
-      orders_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("user_id", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("total", Querious::Columnar::DataType.float64, nullable: false),
+      orders_schema = Arrow::Schema.new([
+        Arrow::Field.new("user_id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("total", Arrow::DataType.float64, nullable: false),
       ])
 
-      u_batch = Querious::Columnar::RecordBatch.new(users_schema, [
-        Querious::Columnar::Int64Array.from_values([1_i64, 2_i64], pool: pool),
-        Querious::Columnar::Utf8ViewArray.from_values(["alice", "bob"], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
-      o_batch = Querious::Columnar::RecordBatch.new(orders_schema, [
-        Querious::Columnar::Int64Array.from_values([1_i64, 1_i64, 2_i64], pool: pool),
-        Querious::Columnar::Float64Array.from_values([25.0, 75.0, 50.0], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
+      u_batch = Arrow::RecordBatch.new(users_schema, [
+        Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+        Arrow::Utf8ViewArray.from_values(["alice", "bob"], pool: pool),
+      ] of Arrow::ColumnArray)
+      o_batch = Arrow::RecordBatch.new(orders_schema, [
+        Arrow::Int64Array.from_values([1_i64, 1_i64, 2_i64], pool: pool),
+        Arrow::Float64Array.from_values([25.0, 75.0, 50.0], pool: pool),
+      ] of Arrow::ColumnArray)
 
       u_tbl = session.register_batches("analytics.users", users_schema, [u_batch])
       o_tbl = session.register_batches("analytics.orders", orders_schema, [o_batch])
 
       # Register a vectorized block ScalarUDF
-      session.register_udf("apply_tax", returns: Querious::Columnar::DataType.float64) do |args, mem_pool|
-        Querious::Columnar::Kernels.mul_scalar(args[0].as(Querious::Columnar::Float64Array), 1.1, mem_pool)
+      session.register_udf("apply_tax", returns: Arrow::DataType.float64) do |args, mem_pool|
+        Arrow::Kernels.mul_scalar(args[0].as(Arrow::Float64Array), 1.1, mem_pool)
       end
 
       query = <<-SQL
@@ -104,17 +104,17 @@ describe "Querious SQL Frontend, Catalogs & Vectorized UDFs" do
       SQL
 
       out = session.collect(session.sql(query))
-      out[0]["name"].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["alice", "bob"])
-      taxed = out[0]["taxed"].as(Querious::Columnar::Float64Array).to_a
+      out[0]["name"].as(Arrow::Utf8ViewArray).to_a.should eq(["alice", "bob"])
+      taxed = out[0]["taxed"].as(Arrow::Float64Array).to_a
       taxed[0].not_nil!.should be_close(110.0, 1e-9)
       taxed[1].not_nil!.should be_close(55.0, 1e-9)
       out.each(&.release)
 
       # Verify EXPLAIN VERBOSE executes cleanly and returns logical, optimized, and physical plans
       exp = session.collect(session.sql("EXPLAIN VERBOSE #{query}"))
-      plan_types = exp[0]["plan_type"].as(Querious::Columnar::Utf8ViewArray).to_a
+      plan_types = exp[0]["plan_type"].as(Arrow::Utf8ViewArray).to_a
       plan_types.should eq(["logical_plan", "optimized_logical_plan", "physical_plan"])
-      exp[0]["plan"].as(Querious::Columnar::Utf8ViewArray)[2].not_nil!.should contain("HashJoinExec")
+      exp[0]["plan"].as(Arrow::Utf8ViewArray)[2].not_nil!.should contain("HashJoinExec")
       exp.each(&.release)
 
       u_tbl.release
@@ -131,12 +131,12 @@ describe "Querious SQL Frontend, Catalogs & Vectorized UDFs" do
       session.register_stream("events", sales_schema, ch)
 
       ctx.spawn do
-        b1 = Querious::Columnar::RecordBatch.new(sales_schema, [
-          Querious::Columnar::Int64Array.from_values([2_i64, 8_i64, 15_i64], pool: pool, data_type: Querious::Columnar::DataType.timestamp),
-          Querious::Columnar::Utf8ViewArray.from_nullable(["east", "east", "west"], pool: pool),
-          Querious::Columnar::Float64Array.from_nullable([10.0, 20.0, 50.0], pool: pool),
-          Querious::Columnar::Int64Array.from_values([1_i64, 1_i64, 1_i64], pool: pool),
-        ] of Querious::Columnar::ColumnArray)
+        b1 = Arrow::RecordBatch.new(sales_schema, [
+          Arrow::Int64Array.from_values([2_i64, 8_i64, 15_i64], pool: pool, data_type: Arrow::DataType.timestamp),
+          Arrow::Utf8ViewArray.from_nullable(["east", "east", "west"], pool: pool),
+          Arrow::Float64Array.from_nullable([10.0, 20.0, 50.0], pool: pool),
+          Arrow::Int64Array.from_values([1_i64, 1_i64, 1_i64], pool: pool),
+        ] of Arrow::ColumnArray)
         ch.send(b1)
         ch.send(Querious::Watermark.new(10_i64))
         ch.send(Querious::Watermark.new(20_i64))
@@ -151,11 +151,11 @@ describe "Querious SQL Frontend, Catalogs & Vectorized UDFs" do
 
       results = [] of {Int64, Int64, String?, Float64?, Int64?}
       session.execute_stream(session.sql(sql)).each_batch do |b|
-        ws = b["window_start"].as(Querious::Columnar::Int64Array)
-        we = b["window_end"].as(Querious::Columnar::Int64Array)
-        reg = b["region"].as(Querious::Columnar::Utf8ViewArray)
-        rev = b["rev"].as(Querious::Columnar::Float64Array)
-        cnt = b["cnt"].as(Querious::Columnar::Int64Array)
+        ws = b["window_start"].as(Arrow::Int64Array)
+        we = b["window_end"].as(Arrow::Int64Array)
+        reg = b["region"].as(Arrow::Utf8ViewArray)
+        rev = b["rev"].as(Arrow::Float64Array)
+        cnt = b["cnt"].as(Arrow::Int64Array)
         b.row_count.times { |i| results << {ws[i].not_nil!, we[i].not_nil!, reg[i], rev[i], cnt[i]} }
         b.release
       end
@@ -172,14 +172,14 @@ describe "Querious SQL Frontend, Catalogs & Vectorized UDFs" do
       ctx = Fiber::ExecutionContext::Parallel.new("sql-iv-join", maximum: 2)
       session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
 
-      clicks_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("click_ts", Querious::Columnar::DataType.timestamp, nullable: false),
-        Querious::Columnar::Field.new("ad_id", Querious::Columnar::DataType.int64, nullable: false),
+      clicks_schema = Arrow::Schema.new([
+        Arrow::Field.new("click_ts", Arrow::DataType.timestamp, nullable: false),
+        Arrow::Field.new("ad_id", Arrow::DataType.int64, nullable: false),
       ])
-      imps_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("imp_ts", Querious::Columnar::DataType.timestamp, nullable: false),
-        Querious::Columnar::Field.new("ad_id", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("campaign", Querious::Columnar::DataType.utf8_view, nullable: false),
+      imps_schema = Arrow::Schema.new([
+        Arrow::Field.new("imp_ts", Arrow::DataType.timestamp, nullable: false),
+        Arrow::Field.new("ad_id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("campaign", Arrow::DataType.utf8_view, nullable: false),
       ])
 
       c_ch = Channel(Querious::StreamMessage).new(4)
@@ -188,19 +188,19 @@ describe "Querious SQL Frontend, Catalogs & Vectorized UDFs" do
       session.register_stream("impressions", imps_schema, i_ch)
 
       ctx.spawn do
-        c_ch.send(Querious::Columnar::RecordBatch.new(clicks_schema, [
-          Querious::Columnar::Int64Array.from_values([15_i64, 40_i64], pool: pool, data_type: Querious::Columnar::DataType.timestamp),
-          Querious::Columnar::Int64Array.from_values([1_i64, 1_i64], pool: pool),
-        ] of Querious::Columnar::ColumnArray))
+        c_ch.send(Arrow::RecordBatch.new(clicks_schema, [
+          Arrow::Int64Array.from_values([15_i64, 40_i64], pool: pool, data_type: Arrow::DataType.timestamp),
+          Arrow::Int64Array.from_values([1_i64, 1_i64], pool: pool),
+        ] of Arrow::ColumnArray))
         c_ch.send(Querious::EndOfStream.new)
       end
 
       ctx.spawn do
-        i_ch.send(Querious::Columnar::RecordBatch.new(imps_schema, [
-          Querious::Columnar::Int64Array.from_values([10_i64], pool: pool, data_type: Querious::Columnar::DataType.timestamp),
-          Querious::Columnar::Int64Array.from_values([1_i64], pool: pool),
-          Querious::Columnar::Utf8ViewArray.from_values(["launch"], pool: pool),
-        ] of Querious::Columnar::ColumnArray))
+        i_ch.send(Arrow::RecordBatch.new(imps_schema, [
+          Arrow::Int64Array.from_values([10_i64], pool: pool, data_type: Arrow::DataType.timestamp),
+          Arrow::Int64Array.from_values([1_i64], pool: pool),
+          Arrow::Utf8ViewArray.from_values(["launch"], pool: pool),
+        ] of Arrow::ColumnArray))
         i_ch.send(Querious::EndOfStream.new)
       end
 
@@ -217,7 +217,7 @@ describe "Querious SQL Frontend, Catalogs & Vectorized UDFs" do
 
       matched_ts = [] of Int64
       session.execute_stream(plan).each_batch do |b|
-        matched_ts.concat(b["click_ts"].as(Querious::Columnar::Int64Array).to_a.compact)
+        matched_ts.concat(b["click_ts"].as(Arrow::Int64Array).to_a.compact)
         b.release
       end
       matched_ts.should eq([15_i64])
@@ -227,19 +227,19 @@ describe "Querious SQL Frontend, Catalogs & Vectorized UDFs" do
   it "supports PERCENTILE, MEDIAN, and COALESCE in SQL queries (including empty tables)" do
     with_checked_pool do |pool|
       session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("v", Querious::Columnar::DataType.int64, nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("v", Arrow::DataType.int64, nullable: false),
       ])
-      batch = Querious::Columnar::RecordBatch.new(schema, [
-        Querious::Columnar::Int64Array.from_values([10_i64, 20_i64, 30_i64, 40_i64, 50_i64], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
+      batch = Arrow::RecordBatch.new(schema, [
+        Arrow::Int64Array.from_values([10_i64, 20_i64, 30_i64, 40_i64, 50_i64], pool: pool),
+      ] of Arrow::ColumnArray)
       session.register_batches("nums", schema, [batch])
 
       out = session.collect(session.sql("SELECT MEDIAN(v) AS p50, PERCENTILE(v, 0.95) AS p95 FROM nums"))
       begin
         out.size.should eq(1)
-        out[0]["p50"].as(Querious::Columnar::Float64Array)[0].not_nil!.should be_close(30.0, 0.01)
-        out[0]["p95"].as(Querious::Columnar::Float64Array)[0].not_nil!.should be_close(48.0, 0.01)
+        out[0]["p50"].as(Arrow::Float64Array)[0].not_nil!.should be_close(30.0, 0.01)
+        out[0]["p95"].as(Arrow::Float64Array)[0].not_nil!.should be_close(48.0, 0.01)
       ensure
         out.each(&.release)
       end
@@ -247,7 +247,7 @@ describe "Querious SQL Frontend, Catalogs & Vectorized UDFs" do
       out_empty = session.collect(session.sql("SELECT COALESCE(PERCENTILE(v, 0.95), 0.0) AS p95 FROM nums WHERE v > 1000"))
       begin
         out_empty.size.should eq(1)
-        out_empty[0]["p95"].as(Querious::Columnar::Float64Array)[0].not_nil!.should be_close(0.0, 0.001)
+        out_empty[0]["p95"].as(Arrow::Float64Array)[0].not_nil!.should be_close(0.0, 0.001)
       ensure
         out_empty.each(&.release)
       end
@@ -258,18 +258,18 @@ describe "Querious SQL Frontend, Catalogs & Vectorized UDFs" do
   it "supports positional GROUP BY 1, 2, SELECT alias GROUP BY, and positional ORDER BY" do
     with_checked_pool do |pool|
       session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("http_request_method", Querious::Columnar::DataType.utf8_view, nullable: true),
-        Querious::Columnar::Field.new("http_method", Querious::Columnar::DataType.utf8_view, nullable: true),
-        Querious::Columnar::Field.new("http_route", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("duration_ns", Querious::Columnar::DataType.int64, nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("http_request_method", Arrow::DataType.utf8_view, nullable: true),
+        Arrow::Field.new("http_method", Arrow::DataType.utf8_view, nullable: true),
+        Arrow::Field.new("http_route", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("duration_ns", Arrow::DataType.int64, nullable: false),
       ])
-      batch = Querious::Columnar::RecordBatch.new(schema, [
-        Querious::Columnar::Utf8ViewArray.from_nullable(["GET", nil, "POST", "GET"], pool: pool),
-        Querious::Columnar::Utf8ViewArray.from_values(["GET", "GET", "POST", "GET"], pool: pool),
-        Querious::Columnar::Utf8ViewArray.from_values(["/orders", "/orders", "/checkout", "/orders"], pool: pool),
-        Querious::Columnar::Int64Array.from_values([100_000_000_i64, 200_000_000_i64, 500_000_000_i64, 300_000_000_i64], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
+      batch = Arrow::RecordBatch.new(schema, [
+        Arrow::Utf8ViewArray.from_nullable(["GET", nil, "POST", "GET"], pool: pool),
+        Arrow::Utf8ViewArray.from_values(["GET", "GET", "POST", "GET"], pool: pool),
+        Arrow::Utf8ViewArray.from_values(["/orders", "/orders", "/checkout", "/orders"], pool: pool),
+        Arrow::Int64Array.from_values([100_000_000_i64, 200_000_000_i64, 500_000_000_i64, 300_000_000_i64], pool: pool),
+      ] of Arrow::ColumnArray)
       session.register_batches("spans", schema, [batch])
 
       # Positional GROUP BY 1, 2 with COALESCE expression + ORDER BY alias
@@ -287,12 +287,12 @@ describe "Querious SQL Frontend, Catalogs & Vectorized UDFs" do
       begin
         out1.size.should eq(1)
         out1[0].row_count.should eq(2)
-        out1[0]["method"].as(Querious::Columnar::Utf8ViewArray)[0].should eq("GET")
-        out1[0]["route"].as(Querious::Columnar::Utf8ViewArray)[0].should eq("/orders")
-        out1[0]["requests"].as(Querious::Columnar::Int64Array)[0].should eq(3_i64)
-        out1[0]["method"].as(Querious::Columnar::Utf8ViewArray)[1].should eq("POST")
-        out1[0]["route"].as(Querious::Columnar::Utf8ViewArray)[1].should eq("/checkout")
-        out1[0]["requests"].as(Querious::Columnar::Int64Array)[1].should eq(1_i64)
+        out1[0]["method"].as(Arrow::Utf8ViewArray)[0].should eq("GET")
+        out1[0]["route"].as(Arrow::Utf8ViewArray)[0].should eq("/orders")
+        out1[0]["requests"].as(Arrow::Int64Array)[0].should eq(3_i64)
+        out1[0]["method"].as(Arrow::Utf8ViewArray)[1].should eq("POST")
+        out1[0]["route"].as(Arrow::Utf8ViewArray)[1].should eq("/checkout")
+        out1[0]["requests"].as(Arrow::Int64Array)[1].should eq(1_i64)
       ensure
         out1.each(&.release)
       end
@@ -310,10 +310,10 @@ describe "Querious SQL Frontend, Catalogs & Vectorized UDFs" do
       begin
         out2.size.should eq(1)
         out2[0].row_count.should eq(2)
-        out2[0]["bucket"].as(Querious::Columnar::Utf8ViewArray)[0].should eq("fast")
-        out2[0]["cnt"].as(Querious::Columnar::Int64Array)[0].should eq(2_i64)
-        out2[0]["bucket"].as(Querious::Columnar::Utf8ViewArray)[1].should eq("slow")
-        out2[0]["cnt"].as(Querious::Columnar::Int64Array)[1].should eq(2_i64)
+        out2[0]["bucket"].as(Arrow::Utf8ViewArray)[0].should eq("fast")
+        out2[0]["cnt"].as(Arrow::Int64Array)[0].should eq(2_i64)
+        out2[0]["bucket"].as(Arrow::Utf8ViewArray)[1].should eq("slow")
+        out2[0]["cnt"].as(Arrow::Int64Array)[1].should eq(2_i64)
       ensure
         out2.each(&.release)
       end

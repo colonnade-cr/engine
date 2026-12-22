@@ -1,11 +1,11 @@
 require "./execution_plan"
 require "../physical_expr/physical_expr"
-require "querious-columnar"
+require "querious-common"
 
 module Querious
   # Schema evolution alignment utilities for reconciling incoming `RecordBatch`es
   # (e.g., from historical Parquet/Vortex files or evolving streaming topics)
-  # against a target `Columnar::Schema`.
+  # against a target `Arrow::Schema`.
   #
   # Supports:
   # - Zero-copy fast path when schema already matches (`!needs_alignment?`)
@@ -14,16 +14,16 @@ module Querious
   # - Safe widening casts (e.g., `Int8/16/32 -> Int64`, `UInt8/16/32 -> UInt64`,
   #   `Float32 -> Float64`, `Int32/64 -> Float64`, `Timestamp` unit widening)
   # - All-null column synthesis for newly added nullable columns across every
-  #   `Columnar::DataType` variant (primitives, temporal, `Utf8View`,
+  #   `Arrow::DataType` variant (primitives, temporal, `Utf8View`,
   #   `BinaryView`, `Decimal128`, `List`, `Struct`, `Map`, `Dictionary`, `Null`)
   module SchemaEvolution
-    alias NullColumnArray = Columnar::NullColumnArray
-    alias BinaryViewNullArray = Columnar::BinaryViewArray
-    alias Decimal128NullArray = Columnar::Decimal128Array
+    alias NullColumnArray = Arrow::NullColumnArray
+    alias BinaryViewNullArray = Arrow::BinaryViewArray
+    alias Decimal128NullArray = Arrow::Decimal128Array
 
     # Returns `false` if `source` and `target` have the exact same column count,
     # names, and `DataType`s in the exact same order; `true` otherwise.
-    def self.needs_alignment?(source : Columnar::Schema, target : Columnar::Schema) : Bool
+    def self.needs_alignment?(source : Arrow::Schema, target : Arrow::Schema) : Bool
       return true unless source.size == target.size
       source.size.times do |i|
         sf = source[i]
@@ -34,7 +34,7 @@ module Querious
     end
 
     # Returns `true` if `source_type` can be safely widened to `target_type`.
-    def self.can_widen?(source_type : Columnar::DataType, target_type : Columnar::DataType) : Bool
+    def self.can_widen?(source_type : Arrow::DataType, target_type : Arrow::DataType) : Bool
       return true if source_type == target_type
       return true if source_type.kind.null?
 
@@ -82,19 +82,19 @@ module Querious
     # backed by `pool`. Does NOT release `batch`; caller remains responsible
     # for releasing both `batch` and the returned `RecordBatch`.
     def self.align_batch(
-      batch : Columnar::RecordBatch,
-      target_schema : Columnar::Schema,
-      pool : Columnar::MemoryPool,
-    ) : Columnar::RecordBatch
+      batch : Arrow::RecordBatch,
+      target_schema : Arrow::Schema,
+      pool : Arrow::MemoryPool,
+    ) : Arrow::RecordBatch
       unless needs_alignment?(batch.schema, target_schema)
         return batch.retain
       end
 
       source_schema = batch.schema
       num_rows = batch.physical_row_count
-      aligned_cols = Array(Columnar::ColumnArray).new(target_schema.size)
-      sel : Columnar::SelectionVector? = nil
-      ops : Columnar::Int8Array? = nil
+      aligned_cols = Array(Arrow::ColumnArray).new(target_schema.size)
+      sel : Arrow::SelectionVector? = nil
+      ops : Arrow::Int8Array? = nil
 
       begin
         target_schema.fields.each do |field|
@@ -118,7 +118,7 @@ module Querious
         sel = batch.selection.try(&.retain)
         ops = batch.ops.try(&.retain)
 
-        Columnar::RecordBatch.new(target_schema, aligned_cols, num_rows, sel, ops)
+        Arrow::RecordBatch.new(target_schema, aligned_cols, num_rows, sel, ops)
       rescue ex
         aligned_cols.each(&.release)
         sel.try(&.release)
@@ -127,22 +127,22 @@ module Querious
       end
     end
 
-    # Synthesizes an all-null `Columnar::ColumnArray` of `data_type` with
+    # Synthesizes an all-null `Arrow::ColumnArray` of `data_type` with
     # `length` rows allocated from `pool`.
     def self.build_null_array(
-      data_type : Columnar::DataType,
+      data_type : Arrow::DataType,
       length : Int32,
-      pool : Columnar::MemoryPool,
-    ) : Columnar::ColumnArray
+      pool : Arrow::MemoryPool,
+    ) : Arrow::ColumnArray
       raise ArgumentError.new("Negative array length: #{length}") if length < 0
       ScalarValue.null(data_type).to_array(length, pool)
     end
 
     private def self.widen_column(
-      src_col : Columnar::ColumnArray,
-      field : Columnar::Field,
-      pool : Columnar::MemoryPool,
-    ) : Columnar::ColumnArray
+      src_col : Arrow::ColumnArray,
+      field : Arrow::Field,
+      pool : Arrow::MemoryPool,
+    ) : Arrow::ColumnArray
       src_type = src_col.data_type
       target_type = field.data_type
 
@@ -154,7 +154,7 @@ module Querious
 
       return build_null_array(target_type, src_col.length, pool) if src_type.kind.null?
 
-      if src_col.is_a?(Columnar::ConstantArray)
+      if src_col.is_a?(Arrow::ConstantArray)
         materialized = Querious.materialize_if_constant(src_col, pool)
         begin
           return widen_materialized(materialized, target_type, pool)
@@ -167,64 +167,64 @@ module Querious
     end
 
     private def self.widen_materialized(
-      src_col : Columnar::ColumnArray,
-      target_type : Columnar::DataType,
-      pool : Columnar::MemoryPool,
-    ) : Columnar::ColumnArray
+      src_col : Arrow::ColumnArray,
+      target_type : Arrow::DataType,
+      pool : Arrow::MemoryPool,
+    ) : Arrow::ColumnArray
       src_type = src_col.data_type
 
       if src_type.kind.dictionary? && target_type.kind.utf8_view?
-        return src_col.as(Columnar::DictionaryArray).decode_utf8(pool)
+        return src_col.as(Arrow::DictionaryArray).decode_utf8(pool)
       end
 
       if src_type.kind.date32? && target_type.kind.timestamp?
-        return widen_date32_to_timestamp(src_col.as(Columnar::Int32Array), target_type, pool)
+        return widen_date32_to_timestamp(src_col.as(Arrow::Int32Array), target_type, pool)
       end
 
       if src_type.kind.timestamp? && target_type.kind.timestamp?
-        return widen_timestamp_unit(src_col.as(Columnar::Int64Array), target_type, pool)
+        return widen_timestamp_unit(src_col.as(Arrow::Int64Array), target_type, pool)
       end
 
       case src_col
-      when Columnar::Int8Array    then widen_primitive(src_col, target_type, pool)
-      when Columnar::Int16Array   then widen_primitive(src_col, target_type, pool)
-      when Columnar::Int32Array   then widen_primitive(src_col, target_type, pool)
-      when Columnar::Int64Array   then widen_primitive(src_col, target_type, pool)
-      when Columnar::UInt8Array   then widen_primitive(src_col, target_type, pool)
-      when Columnar::UInt16Array  then widen_primitive(src_col, target_type, pool)
-      when Columnar::UInt32Array  then widen_primitive(src_col, target_type, pool)
-      when Columnar::UInt64Array  then widen_primitive(src_col, target_type, pool)
-      when Columnar::Float32Array then widen_primitive(src_col, target_type, pool)
+      when Arrow::Int8Array    then widen_primitive(src_col, target_type, pool)
+      when Arrow::Int16Array   then widen_primitive(src_col, target_type, pool)
+      when Arrow::Int32Array   then widen_primitive(src_col, target_type, pool)
+      when Arrow::Int64Array   then widen_primitive(src_col, target_type, pool)
+      when Arrow::UInt8Array   then widen_primitive(src_col, target_type, pool)
+      when Arrow::UInt16Array  then widen_primitive(src_col, target_type, pool)
+      when Arrow::UInt32Array  then widen_primitive(src_col, target_type, pool)
+      when Arrow::UInt64Array  then widen_primitive(src_col, target_type, pool)
+      when Arrow::Float32Array then widen_primitive(src_col, target_type, pool)
       else
         raise TypeError.new("Unsupported widening cast from #{src_type} to #{target_type}")
       end
     end
 
     private def self.widen_primitive(
-      src : Columnar::PrimitiveArray(S),
-      target_type : Columnar::DataType,
-      pool : Columnar::MemoryPool,
-    ) : Columnar::ColumnArray forall S
+      src : Arrow::PrimitiveArray(S),
+      target_type : Arrow::DataType,
+      pool : Arrow::MemoryPool,
+    ) : Arrow::ColumnArray forall S
       case target_type.kind
-      when .int16?   then Columnar::Kernels.cast_numeric(src, Int16, pool, strict: true)
-      when .int32?   then Columnar::Kernels.cast_numeric(src, Int32, pool, strict: true)
-      when .int64?   then Columnar::Kernels.cast_numeric(src, Int64, pool, strict: true)
-      when .uint16?  then Columnar::Kernels.cast_numeric(src, UInt16, pool, strict: true)
-      when .uint32?  then Columnar::Kernels.cast_numeric(src, UInt32, pool, strict: true)
-      when .uint64?  then Columnar::Kernels.cast_numeric(src, UInt64, pool, strict: true)
-      when .float32? then Columnar::Kernels.cast_numeric(src, Float32, pool, strict: true)
-      when .float64? then Columnar::Kernels.cast_numeric(src, Float64, pool, strict: true)
+      when .int16?   then Arrow::Kernels.cast_numeric(src, Int16, pool, strict: true)
+      when .int32?   then Arrow::Kernels.cast_numeric(src, Int32, pool, strict: true)
+      when .int64?   then Arrow::Kernels.cast_numeric(src, Int64, pool, strict: true)
+      when .uint16?  then Arrow::Kernels.cast_numeric(src, UInt16, pool, strict: true)
+      when .uint32?  then Arrow::Kernels.cast_numeric(src, UInt32, pool, strict: true)
+      when .uint64?  then Arrow::Kernels.cast_numeric(src, UInt64, pool, strict: true)
+      when .float32? then Arrow::Kernels.cast_numeric(src, Float32, pool, strict: true)
+      when .float64? then Arrow::Kernels.cast_numeric(src, Float64, pool, strict: true)
       else
         raise TypeError.new("Unsupported numeric widening cast from #{src.data_type} to #{target_type}")
       end
     end
 
     private def self.widen_date32_to_timestamp(
-      src : Columnar::Int32Array,
-      target_type : Columnar::DataType,
-      pool : Columnar::MemoryPool,
-    ) : Columnar::Int64Array
-      unit_per_sec = case (target_type.time_unit || Columnar::TimeUnit::Nanosecond)
+      src : Arrow::Int32Array,
+      target_type : Arrow::DataType,
+      pool : Arrow::MemoryPool,
+    ) : Arrow::Int64Array
+      unit_per_sec = case (target_type.time_unit || Arrow::TimeUnit::Nanosecond)
                      when .second?      then 1_i64
                      when .millisecond? then 1_000_i64
                      when .microsecond? then 1_000_000_i64
@@ -232,7 +232,7 @@ module Querious
                      end
       factor = 86_400_i64 * unit_per_sec
       len = src.length
-      out_buf = Columnar::AlignedBuffer.allocate(len.to_i64 * sizeof(Int64), pool: pool, zero: false)
+      out_buf = Arrow::AlignedBuffer.allocate(len.to_i64 * sizeof(Int64), pool: pool, zero: false)
       begin
         src_ptr = src.values_ptr
         out_ptr = out_buf.as_ptr(Int64)
@@ -240,7 +240,7 @@ module Querious
         len.times do |i|
           out_ptr[i] = (valid && valid.null?(i)) ? 0_i64 : src_ptr[i].to_i64 * factor
         end
-        Columnar::Int64Array.new(out_buf, len, valid.try(&.retain), target_type)
+        Arrow::Int64Array.new(out_buf, len, valid.try(&.retain), target_type)
       rescue ex
         out_buf.release
         raise ex
@@ -248,16 +248,16 @@ module Querious
     end
 
     private def self.widen_timestamp_unit(
-      src : Columnar::Int64Array,
-      target_type : Columnar::DataType,
-      pool : Columnar::MemoryPool,
-    ) : Columnar::Int64Array
+      src : Arrow::Int64Array,
+      target_type : Arrow::DataType,
+      pool : Arrow::MemoryPool,
+    ) : Arrow::Int64Array
       diff = time_unit_rank(target_type.time_unit) - time_unit_rank(src.data_type.time_unit)
       factor = 1_i64
       diff.times { factor *= 1_000_i64 }
 
       len = src.length
-      out_buf = Columnar::AlignedBuffer.allocate(len.to_i64 * sizeof(Int64), pool: pool, zero: false)
+      out_buf = Arrow::AlignedBuffer.allocate(len.to_i64 * sizeof(Int64), pool: pool, zero: false)
       begin
         src_ptr = src.values_ptr
         out_ptr = out_buf.as_ptr(Int64)
@@ -265,15 +265,15 @@ module Querious
         len.times do |i|
           out_ptr[i] = (valid && valid.null?(i)) ? 0_i64 : src_ptr[i] * factor
         end
-        Columnar::Int64Array.new(out_buf, len, valid.try(&.retain), target_type)
+        Arrow::Int64Array.new(out_buf, len, valid.try(&.retain), target_type)
       rescue ex
         out_buf.release
         raise ex
       end
     end
 
-    private def self.time_unit_rank(unit : Columnar::TimeUnit?) : Int32
-      case (unit || Columnar::TimeUnit::Nanosecond)
+    private def self.time_unit_rank(unit : Arrow::TimeUnit?) : Int32
+      case (unit || Arrow::TimeUnit::Nanosecond)
       when .second?      then 0
       when .millisecond? then 1
       when .microsecond? then 2
@@ -290,12 +290,12 @@ module Querious
     # deterministically releases each source batch after alignment.
     class SchemaEvolutionExec < ExecutionPlan
       getter input : ExecutionPlan
-      getter target_schema : Columnar::Schema
+      getter target_schema : Arrow::Schema
 
-      def initialize(@input : ExecutionPlan, @target_schema : Columnar::Schema)
+      def initialize(@input : ExecutionPlan, @target_schema : Arrow::Schema)
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @target_schema
       end
 
@@ -336,17 +336,17 @@ module Querious
       end
 
       private class SchemaEvolutionStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
 
         @input : RecordBatchStream
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
 
-        def initialize(@input : RecordBatchStream, @schema : Columnar::Schema, @pool : Columnar::MemoryPool)
+        def initialize(@input : RecordBatchStream, @schema : Arrow::Schema, @pool : Arrow::MemoryPool)
         end
 
         def next_message : StreamMessage
           msg = @input.next_message
-          return msg unless msg.is_a?(Columnar::RecordBatch)
+          return msg unless msg.is_a?(Arrow::RecordBatch)
 
           begin
             SchemaEvolution.align_batch(msg, @schema, @pool)

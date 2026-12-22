@@ -9,15 +9,15 @@ describe "Querious.define_schema compile-time typed streams" do
   it "streams compile-time typed Row structs from SQL queries with zero leaked buffers" do
     with_checked_pool do |pool|
       session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: true),
-        Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: true),
+        Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
       ])
 
-      batch = Querious::Columnar::RecordBatch.new(schema, [
-        Querious::Columnar::Utf8ViewArray.from_nullable(["east", "west", "east"], pool: pool),
-        Querious::Columnar::Float64Array.from_values([12.5, 40.0, 17.5], pool: pool),
-      ] of Querious::Columnar::ColumnArray)
+      batch = Arrow::RecordBatch.new(schema, [
+        Arrow::Utf8ViewArray.from_nullable(["east", "west", "east"], pool: pool),
+        Arrow::Float64Array.from_values([12.5, 40.0, 17.5], pool: pool),
+      ] of Arrow::ColumnArray)
       tbl = session.register_batches("sales", schema, [batch])
 
       query = session.sql(<<-SQL)
@@ -43,12 +43,12 @@ describe "Querious.define_schema compile-time typed streams" do
   it "validates schema types up front and closes the stream cleanly on mismatch" do
     with_checked_pool do |pool|
       session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-      bad_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("region", Querious::Columnar::DataType.int64, nullable: false), # wrong type!
-        Querious::Columnar::Field.new("revenue", Querious::Columnar::DataType.float64, nullable: false),
-        Querious::Columnar::Field.new("orders", Querious::Columnar::DataType.int64, nullable: false),
+      bad_schema = Arrow::Schema.new([
+        Arrow::Field.new("region", Arrow::DataType.int64, nullable: false), # wrong type!
+        Arrow::Field.new("revenue", Arrow::DataType.float64, nullable: false),
+        Arrow::Field.new("orders", Arrow::DataType.int64, nullable: false),
       ])
-      tbl = session.register_batches("bad", bad_schema, [] of Querious::Columnar::RecordBatch)
+      tbl = session.register_batches("bad", bad_schema, [] of Arrow::RecordBatch)
 
       expect_raises(Querious::TypeError, /expected column region/) do
         session.stream_typed(RegionSummaryRow, session.sql("SELECT * FROM bad"))

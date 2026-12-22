@@ -1,6 +1,6 @@
 require "./logical_plan"
 require "./aggregate_expr"
-require "querious-columnar"
+require "querious-common"
 
 module Querious
   # Event-time interval constraint for streaming `SymmetricHashJoinExec`:
@@ -44,7 +44,7 @@ module Querious
       getter aggr_exprs : Array(LogicalExpr)
       getter window : WindowSpec?
       getter emit_mode : EmitMode
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
 
       def initialize(
         @input : LogicalPlan,
@@ -55,19 +55,19 @@ module Querious
       )
         @emit_mode = emit_mode || (@window ? EmitMode::OnWatermark : EmitMode::Final)
         in_schema = @input.schema
-        fields = [] of Columnar::Field
+        fields = [] of Arrow::Field
 
         if w = @window
           ts_field = in_schema.field(w.time_column)
           unless ts_field.data_type.kind.timestamp? || ts_field.data_type.kind.int64?
             raise TypeError.new("Window time column #{w.time_column.inspect} must be Timestamp or Int64, got #{ts_field.data_type}")
           end
-          fields << Columnar::Field.new("window_start", ts_field.data_type, nullable: false)
-          fields << Columnar::Field.new("window_end", ts_field.data_type, nullable: false)
+          fields << Arrow::Field.new("window_start", ts_field.data_type, nullable: false)
+          fields << Arrow::Field.new("window_end", ts_field.data_type, nullable: false)
         end
 
         @group_exprs.each do |g|
-          fields << Columnar::Field.new(g.output_name, g.data_type(in_schema), nullable: g.nullable?(in_schema))
+          fields << Arrow::Field.new(g.output_name, g.data_type(in_schema), nullable: g.nullable?(in_schema))
         end
 
         @aggr_exprs.each do |a|
@@ -75,10 +75,10 @@ module Querious
           unless unwrapped.is_a?(AggregateExpr)
             raise TypeError.new("Aggregate expression must be an AggregateExpr (optionally aliased), got #{a}")
           end
-          fields << Columnar::Field.new(a.output_name, a.data_type(in_schema), nullable: a.nullable?(in_schema))
+          fields << Arrow::Field.new(a.output_name, a.data_type(in_schema), nullable: a.nullable?(in_schema))
         end
 
-        @schema = Columnar::Schema.new(fields)
+        @schema = Arrow::Schema.new(fields)
       end
 
       protected def initialize(
@@ -87,7 +87,7 @@ module Querious
         @aggr_exprs : Array(LogicalExpr),
         @window : WindowSpec?,
         @emit_mode : EmitMode,
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
       )
       end
 
@@ -129,7 +129,7 @@ module Querious
       getter interval : IntervalBound?
       getter right_suffix : String
       getter filter : LogicalExpr?
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       # Maps each right output column index to its source column index in `right.schema`.
       getter right_output_names : Array(String)
 
@@ -168,7 +168,7 @@ module Querious
         left_nullable = @join_type.right? || @join_type.full?
         right_nullable = @join_type.left? || @join_type.full?
 
-        fields = [] of Columnar::Field
+        fields = [] of Arrow::Field
         used_names = Set(String).new
         ls.fields.each do |f|
           fields << (left_nullable ? f.with_nullable(true) : f)
@@ -181,7 +181,7 @@ module Querious
             out_name = used_names.includes?(f.name) ? "#{f.name}#{@right_suffix}" : f.name
             @right_output_names << out_name
             used_names << out_name
-            fields << Columnar::Field.new(
+            fields << Arrow::Field.new(
               out_name,
               f.data_type,
               nullable: right_nullable || f.nullable?,
@@ -191,7 +191,7 @@ module Querious
           end
         end
 
-        @schema = Columnar::Schema.new(fields)
+        @schema = Arrow::Schema.new(fields)
       end
 
       protected def initialize(
@@ -201,7 +201,7 @@ module Querious
         @join_type : JoinType,
         @interval : IntervalBound?,
         @right_suffix : String,
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
         @right_output_names : Array(String),
         @filter : LogicalExpr? = nil,
       )

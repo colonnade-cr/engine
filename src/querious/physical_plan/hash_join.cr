@@ -1,6 +1,7 @@
+require "sync"
 require "./execution_plan"
 require "../expr/stateful_plans"
-require "querious-columnar"
+require "querious-common"
 
 module Querious
   module Physical
@@ -17,13 +18,13 @@ module Querious
       getter left_key_indices : Array(Int32)
       getter right_key_indices : Array(Int32)
       getter join_type : JoinType
-      getter full_schema : Columnar::Schema
-      getter schema : Columnar::Schema
+      getter full_schema : Arrow::Schema
+      getter schema : Arrow::Schema
       getter? build_left : Bool
       getter? preserve_dictionary : Bool
       getter output_projection : Array(Int32)?
 
-      @build_mutex = Mutex.new
+      @build_mutex = Sync::Mutex.new
       @shared_builds = {} of UInt64 => SharedBuildCoordinator
 
       def initialize(
@@ -32,7 +33,7 @@ module Querious
         @left_key_indices : Array(Int32),
         @right_key_indices : Array(Int32),
         @join_type : JoinType,
-        @full_schema : Columnar::Schema,
+        @full_schema : Arrow::Schema,
         @build_left : Bool = false,
         @preserve_dictionary : Bool = false,
         @output_projection : Array(Int32)? = nil,
@@ -267,18 +268,18 @@ module Querious
           v.to_u64
         end
 
-        def self.try_build(col : Columnar::ColumnArray, row_count : Int32) : DenseIntJoinIndex?
+        def self.try_build(col : Arrow::ColumnArray, row_count : Int32) : DenseIntJoinIndex?
           return nil if row_count <= 0
           case col
-          when Columnar::Int64Array  then try_build_typed(col, row_count)
-          when Columnar::Int32Array  then try_build_typed(col, row_count)
-          when Columnar::UInt64Array then try_build_typed(col, row_count)
-          when Columnar::UInt32Array then try_build_typed(col, row_count)
-          else                            nil
+          when Arrow::Int64Array  then try_build_typed(col, row_count)
+          when Arrow::Int32Array  then try_build_typed(col, row_count)
+          when Arrow::UInt64Array then try_build_typed(col, row_count)
+          when Arrow::UInt32Array then try_build_typed(col, row_count)
+          else                         nil
           end
         end
 
-        private def self.try_build_typed(col : Columnar::PrimitiveArray(T), row_count : Int32) : DenseIntJoinIndex? forall T
+        private def self.try_build_typed(col : Arrow::PrimitiveArray(T), row_count : Int32) : DenseIntJoinIndex? forall T
           ptr = col.values_ptr
           has_nulls = col.null_count > 0
           has_any = false
@@ -375,18 +376,18 @@ module Querious
           end
         end
 
-        def self.try_build(col : Columnar::ColumnArray, row_count : Int32) : SmallIntJoinIndex?
+        def self.try_build(col : Arrow::ColumnArray, row_count : Int32) : SmallIntJoinIndex?
           return nil if row_count <= 0 || row_count > MAX_ROWS
           case col
-          when Columnar::Int64Array  then try_build_typed(col, row_count)
-          when Columnar::Int32Array  then try_build_typed(col, row_count)
-          when Columnar::UInt64Array then try_build_typed(col, row_count)
-          when Columnar::UInt32Array then try_build_typed(col, row_count)
-          else                            nil
+          when Arrow::Int64Array  then try_build_typed(col, row_count)
+          when Arrow::Int32Array  then try_build_typed(col, row_count)
+          when Arrow::UInt64Array then try_build_typed(col, row_count)
+          when Arrow::UInt32Array then try_build_typed(col, row_count)
+          else                         nil
           end
         end
 
-        private def self.try_build_typed(col : Columnar::PrimitiveArray(T), row_count : Int32) : SmallIntJoinIndex? forall T
+        private def self.try_build_typed(col : Arrow::PrimitiveArray(T), row_count : Int32) : SmallIntJoinIndex? forall T
           ptr = col.values_ptr
           has_nulls = col.null_count > 0
           non_null_count = row_count - col.null_count
@@ -445,8 +446,8 @@ module Querious
       # batch to all probe partitions, and deterministically releases all build
       # resources when the final probe partition finishes or closes.
       private class SharedBuildCoordinator
-        getter build_batch : Columnar::RecordBatch? = nil
-        getter table : Columnar::FlatGroupTable? = nil
+        getter build_batch : Arrow::RecordBatch? = nil
+        getter table : Querious::FlatGroupTable? = nil
         getter dense_index : DenseIntJoinIndex? = nil
         getter small_index : SmallIntJoinIndex? = nil
         getter build_rows_by_group = [] of Array(Int32)
@@ -461,17 +462,17 @@ module Querious
         @join_type : JoinType
         @build_left : Bool
         @context : TaskContext
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
         @cancellation : CancellationToken
         @disk : DiskManager?
         @spill_budget : Int64?
         @on_cleanup : Proc(Nil)
         @single_raw_key : Bool = false
-        @reservation : Columnar::MemoryReservation
+        @reservation : Arrow::MemoryReservation
 
-        @build_mutex = Mutex.new
-        @matched_mutex = Mutex.new
-        @state_mutex = Mutex.new
+        @build_mutex = Sync::Mutex.new
+        @matched_mutex = Sync::Mutex.new
+        @state_mutex = Sync::Mutex.new
         @built = false
         @build_error : Exception? = nil
         @total_partitions : Int32
@@ -484,7 +485,7 @@ module Querious
         def initialize(
           @build_plan,
           @build_keys,
-          probe_schema : Columnar::Schema,
+          probe_schema : Arrow::Schema,
           probe_keys : Array(Int32),
           @join_type,
           @build_left,
@@ -496,7 +497,7 @@ module Querious
           @cancellation = @context.cancellation
           @disk = @context.disk_manager
           @spill_budget = @context.spill_memory_budget
-          @reservation = Columnar::MemoryReservation.new(@pool)
+          @reservation = Arrow::MemoryReservation.new(@pool)
           @total_partitions = total_probe_partitions
           @build_part_spills = Array(Array(SpillFile)).new(HashJoinStream::SPILL_PARTITIONS) { [] of SpillFile }
 
@@ -555,7 +556,7 @@ module Querious
           end
         end
 
-        def finish_partition(emit_unmatched : Bool, &block : Columnar::RecordBatch, Array(Bool) -> Nil) : Nil
+        def finish_partition(emit_unmatched : Bool, &block : Arrow::RecordBatch, Array(Bool) -> Nil) : Nil
           is_normal_last = false
           should_release = false
           @state_mutex.synchronize do
@@ -588,7 +589,7 @@ module Querious
 
         private def build_once! : Nil
           bstream = @build_plan.execute(0, @context)
-          chunks = [] of Columnar::RecordBatch
+          chunks = [] of Arrow::RecordBatch
           build_bytes = 0_i64
           budget = @spill_budget
           # Multi-partition Grace spill is supported for joins that do not need
@@ -630,7 +631,7 @@ module Querious
             dense = if chunks.size == 1 && !chunks[0].filtered?
                       chunks[0].retain
                     else
-                      Columnar::Kernels.concat_batches(chunks, bstream.schema, @pool)
+                      Arrow::Kernels.concat_batches(chunks, bstream.schema, @pool)
                     end
             build_index_from_batch!(dense)
           ensure
@@ -639,7 +640,7 @@ module Querious
           end
         end
 
-        private def build_index_from_batch!(dense : Columnar::RecordBatch) : Nil
+        private def build_index_from_batch!(dense : Arrow::RecordBatch) : Nil
           @build_batch = dense
           if !@build_left && (@join_type.right? || @join_type.full?)
             @right_matched = Array(Bool).new(dense.row_count, false)
@@ -666,20 +667,20 @@ module Querious
           meta_bytes = dense.row_count.to_i64 * 16_i64
           @reservation.grow(meta_bytes) if meta_bytes > 0
 
-          tbl = Columnar::FlatGroupTable.new(Math.max(64, dense.row_count * 2), pool: @pool)
+          tbl = Querious::FlatGroupTable.new(Math.max(64, dense.row_count * 2), pool: @pool)
           @table = tbl
 
           if @single_raw_key
             build_single_raw(dense[@build_keys[0]], dense.row_count, tbl)
           else
             key_cols = @build_keys.map { |idx| dense[idx] }
-            encoded = Columnar::RowEncoder.encode(key_cols, dense.row_count, @pool)
+            encoded = Arrow::RowEncoder.encode(key_cols, dense.row_count, @pool)
             begin
               dense.row_count.times do |r|
                 next if key_cols.any? { |c| c.null?(r) }
                 ptr = encoded.row_ptr(r)
                 len = encoded.row_len(r)
-                h = Columnar::RowEncoder.hash_bytes(ptr, len)
+                h = Arrow::RowEncoder.hash_bytes(ptr, len)
                 gid, inserted = tbl.find_or_insert(ptr, len, h)
                 record_build_row(gid, inserted, r)
               end
@@ -689,25 +690,25 @@ module Querious
           end
         end
 
-        private def build_single_raw(col : Columnar::ColumnArray, row_count : Int32, tbl : Columnar::FlatGroupTable) : Nil
+        private def build_single_raw(col : Arrow::ColumnArray, row_count : Int32, tbl : Querious::FlatGroupTable) : Nil
           has_nulls = col.null_count > 0
           case col
-          when Columnar::Utf8ViewArray
+          when Arrow::Utf8ViewArray
             row_count.times do |r|
               next if has_nulls && col.null?(r)
               raw = col.raw_bytes(r)
-              h = Columnar::RowEncoder.hash_bytes(raw.to_unsafe, raw.size)
+              h = Arrow::RowEncoder.hash_bytes(raw.to_unsafe, raw.size)
               gid, inserted = tbl.find_or_insert(raw.to_unsafe, raw.size, h)
               record_build_row(gid, inserted, r)
             end
-          when Columnar::Int64Array  then insert_prim_keys(col, row_count, tbl, has_nulls)
-          when Columnar::UInt64Array then insert_prim_keys(col, row_count, tbl, has_nulls)
-          when Columnar::Int32Array  then insert_prim_keys(col, row_count, tbl, has_nulls)
-          when Columnar::UInt32Array then insert_prim_keys(col, row_count, tbl, has_nulls)
+          when Arrow::Int64Array  then insert_prim_keys(col, row_count, tbl, has_nulls)
+          when Arrow::UInt64Array then insert_prim_keys(col, row_count, tbl, has_nulls)
+          when Arrow::Int32Array  then insert_prim_keys(col, row_count, tbl, has_nulls)
+          when Arrow::UInt32Array then insert_prim_keys(col, row_count, tbl, has_nulls)
           end
         end
 
-        private def insert_prim_keys(col : Columnar::PrimitiveArray(T), row_count : Int32, tbl : Columnar::FlatGroupTable, has_nulls : Bool) : Nil forall T
+        private def insert_prim_keys(col : Arrow::PrimitiveArray(T), row_count : Int32, tbl : Querious::FlatGroupTable, has_nulls : Bool) : Nil forall T
           ptr = col.values_ptr
           row_count.times do |r|
             next if has_nulls && col.null?(r)
@@ -757,18 +758,18 @@ module Querious
       end
 
       private class HashJoinStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
 
         SPILL_PARTITIONS = 8
 
         @left_stream : RecordBatchStream?
         @right_stream : RecordBatchStream?
-        @left_schema : Columnar::Schema
-        @right_schema : Columnar::Schema
+        @left_schema : Arrow::Schema
+        @right_schema : Arrow::Schema
         @left_keys : Array(Int32)
         @right_keys : Array(Int32)
         @join_type : JoinType
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
         @build_left : Bool
         @cancellation : CancellationToken
         @disk : DiskManager?
@@ -780,7 +781,7 @@ module Querious
         @out_col_idx : Array(Int32)
         @has_projected_build_cols : Bool
         @shared_released = Atomic(Bool).new(false)
-        @reservation : Columnar::MemoryReservation
+        @reservation : Arrow::MemoryReservation
         @single_raw_key : Bool = false
 
         @built = false
@@ -789,8 +790,8 @@ module Querious
         @build_part_spills = Array(Array(SpillFile)).new(SPILL_PARTITIONS) { [] of SpillFile }
         @probe_part_spills = Array(Array(SpillFile)).new(SPILL_PARTITIONS) { [] of SpillFile }
         @closed = Atomic(Bool).new(false)
-        @build_batch : Columnar::RecordBatch? = nil
-        @table : Columnar::FlatGroupTable? = nil
+        @build_batch : Arrow::RecordBatch? = nil
+        @table : Querious::FlatGroupTable? = nil
         @dense_index : DenseIntJoinIndex? = nil
         @small_index : SmallIntJoinIndex? = nil
         @build_rows_by_group = [] of Array(Int32)
@@ -817,7 +818,7 @@ module Querious
           @preserve_dictionary = false,
           @output_projection = nil,
         )
-          @reservation = Columnar::MemoryReservation.new(@pool)
+          @reservation = Arrow::MemoryReservation.new(@pool)
           if @left_keys.size == 1 && @right_keys.size == 1
             lt = @left_schema[@left_keys[0]].data_type
             rt = @right_schema[@right_keys[0]].data_type
@@ -855,7 +856,7 @@ module Querious
           @has_projected_build_cols = @out_is_build.any?
         end
 
-        def self.raw_key_supported?(dt : Columnar::DataType) : Bool
+        def self.raw_key_supported?(dt : Arrow::DataType) : Bool
           case dt.kind
           when .utf8_view?, .int64?, .uint64?, .int32?, .uint32?, .timestamp?, .duration?, .date32?
             true
@@ -875,24 +876,24 @@ module Querious
         end
 
         def self.partition_batch_to_disk(
-          raw_batch : Columnar::RecordBatch,
+          raw_batch : Arrow::RecordBatch,
           key_indices : Array(Int32),
           dest_spills : Array(Array(SpillFile)),
           disk : DiskManager,
-          pool : Columnar::MemoryPool,
-          expected_schema : Columnar::Schema? = nil,
+          pool : Arrow::MemoryPool,
+          expected_schema : Arrow::Schema? = nil,
         ) : Nil
-          dense = raw_batch.filtered? ? Columnar::Kernels.compact(raw_batch, pool) : raw_batch.retain
+          dense = raw_batch.filtered? ? Arrow::Kernels.compact(raw_batch, pool) : raw_batch.retain
           begin
             key_cols = key_indices.map { |idx| dense[idx] }
-            encoded = Columnar::RowEncoder.encode(key_cols, dense.row_count, pool)
+            encoded = Arrow::RowEncoder.encode(key_cols, dense.row_count, pool)
             buckets = Array(Array(UInt32)).new(SPILL_PARTITIONS) { [] of UInt32 }
             begin
               dense.row_count.times do |r|
                 if key_cols.any? { |c| c.null?(r) }
                   buckets[0] << r.to_u32
                 else
-                  h = Columnar::RowEncoder.hash_bytes(encoded.row_ptr(r), encoded.row_len(r))
+                  h = Arrow::RowEncoder.hash_bytes(encoded.row_ptr(r), encoded.row_len(r))
                   buckets[(h % SPILL_PARTITIONS.to_u64).to_i32] << r.to_u32
                 end
               end
@@ -904,16 +905,16 @@ module Querious
             SPILL_PARTITIONS.times do |p|
               rows = buckets[p]
               next if rows.empty?
-              sel = Columnar::SelectionVector.from_indices(rows, pool: pool)
+              sel = Arrow::SelectionVector.from_indices(rows, pool: pool)
               begin
-                cols = Array(Columnar::ColumnArray).new(dense.columns.size)
+                cols = Array(Arrow::ColumnArray).new(dense.columns.size)
                 begin
                   dense.columns.each_with_index do |c, ci|
-                    taken = Columnar::Kernels.take(c, sel, pool)
+                    taken = Arrow::Kernels.take(c, sel, pool)
                     if expected_schema &&
-                       taken.is_a?(Columnar::DictionaryArray) &&
+                       taken.is_a?(Arrow::DictionaryArray) &&
                        !target_schema[ci].data_type.kind.dictionary? &&
-                       taken.values.is_a?(Columnar::Utf8ViewArray)
+                       taken.values.is_a?(Arrow::Utf8ViewArray)
                       begin
                         cols << taken.decode_utf8(pool)
                       ensure
@@ -923,7 +924,7 @@ module Querious
                       cols << taken
                     end
                   end
-                  part_batch = Columnar::RecordBatch.new(target_schema, cols, rows.size, nil)
+                  part_batch = Arrow::RecordBatch.new(target_schema, cols, rows.size, nil)
                 rescue ex
                   cols.each(&.release)
                   raise ex
@@ -950,11 +951,11 @@ module Querious
           (@build_left ? @left_stream : @right_stream).not_nil!
         end
 
-        private def build_schema : Columnar::Schema
+        private def build_schema : Arrow::Schema
           @build_left ? @left_schema : @right_schema
         end
 
-        private def probe_schema : Columnar::Schema
+        private def probe_schema : Arrow::Schema
           @build_left ? @right_schema : @left_schema
         end
 
@@ -992,7 +993,7 @@ module Querious
               end
               @ready << EndOfStream.new
               return @ready.shift
-            when Columnar::RecordBatch
+            when Arrow::RecordBatch
               begin
                 next if msg.empty?
                 if joined = probe_batch(msg)
@@ -1015,7 +1016,7 @@ module Querious
           release_shared_partition!(emit_unmatched: false)
           until @ready.empty?
             msg = @ready.shift
-            msg.release if msg.is_a?(Columnar::RecordBatch)
+            msg.release if msg.is_a?(Arrow::RecordBatch)
           end
           @left_stream.try(&.close)
           @right_stream.try(&.close)
@@ -1067,7 +1068,7 @@ module Querious
 
           bstream = build_stream
           bkeys = build_keys
-          chunks = [] of Columnar::RecordBatch
+          chunks = [] of Arrow::RecordBatch
           build_bytes = 0_i64
           budget = @spill_budget
           can_spill = !@disk.nil? && !budget.nil?
@@ -1122,7 +1123,7 @@ module Querious
             dense = if chunks.size == 1 && !chunks[0].filtered?
                       chunks[0].retain
                     else
-                      Columnar::Kernels.concat_batches(chunks, bstream.schema, @pool)
+                      Arrow::Kernels.concat_batches(chunks, bstream.schema, @pool)
                     end
             build_index_from_batch!(dense)
           ensure
@@ -1130,7 +1131,7 @@ module Querious
           end
         end
 
-        private def build_index_from_batch!(dense : Columnar::RecordBatch) : Nil
+        private def build_index_from_batch!(dense : Arrow::RecordBatch) : Nil
           bkeys = build_keys
           @build_batch = dense
           if !@build_left && (@join_type.right? || @join_type.full?)
@@ -1159,20 +1160,20 @@ module Querious
           meta_bytes = dense.row_count.to_i64 * 16_i64
           @reservation.grow(meta_bytes) if meta_bytes > 0
 
-          tbl = Columnar::FlatGroupTable.new(Math.max(64, dense.row_count * 2), pool: @pool)
+          tbl = Querious::FlatGroupTable.new(Math.max(64, dense.row_count * 2), pool: @pool)
           @table = tbl
 
           if @single_raw_key
             build_single_raw(dense[bkeys[0]], dense.row_count, tbl)
           else
             key_cols = bkeys.map { |idx| dense[idx] }
-            encoded = Columnar::RowEncoder.encode(key_cols, dense.row_count, @pool)
+            encoded = Arrow::RowEncoder.encode(key_cols, dense.row_count, @pool)
             begin
               dense.row_count.times do |r|
                 next if any_null?(key_cols, r)
                 ptr = encoded.row_ptr(r)
                 len = encoded.row_len(r)
-                h = Columnar::RowEncoder.hash_bytes(ptr, len)
+                h = Arrow::RowEncoder.hash_bytes(ptr, len)
                 gid, inserted = tbl.find_or_insert(ptr, len, h)
                 record_build_row(gid, inserted, r)
               end
@@ -1183,10 +1184,10 @@ module Querious
         end
 
         private def partition_batch_to_disk(
-          raw_batch : Columnar::RecordBatch,
+          raw_batch : Arrow::RecordBatch,
           key_indices : Array(Int32),
           dest_spills : Array(Array(SpillFile)),
-          expected_schema : Columnar::Schema? = nil,
+          expected_schema : Arrow::Schema? = nil,
         ) : Nil
           HashJoinStream.partition_batch_to_disk(raw_batch, key_indices, dest_spills, @disk.not_nil!, @pool, expected_schema)
         end
@@ -1206,7 +1207,7 @@ module Querious
             next if bspills.empty? && pspills.empty?
 
             # Load partition p build side
-            bchunks = [] of Columnar::RecordBatch
+            bchunks = [] of Arrow::RecordBatch
             begin
               bspills.each do |sf|
                 reader = disk.open_spill_reader(sf, bschema, @pool)
@@ -1221,7 +1222,7 @@ module Querious
               end
 
               unless bchunks.empty?
-                dense = bchunks.size == 1 ? bchunks[0].retain : Columnar::Kernels.concat_batches(bchunks, bschema, @pool)
+                dense = bchunks.size == 1 ? bchunks[0].retain : Arrow::Kernels.concat_batches(bchunks, bschema, @pool)
                 build_index_from_batch!(dense)
               end
             ensure
@@ -1278,29 +1279,29 @@ module Querious
           end
         end
 
-        private def build_single_raw(col : Columnar::ColumnArray, row_count : Int32, tbl : Columnar::FlatGroupTable) : Nil
+        private def build_single_raw(col : Arrow::ColumnArray, row_count : Int32, tbl : Querious::FlatGroupTable) : Nil
           has_nulls = col.null_count > 0
           case col
-          when Columnar::Utf8ViewArray
+          when Arrow::Utf8ViewArray
             row_count.times do |r|
               next if has_nulls && col.null?(r)
               raw = col.raw_bytes(r)
-              h = Columnar::RowEncoder.hash_bytes(raw.to_unsafe, raw.size)
+              h = Arrow::RowEncoder.hash_bytes(raw.to_unsafe, raw.size)
               gid, inserted = tbl.find_or_insert(raw.to_unsafe, raw.size, h)
               record_build_row(gid, inserted, r)
             end
-          when Columnar::Int64Array
+          when Arrow::Int64Array
             insert_prim_keys(col, row_count, tbl, has_nulls)
-          when Columnar::UInt64Array
+          when Arrow::UInt64Array
             insert_prim_keys(col, row_count, tbl, has_nulls)
-          when Columnar::Int32Array
+          when Arrow::Int32Array
             insert_prim_keys(col, row_count, tbl, has_nulls)
-          when Columnar::UInt32Array
+          when Arrow::UInt32Array
             insert_prim_keys(col, row_count, tbl, has_nulls)
           end
         end
 
-        private def insert_prim_keys(col : Columnar::PrimitiveArray(T), row_count : Int32, tbl : Columnar::FlatGroupTable, has_nulls : Bool) : Nil forall T
+        private def insert_prim_keys(col : Arrow::PrimitiveArray(T), row_count : Int32, tbl : Querious::FlatGroupTable, has_nulls : Bool) : Nil forall T
           ptr = col.values_ptr
           row_count.times do |r|
             next if has_nulls && col.null?(r)
@@ -1332,8 +1333,8 @@ module Querious
           h ^ (h >> 31)
         end
 
-        private def probe_batch(raw_probe : Columnar::RecordBatch) : Columnar::RecordBatch?
-          probe = raw_probe.filtered? ? Columnar::Kernels.compact(raw_probe, @pool) : raw_probe.retain
+        private def probe_batch(raw_probe : Arrow::RecordBatch) : Arrow::RecordBatch?
+          probe = raw_probe.filtered? ? Arrow::Kernels.compact(raw_probe, @pool) : raw_probe.retain
           begin
             row_count = probe.row_count
             pkeys = probe_keys
@@ -1392,7 +1393,7 @@ module Querious
                 probe_is_identity = probe_single_raw(probe[pkeys[0]], row_count, tbl, probe_indices, build_indices)
               else
                 key_cols = pkeys.map { |idx| probe[idx] }
-                encoded = Columnar::RowEncoder.encode(key_cols, row_count, @pool)
+                encoded = Arrow::RowEncoder.encode(key_cols, row_count, @pool)
                 begin
                   row_count.times do |pr|
                     if any_null?(key_cols, pr)
@@ -1408,7 +1409,7 @@ module Querious
 
                     ptr = encoded.row_ptr(pr)
                     len = encoded.row_len(pr)
-                    h = Columnar::RowEncoder.hash_bytes(ptr, len)
+                    h = Arrow::RowEncoder.hash_bytes(ptr, len)
 
                     if gid = tbl.find(ptr, len, h)
                       matches = @build_rows_by_group[gid]
@@ -1467,13 +1468,13 @@ module Querious
         end
 
         private def probe_inner_unique_dense(
-          probe : Columnar::RecordBatch,
-          col : Columnar::ColumnArray,
+          probe : Arrow::RecordBatch,
+          col : Arrow::ColumnArray,
           row_count : Int32,
           dense_idx : DenseIntJoinIndex,
-        ) : Columnar::RecordBatch?
-          probe_sel_buf = Columnar::AlignedBuffer.allocate(row_count * sizeof(UInt32), pool: @pool, zero: false)
-          build_sel_buf = Columnar::AlignedBuffer.allocate(row_count * sizeof(UInt32), pool: @pool, zero: false)
+        ) : Arrow::RecordBatch?
+          probe_sel_buf = Arrow::AlignedBuffer.allocate(row_count * sizeof(UInt32), pool: @pool, zero: false)
+          build_sel_buf = Arrow::AlignedBuffer.allocate(row_count * sizeof(UInt32), pool: @pool, zero: false)
           probe_buf_owned = true
           build_buf_owned = true
           p_ptr = probe_sel_buf.as_ptr(UInt32)
@@ -1482,13 +1483,13 @@ module Querious
 
           begin
             out_n = case col
-                    when Columnar::Int64Array
+                    when Arrow::Int64Array
                       probe_inner_unique_dense_typed(col, row_count, dense_idx, p_ptr, b_ptr, has_nulls)
-                    when Columnar::Int32Array
+                    when Arrow::Int32Array
                       probe_inner_unique_dense_typed(col, row_count, dense_idx, p_ptr, b_ptr, has_nulls)
-                    when Columnar::UInt64Array
+                    when Arrow::UInt64Array
                       probe_inner_unique_dense_typed(col, row_count, dense_idx, p_ptr, b_ptr, has_nulls)
-                    when Columnar::UInt32Array
+                    when Arrow::UInt32Array
                       probe_inner_unique_dense_typed(col, row_count, dense_idx, p_ptr, b_ptr, has_nulls)
                     else
                       0
@@ -1503,15 +1504,15 @@ module Querious
             end
 
             probe_is_identity = (out_n == row_count)
-            build_sel = Columnar::SelectionVector.new(build_sel_buf, out_n)
+            build_sel = Arrow::SelectionVector.new(build_sel_buf, out_n)
             build_buf_owned = false
-            probe_sel : Columnar::SelectionVector? = if probe_is_identity
+            probe_sel : Arrow::SelectionVector? = if probe_is_identity
               probe_sel_buf.release
               probe_buf_owned = false
               nil
             else
               probe_buf_owned = false
-              Columnar::SelectionVector.new(probe_sel_buf, out_n)
+              Arrow::SelectionVector.new(probe_sel_buf, out_n)
             end
 
             begin
@@ -1529,13 +1530,13 @@ module Querious
         end
 
         private def probe_inner_unique_small(
-          probe : Columnar::RecordBatch,
-          col : Columnar::ColumnArray,
+          probe : Arrow::RecordBatch,
+          col : Arrow::ColumnArray,
           row_count : Int32,
           small_idx : SmallIntJoinIndex,
-        ) : Columnar::RecordBatch?
-          probe_sel_buf = Columnar::AlignedBuffer.allocate(row_count * sizeof(UInt32), pool: @pool, zero: false)
-          build_sel_buf = Columnar::AlignedBuffer.allocate(row_count * sizeof(UInt32), pool: @pool, zero: false)
+        ) : Arrow::RecordBatch?
+          probe_sel_buf = Arrow::AlignedBuffer.allocate(row_count * sizeof(UInt32), pool: @pool, zero: false)
+          build_sel_buf = Arrow::AlignedBuffer.allocate(row_count * sizeof(UInt32), pool: @pool, zero: false)
           probe_buf_owned = true
           build_buf_owned = true
           p_ptr = probe_sel_buf.as_ptr(UInt32)
@@ -1544,13 +1545,13 @@ module Querious
 
           begin
             out_n = case col
-                    when Columnar::Int64Array
+                    when Arrow::Int64Array
                       probe_inner_unique_small_typed(col, row_count, small_idx, p_ptr, b_ptr, has_nulls)
-                    when Columnar::Int32Array
+                    when Arrow::Int32Array
                       probe_inner_unique_small_typed(col, row_count, small_idx, p_ptr, b_ptr, has_nulls)
-                    when Columnar::UInt64Array
+                    when Arrow::UInt64Array
                       probe_inner_unique_small_typed(col, row_count, small_idx, p_ptr, b_ptr, has_nulls)
-                    when Columnar::UInt32Array
+                    when Arrow::UInt32Array
                       probe_inner_unique_small_typed(col, row_count, small_idx, p_ptr, b_ptr, has_nulls)
                     else
                       0
@@ -1565,15 +1566,15 @@ module Querious
             end
 
             probe_is_identity = (out_n == row_count)
-            build_sel = Columnar::SelectionVector.new(build_sel_buf, out_n)
+            build_sel = Arrow::SelectionVector.new(build_sel_buf, out_n)
             build_buf_owned = false
-            probe_sel : Columnar::SelectionVector? = if probe_is_identity
+            probe_sel : Arrow::SelectionVector? = if probe_is_identity
               probe_sel_buf.release
               probe_buf_owned = false
               nil
             else
               probe_buf_owned = false
-              Columnar::SelectionVector.new(probe_sel_buf, out_n)
+              Arrow::SelectionVector.new(probe_sel_buf, out_n)
             end
 
             begin
@@ -1591,7 +1592,7 @@ module Querious
         end
 
         private def probe_inner_unique_small_typed(
-          col : Columnar::PrimitiveArray(T),
+          col : Arrow::PrimitiveArray(T),
           row_count : Int32,
           small_idx : SmallIntJoinIndex,
           p_ptr : Pointer(UInt32),
@@ -1649,7 +1650,7 @@ module Querious
         end
 
         private def probe_small_general(
-          col : Columnar::ColumnArray,
+          col : Arrow::ColumnArray,
           row_count : Int32,
           small_idx : SmallIntJoinIndex,
           probe_indices : Array(Int32),
@@ -1657,13 +1658,13 @@ module Querious
         ) : Bool
           has_nulls = col.null_count > 0
           case col
-          when Columnar::Int64Array
+          when Arrow::Int64Array
             probe_small_general_typed(col, row_count, small_idx, probe_indices, build_indices, has_nulls)
-          when Columnar::Int32Array
+          when Arrow::Int32Array
             probe_small_general_typed(col, row_count, small_idx, probe_indices, build_indices, has_nulls)
-          when Columnar::UInt64Array
+          when Arrow::UInt64Array
             probe_small_general_typed(col, row_count, small_idx, probe_indices, build_indices, has_nulls)
-          when Columnar::UInt32Array
+          when Arrow::UInt32Array
             probe_small_general_typed(col, row_count, small_idx, probe_indices, build_indices, has_nulls)
           else
             false
@@ -1671,7 +1672,7 @@ module Querious
         end
 
         private def probe_small_general_typed(
-          col : Columnar::PrimitiveArray(T),
+          col : Arrow::PrimitiveArray(T),
           row_count : Int32,
           small_idx : SmallIntJoinIndex,
           probe_indices : Array(Int32),
@@ -1749,19 +1750,19 @@ module Querious
         end
 
         private def materialize_inner_from_sel(
-          probe : Columnar::RecordBatch,
-          build : Columnar::RecordBatch,
-          build_sel : Columnar::SelectionVector,
-          probe_sel : Columnar::SelectionVector?,
+          probe : Arrow::RecordBatch,
+          build : Arrow::RecordBatch,
+          build_sel : Arrow::SelectionVector,
+          probe_sel : Arrow::SelectionVector?,
           out_n : Int32,
-        ) : Columnar::RecordBatch
+        ) : Arrow::RecordBatch
           dict_eligible = @preserve_dictionary &&
                           @has_projected_build_cols &&
                           build.row_count > 0 &&
                           build.row_count <= 4096 &&
                           out_n >= build.row_count * 4
           out_n_cols = @out_is_build.size
-          cols = Array(Columnar::ColumnArray).new(out_n_cols)
+          cols = Array(Arrow::ColumnArray).new(out_n_cols)
           begin
             i = 0
             while i < out_n_cols
@@ -1769,14 +1770,14 @@ module Querious
               if @out_is_build.unsafe_fetch(i)
                 cols << take_build_column_from_sel(build.columns.unsafe_fetch(ci), build_sel, out_n, dict_eligible)
               elsif psel = probe_sel
-                cols << Columnar::Kernels.take(probe.columns.unsafe_fetch(ci), psel, @pool)
+                cols << Arrow::Kernels.take(probe.columns.unsafe_fetch(ci), psel, @pool)
               else
                 cols << probe.columns.unsafe_fetch(ci).retain
               end
               i += 1
             end
             out_schema = @preserve_dictionary ? ExecutionPlan.schema_for_columns(@schema, cols) : @schema
-            Columnar::RecordBatch.new(out_schema, cols, out_n, nil)
+            Arrow::RecordBatch.new(out_schema, cols, out_n, nil)
           rescue ex
             cols.each(&.release)
             raise ex
@@ -1788,27 +1789,27 @@ module Querious
         # in Int32) and retains `bc` directly as dictionary values without
         # gathering `out_n` 16-byte StringViews.
         private def take_build_column_from_sel(
-          bc : Columnar::ColumnArray,
-          build_sel : Columnar::SelectionVector,
+          bc : Arrow::ColumnArray,
+          build_sel : Arrow::SelectionVector,
           out_n : Int32,
           dict_eligible : Bool,
-        ) : Columnar::ColumnArray
-          if dict_eligible && (bc.is_a?(Columnar::Utf8ViewArray) || bc.is_a?(Columnar::BinaryViewArray))
+        ) : Arrow::ColumnArray
+          if dict_eligible && (bc.is_a?(Arrow::Utf8ViewArray) || bc.is_a?(Arrow::BinaryViewArray))
             return build_zero_copy_dict(bc, build_sel.indices, out_n)
           end
-          Columnar::Kernels.take(bc, build_sel, @pool)
+          Arrow::Kernels.take(bc, build_sel, @pool)
         end
 
         private def build_zero_copy_dict(
-          bc : Columnar::ColumnArray,
-          keys_buf : Columnar::AlignedBuffer,
+          bc : Arrow::ColumnArray,
+          keys_buf : Arrow::AlignedBuffer,
           out_n : Int32,
-        ) : Columnar::DictionaryArray
-          dict_keys = Columnar::Int32Array.new(keys_buf.retain, out_n, nil)
+        ) : Arrow::DictionaryArray
+          dict_keys = Arrow::Int32Array.new(keys_buf.retain, out_n, nil)
           begin
-            out_valid : Columnar::ValidityBitmap? = nil
+            out_valid : Arrow::ValidityBitmap? = nil
             if bc.null_count > 0 && (bc_valid = bc.validity)
-              vb = Columnar::ValidityBitmapBuilder.new(out_n, pool: @pool)
+              vb = Arrow::ValidityBitmapBuilder.new(out_n, pool: @pool)
               begin
                 kptr = keys_buf.as_ptr(Int32)
                 i = 0
@@ -1829,7 +1830,7 @@ module Querious
               raise ex
             end
             begin
-              Columnar::DictionaryArray.new(dict_keys, dict_vals, out_valid)
+              Arrow::DictionaryArray.new(dict_keys, dict_vals, out_valid)
             rescue ex
               dict_vals.release
               out_valid.try(&.release)
@@ -1842,7 +1843,7 @@ module Querious
         end
 
         private def probe_inner_unique_dense_typed(
-          col : Columnar::PrimitiveArray(T),
+          col : Arrow::PrimitiveArray(T),
           row_count : Int32,
           dense_idx : DenseIntJoinIndex,
           p_ptr : Pointer(UInt32),
@@ -1891,7 +1892,7 @@ module Querious
         end
 
         private def probe_dense_general(
-          col : Columnar::ColumnArray,
+          col : Arrow::ColumnArray,
           row_count : Int32,
           dense_idx : DenseIntJoinIndex,
           probe_indices : Array(Int32),
@@ -1899,13 +1900,13 @@ module Querious
         ) : Bool
           has_nulls = col.null_count > 0
           case col
-          when Columnar::Int64Array
+          when Arrow::Int64Array
             probe_dense_general_typed(col, row_count, dense_idx, probe_indices, build_indices, has_nulls)
-          when Columnar::Int32Array
+          when Arrow::Int32Array
             probe_dense_general_typed(col, row_count, dense_idx, probe_indices, build_indices, has_nulls)
-          when Columnar::UInt64Array
+          when Arrow::UInt64Array
             probe_dense_general_typed(col, row_count, dense_idx, probe_indices, build_indices, has_nulls)
-          when Columnar::UInt32Array
+          when Arrow::UInt32Array
             probe_dense_general_typed(col, row_count, dense_idx, probe_indices, build_indices, has_nulls)
           else
             false
@@ -1913,7 +1914,7 @@ module Querious
         end
 
         private def probe_dense_general_typed(
-          col : Columnar::PrimitiveArray(T),
+          col : Arrow::PrimitiveArray(T),
           row_count : Int32,
           dense_idx : DenseIntJoinIndex,
           probe_indices : Array(Int32),
@@ -1995,13 +1996,13 @@ module Querious
         end
 
         private def probe_inner_unique_fast(
-          probe : Columnar::RecordBatch,
-          col : Columnar::ColumnArray,
+          probe : Arrow::RecordBatch,
+          col : Arrow::ColumnArray,
           row_count : Int32,
-          tbl : Columnar::FlatGroupTable,
-        ) : Columnar::RecordBatch?
-          probe_sel_buf = Columnar::AlignedBuffer.allocate(row_count * sizeof(UInt32), pool: @pool, zero: false)
-          build_sel_buf = Columnar::AlignedBuffer.allocate(row_count * sizeof(UInt32), pool: @pool, zero: false)
+          tbl : Querious::FlatGroupTable,
+        ) : Arrow::RecordBatch?
+          probe_sel_buf = Arrow::AlignedBuffer.allocate(row_count * sizeof(UInt32), pool: @pool, zero: false)
+          build_sel_buf = Arrow::AlignedBuffer.allocate(row_count * sizeof(UInt32), pool: @pool, zero: false)
           probe_buf_owned = true
           build_buf_owned = true
           p_ptr = probe_sel_buf.as_ptr(UInt32)
@@ -2012,10 +2013,10 @@ module Querious
 
           begin
             case col
-            when Columnar::Utf8ViewArray
+            when Arrow::Utf8ViewArray
               vptr = col.views_ptr
               has_last = false
-              last_v = Columnar::StringView.new
+              last_v = Arrow::StringView.new
               last_found = false
               last_br = 0_u32
               row_count.times do |pr|
@@ -2030,7 +2031,7 @@ module Querious
                   next
                 end
                 raw = col.raw_bytes(pr)
-                h = Columnar::RowEncoder.hash_bytes(raw.to_unsafe, raw.size)
+                h = Arrow::RowEncoder.hash_bytes(raw.to_unsafe, raw.size)
                 if gid = tbl.find(raw.to_unsafe, raw.size, h)
                   br = single_ptr[gid]
                   p_ptr[out_n] = pr.to_u32
@@ -2046,13 +2047,13 @@ module Querious
                   last_found = false
                 end
               end
-            when Columnar::Int64Array
+            when Arrow::Int64Array
               out_n = probe_inner_unique_prim(col, row_count, tbl, single_ptr, p_ptr, b_ptr, has_nulls)
-            when Columnar::UInt64Array
+            when Arrow::UInt64Array
               out_n = probe_inner_unique_prim(col, row_count, tbl, single_ptr, p_ptr, b_ptr, has_nulls)
-            when Columnar::Int32Array
+            when Arrow::Int32Array
               out_n = probe_inner_unique_prim(col, row_count, tbl, single_ptr, p_ptr, b_ptr, has_nulls)
-            when Columnar::UInt32Array
+            when Arrow::UInt32Array
               out_n = probe_inner_unique_prim(col, row_count, tbl, single_ptr, p_ptr, b_ptr, has_nulls)
             end
 
@@ -2065,15 +2066,15 @@ module Querious
             end
 
             probe_is_identity = (out_n == row_count)
-            build_sel = Columnar::SelectionVector.new(build_sel_buf, out_n)
+            build_sel = Arrow::SelectionVector.new(build_sel_buf, out_n)
             build_buf_owned = false
-            probe_sel : Columnar::SelectionVector? = if probe_is_identity
+            probe_sel : Arrow::SelectionVector? = if probe_is_identity
               probe_sel_buf.release
               probe_buf_owned = false
               nil
             else
               probe_buf_owned = false
-              Columnar::SelectionVector.new(probe_sel_buf, out_n)
+              Arrow::SelectionVector.new(probe_sel_buf, out_n)
             end
 
             begin
@@ -2091,9 +2092,9 @@ module Querious
         end
 
         private def probe_inner_unique_prim(
-          col : Columnar::PrimitiveArray(T),
+          col : Arrow::PrimitiveArray(T),
           row_count : Int32,
-          tbl : Columnar::FlatGroupTable,
+          tbl : Querious::FlatGroupTable,
           single_ptr : Pointer(UInt32),
           p_ptr : Pointer(UInt32),
           b_ptr : Pointer(UInt32),
@@ -2127,23 +2128,23 @@ module Querious
         end
 
         private def probe_single_raw(
-          col : Columnar::ColumnArray,
+          col : Arrow::ColumnArray,
           row_count : Int32,
-          tbl : Columnar::FlatGroupTable,
+          tbl : Querious::FlatGroupTable,
           probe_indices : Array(Int32),
           build_indices : Array(Int32),
         ) : Bool
           has_nulls = col.null_count > 0
           case col
-          when Columnar::Utf8ViewArray
+          when Arrow::Utf8ViewArray
             probe_utf8_raw(col, row_count, tbl, probe_indices, build_indices, has_nulls)
-          when Columnar::Int64Array
+          when Arrow::Int64Array
             probe_prim_raw(col, row_count, tbl, probe_indices, build_indices, has_nulls)
-          when Columnar::UInt64Array
+          when Arrow::UInt64Array
             probe_prim_raw(col, row_count, tbl, probe_indices, build_indices, has_nulls)
-          when Columnar::Int32Array
+          when Arrow::Int32Array
             probe_prim_raw(col, row_count, tbl, probe_indices, build_indices, has_nulls)
-          when Columnar::UInt32Array
+          when Arrow::UInt32Array
             probe_prim_raw(col, row_count, tbl, probe_indices, build_indices, has_nulls)
           else
             false
@@ -2151,9 +2152,9 @@ module Querious
         end
 
         private def probe_utf8_raw(
-          col : Columnar::Utf8ViewArray,
+          col : Arrow::Utf8ViewArray,
           row_count : Int32,
-          tbl : Columnar::FlatGroupTable,
+          tbl : Querious::FlatGroupTable,
           probe_indices : Array(Int32),
           build_indices : Array(Int32),
           has_nulls : Bool,
@@ -2175,7 +2176,7 @@ module Querious
             end
 
             raw = col.raw_bytes(pr)
-            h = Columnar::RowEncoder.hash_bytes(raw.to_unsafe, raw.size)
+            h = Arrow::RowEncoder.hash_bytes(raw.to_unsafe, raw.size)
             if gid = tbl.find(raw.to_unsafe, raw.size, h)
               matches = @build_rows_by_group[gid]
               if is_inner
@@ -2222,9 +2223,9 @@ module Querious
         end
 
         private def probe_prim_raw(
-          col : Columnar::PrimitiveArray(T),
+          col : Arrow::PrimitiveArray(T),
           row_count : Int32,
-          tbl : Columnar::FlatGroupTable,
+          tbl : Querious::FlatGroupTable,
           probe_indices : Array(Int32),
           build_indices : Array(Int32),
           has_nulls : Bool,
@@ -2300,7 +2301,7 @@ module Querious
           emit_unmatched_right_from(build, rm)
         end
 
-        private def emit_unmatched_right_from(build : Columnar::RecordBatch, rm : Array(Bool)) : Nil
+        private def emit_unmatched_right_from(build : Arrow::RecordBatch, rm : Array(Bool)) : Nil
           right_indices = [] of Int32
           rm.each_with_index do |matched, rr|
             right_indices << rr unless matched
@@ -2308,19 +2309,19 @@ module Querious
           return if right_indices.empty?
 
           out_n_cols = @out_is_build.size
-          cols = Array(Columnar::ColumnArray).new(out_n_cols)
+          cols = Array(Arrow::ColumnArray).new(out_n_cols)
           begin
             i = 0
             while i < out_n_cols
               ci = @out_col_idx.unsafe_fetch(i)
               if @out_is_build.unsafe_fetch(i)
-                cols << Columnar::Kernels.take_nullable(build.columns.unsafe_fetch(ci), right_indices, @pool)
+                cols << Arrow::Kernels.take_nullable(build.columns.unsafe_fetch(ci), right_indices, @pool)
               else
                 cols << null_array_for(@left_schema[ci].data_type, right_indices.size)
               end
               i += 1
             end
-            @ready << Columnar::RecordBatch.new(@schema, cols, right_indices.size, nil)
+            @ready << Arrow::RecordBatch.new(@schema, cols, right_indices.size, nil)
           rescue ex
             cols.each(&.release)
             raise ex
@@ -2328,16 +2329,16 @@ module Querious
         end
 
         private def materialize_join_output(
-          probe : Columnar::RecordBatch,
-          build : Columnar::RecordBatch?,
+          probe : Arrow::RecordBatch,
+          build : Arrow::RecordBatch?,
           probe_indices : Array(Int32),
           build_indices : Array(Int32),
           probe_is_identity : Bool,
-        ) : Columnar::RecordBatch
+        ) : Arrow::RecordBatch
           out_len = probe_indices.size
           out_n_cols = @out_is_build.size
-          cols = Array(Columnar::ColumnArray).new(out_n_cols)
-          shared_build_keys : Columnar::AlignedBuffer? = nil
+          cols = Array(Arrow::ColumnArray).new(out_n_cols)
+          shared_build_keys : Arrow::AlignedBuffer? = nil
           can_dict_build = false
           if @preserve_dictionary && @has_projected_build_cols && (b = build) && b.row_count > 0 && b.row_count <= 4096 && out_len >= b.row_count * 4
             if !(@join_type.left_semi? || @join_type.left_anti?) &&
@@ -2347,7 +2348,7 @@ module Querious
               while i < out_n_cols
                 if @out_is_build.unsafe_fetch(i)
                   c = b.columns.unsafe_fetch(@out_col_idx.unsafe_fetch(i))
-                  if c.is_a?(Columnar::Utf8ViewArray) || c.is_a?(Columnar::BinaryViewArray)
+                  if c.is_a?(Arrow::Utf8ViewArray) || c.is_a?(Arrow::BinaryViewArray)
                     has_dict_col = true
                     break
                   end
@@ -2356,8 +2357,8 @@ module Querious
               end
               if has_dict_col
                 can_dict_build = true
-                kbuf = Columnar::AlignedBuffer.allocate(out_len.to_i64 * sizeof(Int32), pool: @pool, zero: false)
-                Columnar::AlignedLibC.memcpy(kbuf.data_ptr.as(Void*), build_indices.to_unsafe.as(Void*), (out_len.to_i64 * sizeof(Int32)).to_u64) if out_len > 0
+                kbuf = Arrow::AlignedBuffer.allocate(out_len.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+                Arrow::AlignedLibC.memcpy(kbuf.data_ptr.as(Void*), build_indices.to_unsafe.as(Void*), (out_len.to_i64 * sizeof(Int32)).to_u64) if out_len > 0
                 shared_build_keys = kbuf
               end
             end
@@ -2370,10 +2371,10 @@ module Querious
               if @out_is_build.unsafe_fetch(i)
                 if b = build
                   bc = b.columns.unsafe_fetch(ci)
-                  if can_dict_build && (kbuf = shared_build_keys) && (bc.is_a?(Columnar::Utf8ViewArray) || bc.is_a?(Columnar::BinaryViewArray))
+                  if can_dict_build && (kbuf = shared_build_keys) && (bc.is_a?(Arrow::Utf8ViewArray) || bc.is_a?(Arrow::BinaryViewArray))
                     cols << build_zero_copy_dict(bc, kbuf, out_len)
                   else
-                    cols << Columnar::Kernels.take_nullable(bc, build_indices, @pool)
+                    cols << Arrow::Kernels.take_nullable(bc, build_indices, @pool)
                   end
                 else
                   cols << null_array_for(build_schema[ci].data_type, out_len)
@@ -2383,14 +2384,14 @@ module Querious
                 if probe_is_identity
                   cols << pc.retain
                 else
-                  cols << Columnar::Kernels.take_nullable(pc, probe_indices, @pool)
+                  cols << Arrow::Kernels.take_nullable(pc, probe_indices, @pool)
                 end
               end
               i += 1
             end
 
             out_schema = @preserve_dictionary ? ExecutionPlan.schema_for_columns(@schema, cols) : @schema
-            Columnar::RecordBatch.new(out_schema, cols, out_len, nil)
+            Arrow::RecordBatch.new(out_schema, cols, out_len, nil)
           rescue ex
             cols.each(&.release)
             raise ex
@@ -2399,12 +2400,12 @@ module Querious
           end
         end
 
-        private def null_array_for(dt : Columnar::DataType, length : Int32) : Columnar::ColumnArray
+        private def null_array_for(dt : Arrow::DataType, length : Int32) : Arrow::ColumnArray
           ScalarValue.null(dt).to_array(length, @pool)
         end
 
         @[AlwaysInline]
-        private def any_null?(cols : Array(Columnar::ColumnArray), row : Int32) : Bool
+        private def any_null?(cols : Array(Arrow::ColumnArray), row : Int32) : Bool
           cols.any? { |c| c.null?(row) }
         end
 

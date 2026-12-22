@@ -29,7 +29,7 @@ module Querious
       )
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @input.schema
       end
 
@@ -74,16 +74,16 @@ module Querious
       end
 
       private class RunCursor
-        getter batch : Columnar::RecordBatch
-        getter key_cols : Array(Columnar::ColumnArray)
+        getter batch : Arrow::RecordBatch
+        getter key_cols : Array(Arrow::ColumnArray)
         property pos : Int32 = 0
 
         @reader : SpillReader?
         @eof : Bool
 
         def initialize(
-          @batch : Columnar::RecordBatch,
-          @key_cols : Array(Columnar::ColumnArray),
+          @batch : Arrow::RecordBatch,
+          @key_cols : Array(Arrow::ColumnArray),
           @reader : SpillReader? = nil,
         )
           @eof = @reader.nil?
@@ -103,7 +103,7 @@ module Querious
 
         # Loads the next batch from the streaming `SpillReader` when the current
         # batch is exhausted. Returns `true` if a new batch was loaded, `false` if EOF.
-        def advance_batch!(&eval_keys : Columnar::RecordBatch -> Array(Columnar::ColumnArray)) : Bool
+        def advance_batch!(&eval_keys : Arrow::RecordBatch -> Array(Arrow::ColumnArray)) : Bool
           return false unless batch_exhausted?
           reader = @reader
           return false unless reader
@@ -161,7 +161,7 @@ module Querious
           @eof = true
         end
 
-        def advance_stream!(&eval_keys : Columnar::RecordBatch -> Array(Columnar::ColumnArray)) : Bool
+        def advance_stream!(&eval_keys : Arrow::RecordBatch -> Array(Arrow::ColumnArray)) : Bool
           return false unless batch_exhausted?
           reader = @reader
           return false unless reader
@@ -204,7 +204,7 @@ module Querious
         @disk : DiskManager
         @budget : Int64
         @out_batch_size : Int32
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
         @cancellation : CancellationToken
 
         @spills = [] of SpillFile
@@ -217,7 +217,7 @@ module Querious
         def initialize(@input, @exprs, @disk, @budget, @out_batch_size, @pool, @cancellation = CancellationToken.new)
         end
 
-        def schema : Columnar::Schema
+        def schema : Arrow::Schema
           @input.schema
         end
 
@@ -266,7 +266,7 @@ module Querious
 
         private def prepare_runs : Nil
           @prepared = true
-          buffered = [] of Columnar::RecordBatch
+          buffered = [] of Arrow::RecordBatch
           buffered_bytes = 0_i64
 
           begin
@@ -329,12 +329,12 @@ module Querious
           end
         end
 
-        private def spill_in_chunks(sorted : Columnar::RecordBatch) : SpillFile
+        private def spill_in_chunks(sorted : Arrow::RecordBatch) : SpillFile
           total = sorted.row_count
           if total <= @out_batch_size
             return @disk.spill_batches([sorted], @pool)
           end
-          chunks = [] of Columnar::RecordBatch
+          chunks = [] of Arrow::RecordBatch
           begin
             off = 0
             while off < total
@@ -348,7 +348,7 @@ module Querious
           end
         end
 
-        private def emit_merged_chunk : Columnar::RecordBatch
+        private def emit_merged_chunk : Arrow::RecordBatch
           @cancellation.check!
           # Binary min-heap over active run indices for O(N log K) k-way merge.
           # Stops early if a cursor's current batch runs out and still has more spilled
@@ -394,7 +394,7 @@ module Querious
             end
           end
 
-          Columnar::RecordBatch.new(@input.schema, cols, picks.size, nil)
+          Arrow::RecordBatch.new(@input.schema, cols, picks.size, nil)
         end
 
         private def build_min_heap(heap : Array(Int32)) : Nil
@@ -421,9 +421,9 @@ module Querious
           heap[pos] = item
         end
 
-        private def materialize_picked_rows(picks : Array({Int32, Int32})) : Array(Columnar::ColumnArray)
+        private def materialize_picked_rows(picks : Array({Int32, Int32})) : Array(Arrow::ColumnArray)
           out_len = picks.size
-          cols = Array(Columnar::ColumnArray).new(@input.schema.size)
+          cols = Array(Arrow::ColumnArray).new(@input.schema.size)
           begin
             @input.schema.fields.each_with_index do |field, col_idx|
               cols << gather_column_across_runs(field.data_type, col_idx, picks, out_len)
@@ -436,11 +436,11 @@ module Querious
         end
 
         private def gather_column_across_runs(
-          dt : Columnar::DataType,
+          dt : Arrow::DataType,
           col_idx : Int32,
           picks : Array({Int32, Int32}),
           out_len : Int32,
-        ) : Columnar::ColumnArray
+        ) : Arrow::ColumnArray
           case dt.kind
           when .int8?
             gather_prim(Int8, dt, col_idx, picks, out_len)
@@ -463,10 +463,10 @@ module Querious
           when .float32?
             gather_prim(Float32, dt, col_idx, picks, out_len)
           when .utf8_view?
-            builder = Columnar::Utf8ViewArrayBuilder.new(out_len, pool: @pool)
+            builder = Arrow::Utf8ViewArrayBuilder.new(out_len, pool: @pool)
             begin
               picks.each do |run_idx, row_idx|
-                src = @runs[run_idx].batch[col_idx].as(Columnar::Utf8ViewArray)
+                src = @runs[run_idx].batch[col_idx].as(Arrow::Utf8ViewArray)
                 if src.null?(row_idx)
                   builder.append_null
                 else
@@ -479,12 +479,12 @@ module Querious
               raise ex
             end
           when .boolean?
-            words = Columnar::ValidityBitmap.words_for_bits(out_len)
-            val_buf = Columnar::AlignedBuffer.allocate(words * 8, pool: @pool, zero: true)
+            words = Arrow::ValidityBitmap.words_for_bits(out_len)
+            val_buf = Arrow::AlignedBuffer.allocate(words * 8, pool: @pool, zero: true)
             val_ptr = val_buf.data_ptr
-            vb = Columnar::ValidityBitmapBuilder.new(out_len, pool: @pool)
+            vb = Arrow::ValidityBitmapBuilder.new(out_len, pool: @pool)
             picks.each_with_index do |pair, i|
-              src = @runs[pair[0]].batch[col_idx].as(Columnar::BooleanArray)
+              src = @runs[pair[0]].batch[col_idx].as(Arrow::BooleanArray)
               if src.null?(pair[1])
                 vb.append(false)
               else
@@ -492,12 +492,12 @@ module Querious
                 vb.append(true)
               end
             end
-            Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, out_len), vb.finish, out_len)
+            Arrow::BooleanArray.new(Arrow::ValidityBitmap.new(val_buf, 0, out_len), vb.finish, out_len)
           when .binary_view?
-            builder = Columnar::BinaryViewArrayBuilder.new(out_len, pool: @pool)
+            builder = Arrow::BinaryViewArrayBuilder.new(out_len, pool: @pool)
             begin
               picks.each do |run_idx, row_idx|
-                src = @runs[run_idx].batch[col_idx].as(Columnar::BinaryViewArray)
+                src = @runs[run_idx].batch[col_idx].as(Arrow::BinaryViewArray)
                 if src.null?(row_idx)
                   builder.append_null
                 else
@@ -510,10 +510,10 @@ module Querious
               raise ex
             end
           when .decimal128?
-            builder = Columnar::Decimal128ArrayBuilder.new(dt, out_len, pool: @pool)
+            builder = Arrow::Decimal128ArrayBuilder.new(dt, out_len, pool: @pool)
             begin
               picks.each do |run_idx, row_idx|
-                src = @runs[run_idx].batch[col_idx].as(Columnar::Decimal128Array)
+                src = @runs[run_idx].batch[col_idx].as(Arrow::Decimal128Array)
                 if src.null?(row_idx)
                   builder.append_null
                 else
@@ -526,11 +526,11 @@ module Querious
               raise ex
             end
           when .interval?
-            unit = dt.interval_unit || Columnar::IntervalUnit::MonthDayNano
-            builder = Columnar::IntervalArrayBuilder.new(unit, out_len, pool: @pool)
+            unit = dt.interval_unit || Arrow::IntervalUnit::MonthDayNano
+            builder = Arrow::IntervalArrayBuilder.new(unit, out_len, pool: @pool)
             begin
               picks.each do |run_idx, row_idx|
-                src = @runs[run_idx].batch[col_idx].as(Columnar::IntervalArray)
+                src = @runs[run_idx].batch[col_idx].as(Arrow::IntervalArray)
                 if v = src[row_idx]
                   builder.append(v)
                 else
@@ -543,27 +543,27 @@ module Querious
               raise ex
             end
           when .null?
-            Columnar::NullColumnArray.new(out_len)
+            Arrow::NullColumnArray.new(out_len)
           when .list?, .struct?, .map?, .dictionary?
             # Gather arbitrary nested/dictionary columns via concat_arrays + take (zero custom duplication)
             run_offsets = Array(Int32).new(@runs.size)
             acc_off = 0
-            col_slices = Array(Columnar::ColumnArray).new(@runs.size)
+            col_slices = Array(Arrow::ColumnArray).new(@runs.size)
             @runs.each do |cur|
               run_offsets << acc_off
               c = cur.batch[col_idx]
               col_slices << c
               acc_off += c.length
             end
-            merged = Columnar::Kernels.concat_arrays(col_slices, @pool)
+            merged = Arrow::Kernels.concat_arrays(col_slices, @pool)
             begin
               sel_indices = Array(UInt32).new(out_len) do |i|
                 r_idx, row_idx = picks[i]
                 (run_offsets[r_idx] + row_idx).to_u32
               end
-              sel = Columnar::SelectionVector.from_indices(sel_indices, pool: @pool)
+              sel = Arrow::SelectionVector.from_indices(sel_indices, pool: @pool)
               begin
-                Columnar::Kernels.take(merged, sel, @pool)
+                Arrow::Kernels.take(merged, sel, @pool)
               ensure
                 sel.release
               end
@@ -577,16 +577,16 @@ module Querious
 
         private def gather_prim(
           type : T.class,
-          dt : Columnar::DataType,
+          dt : Arrow::DataType,
           col_idx : Int32,
           picks : Array({Int32, Int32}),
           out_len : Int32,
-        ) : Columnar::PrimitiveArray(T) forall T
-          buf = Columnar::AlignedBuffer.allocate(out_len * sizeof(T), pool: @pool, zero: true)
+        ) : Arrow::PrimitiveArray(T) forall T
+          buf = Arrow::AlignedBuffer.allocate(out_len * sizeof(T), pool: @pool, zero: true)
           out_ptr = buf.as_ptr(T)
-          vb = Columnar::ValidityBitmapBuilder.new(out_len, pool: @pool)
+          vb = Arrow::ValidityBitmapBuilder.new(out_len, pool: @pool)
           picks.each_with_index do |pair, i|
-            src = @runs[pair[0]].batch[col_idx].as(Columnar::PrimitiveArray(T))
+            src = @runs[pair[0]].batch[col_idx].as(Arrow::PrimitiveArray(T))
             if src.null?(pair[1])
               vb.append(false)
             else
@@ -594,20 +594,20 @@ module Querious
               vb.append(true)
             end
           end
-          Columnar::PrimitiveArray(T).new(buf, out_len, vb.finish, dt)
+          Arrow::PrimitiveArray(T).new(buf, out_len, vb.finish, dt)
         end
 
-        private def sort_chunks(chunks : Array(Columnar::RecordBatch)) : Columnar::RecordBatch
-          dense = Columnar::Kernels.concat_batches(chunks, @input.schema, @pool)
+        private def sort_chunks(chunks : Array(Arrow::RecordBatch)) : Arrow::RecordBatch
+          dense = Arrow::Kernels.concat_batches(chunks, @input.schema, @pool)
           begin
             key_cols = eval_sort_keys(dense)
             begin
               indices = Array(UInt32).new(dense.row_count) { |i| i.to_u32 }
               indices.sort! { |a, b| compare_key_cols(key_cols, a.to_i32, key_cols, b.to_i32) }
-              sel = Columnar::SelectionVector.from_indices(indices, pool: @pool)
+              sel = Arrow::SelectionVector.from_indices(indices, pool: @pool)
               begin
-                sorted_cols = dense.columns.map { |c| Columnar::Kernels.take(c, sel, @pool) }
-                Columnar::RecordBatch.new(dense.schema, sorted_cols, dense.row_count, nil)
+                sorted_cols = dense.columns.map { |c| Arrow::Kernels.take(c, sel, @pool) }
+                Arrow::RecordBatch.new(dense.schema, sorted_cols, dense.row_count, nil)
               ensure
                 sel.release
               end
@@ -619,17 +619,17 @@ module Querious
           end
         end
 
-        private def build_cursor(batch : Columnar::RecordBatch, reader : SpillReader? = nil) : RunCursor
+        private def build_cursor(batch : Arrow::RecordBatch, reader : SpillReader? = nil) : RunCursor
           keys = eval_sort_keys(batch)
           RunCursor.new(batch, keys, reader)
         end
 
-        private def eval_sort_keys(batch : Columnar::RecordBatch) : Array(Columnar::ColumnArray)
-          key_cols = Array(Columnar::ColumnArray).new(@exprs.size)
+        private def eval_sort_keys(batch : Arrow::RecordBatch) : Array(Arrow::ColumnArray)
+          key_cols = Array(Arrow::ColumnArray).new(@exprs.size)
           begin
             @exprs.each do |se|
               raw = se.expr.evaluate(batch, @pool)
-              if raw.is_a?(Columnar::ConstantArray)
+              if raw.is_a?(Arrow::ConstantArray)
                 begin
                   key_cols << Querious.materialize_if_constant(raw, @pool)
                 ensure
@@ -651,9 +651,9 @@ module Querious
         end
 
         private def compare_key_cols(
-          cols_a : Array(Columnar::ColumnArray),
+          cols_a : Array(Arrow::ColumnArray),
           row_a : Int32,
-          cols_b : Array(Columnar::ColumnArray),
+          cols_b : Array(Arrow::ColumnArray),
           row_b : Int32,
         ) : Int32
           @exprs.each_with_index do |se, k|
@@ -674,46 +674,46 @@ module Querious
         end
 
         @[AlwaysInline]
-        private def compare_cells(ca : Columnar::ColumnArray, ra : Int32, cb : Columnar::ColumnArray, rb : Int32) : Int32
+        private def compare_cells(ca : Arrow::ColumnArray, ra : Int32, cb : Arrow::ColumnArray, rb : Int32) : Int32
           case ca
-          when Columnar::Int8Array    then ca.raw_value(ra) <=> cb.as(Columnar::Int8Array).raw_value(rb)
-          when Columnar::Int16Array   then ca.raw_value(ra) <=> cb.as(Columnar::Int16Array).raw_value(rb)
-          when Columnar::Int32Array   then ca.raw_value(ra) <=> cb.as(Columnar::Int32Array).raw_value(rb)
-          when Columnar::Int64Array   then ca.raw_value(ra) <=> cb.as(Columnar::Int64Array).raw_value(rb)
-          when Columnar::UInt8Array   then ca.raw_value(ra) <=> cb.as(Columnar::UInt8Array).raw_value(rb)
-          when Columnar::UInt16Array  then ca.raw_value(ra) <=> cb.as(Columnar::UInt16Array).raw_value(rb)
-          when Columnar::UInt32Array  then ca.raw_value(ra) <=> cb.as(Columnar::UInt32Array).raw_value(rb)
-          when Columnar::UInt64Array  then ca.raw_value(ra) <=> cb.as(Columnar::UInt64Array).raw_value(rb)
-          when Columnar::Float64Array then compare_float(ca.raw_value(ra), cb.as(Columnar::Float64Array).raw_value(rb))
-          when Columnar::Float32Array then compare_float(ca.raw_value(ra), cb.as(Columnar::Float32Array).raw_value(rb))
-          when Columnar::BooleanArray then (ca.raw_value(ra) ? 1 : 0) <=> (cb.as(Columnar::BooleanArray).raw_value(rb) ? 1 : 0)
-          when Columnar::Utf8ViewArray
+          when Arrow::Int8Array    then ca.raw_value(ra) <=> cb.as(Arrow::Int8Array).raw_value(rb)
+          when Arrow::Int16Array   then ca.raw_value(ra) <=> cb.as(Arrow::Int16Array).raw_value(rb)
+          when Arrow::Int32Array   then ca.raw_value(ra) <=> cb.as(Arrow::Int32Array).raw_value(rb)
+          when Arrow::Int64Array   then ca.raw_value(ra) <=> cb.as(Arrow::Int64Array).raw_value(rb)
+          when Arrow::UInt8Array   then ca.raw_value(ra) <=> cb.as(Arrow::UInt8Array).raw_value(rb)
+          when Arrow::UInt16Array  then ca.raw_value(ra) <=> cb.as(Arrow::UInt16Array).raw_value(rb)
+          when Arrow::UInt32Array  then ca.raw_value(ra) <=> cb.as(Arrow::UInt32Array).raw_value(rb)
+          when Arrow::UInt64Array  then ca.raw_value(ra) <=> cb.as(Arrow::UInt64Array).raw_value(rb)
+          when Arrow::Float64Array then compare_float(ca.raw_value(ra), cb.as(Arrow::Float64Array).raw_value(rb))
+          when Arrow::Float32Array then compare_float(ca.raw_value(ra), cb.as(Arrow::Float32Array).raw_value(rb))
+          when Arrow::BooleanArray then (ca.raw_value(ra) ? 1 : 0) <=> (cb.as(Arrow::BooleanArray).raw_value(rb) ? 1 : 0)
+          when Arrow::Utf8ViewArray
             ba = ca.raw_bytes(ra)
-            bb = cb.as(Columnar::Utf8ViewArray).raw_bytes(rb)
+            bb = cb.as(Arrow::Utf8ViewArray).raw_bytes(rb)
             min_len = Math.min(ba.size, bb.size)
             if min_len > 0
-              c = Columnar::AlignedLibC.memcmp(ba.to_unsafe.as(Void*), bb.to_unsafe.as(Void*), min_len.to_u64)
+              c = Arrow::AlignedLibC.memcmp(ba.to_unsafe.as(Void*), bb.to_unsafe.as(Void*), min_len.to_u64)
               return c if c != 0
             end
             ba.size <=> bb.size
-          when Columnar::BinaryViewArray
+          when Arrow::BinaryViewArray
             ba = ca.raw_bytes(ra)
-            bb = cb.as(Columnar::BinaryViewArray).raw_bytes(rb)
+            bb = cb.as(Arrow::BinaryViewArray).raw_bytes(rb)
             min_len = Math.min(ba.size, bb.size)
             if min_len > 0
-              c = Columnar::AlignedLibC.memcmp(ba.to_unsafe.as(Void*), bb.to_unsafe.as(Void*), min_len.to_u64)
+              c = Arrow::AlignedLibC.memcmp(ba.to_unsafe.as(Void*), bb.to_unsafe.as(Void*), min_len.to_u64)
               return c if c != 0
             end
             ba.size <=> bb.size
-          when Columnar::Decimal128Array
-            ca.raw_value(ra) <=> cb.as(Columnar::Decimal128Array).raw_value(rb)
-          when Columnar::IntervalArray
+          when Arrow::Decimal128Array
+            ca.raw_value(ra) <=> cb.as(Arrow::Decimal128Array).raw_value(rb)
+          when Arrow::IntervalArray
             va = ca[ra].not_nil!
-            vb = cb.as(Columnar::IntervalArray)[rb].not_nil!
+            vb = cb.as(Arrow::IntervalArray)[rb].not_nil!
             va <=> vb
-          when Columnar::DictionaryArray
-            compare_cells(ca.values, ca.key_at(ra), cb.as(Columnar::DictionaryArray).values, cb.as(Columnar::DictionaryArray).key_at(rb))
-          when Columnar::NullColumnArray
+          when Arrow::DictionaryArray
+            compare_cells(ca.values, ca.key_at(ra), cb.as(Arrow::DictionaryArray).values, cb.as(Arrow::DictionaryArray).key_at(rb))
+          when Arrow::NullColumnArray
             0
           else
             raise UnsupportedError.new("ExternalSortExec cannot compare #{ca.class}")
@@ -729,7 +729,7 @@ module Querious
           a < b ? -1 : (a > b ? 1 : 0)
         end
 
-        private def estimate_batch_bytes(batch : Columnar::RecordBatch) : Int64
+        private def estimate_batch_bytes(batch : Arrow::RecordBatch) : Int64
           ColumnarSpillCodec.estimate_batch_bytes(batch)
         end
 

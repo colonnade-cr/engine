@@ -645,7 +645,7 @@ module Querious
 
       private def split_partial_final(agg : Physical::HashAggregateExec) : ExecutionPlan
         # Build intermediate Partial schema: [group_keys..., state_cols...]
-        partial_fields = [] of Columnar::Field
+        partial_fields = [] of Arrow::Field
         final_groups = [] of PhysicalExpr
 
         agg.group_exprs.each_with_index do |ge, idx|
@@ -660,7 +660,7 @@ module Querious
           spec.state_types.each_with_index do |st_dt, s_idx|
             col_idx = partial_fields.size
             st_indices << col_idx
-            partial_fields << Columnar::Field.new("__state_#{a_idx}_#{s_idx}", st_dt, nullable: true)
+            partial_fields << Arrow::Field.new("__state_#{a_idx}_#{s_idx}", st_dt, nullable: true)
           end
           final_specs << Physical::PhysicalAggregateSpec.new(
             spec.func,
@@ -675,7 +675,7 @@ module Querious
           )
         end
 
-        partial_schema = Columnar::Schema.new(partial_fields)
+        partial_schema = Arrow::Schema.new(partial_fields)
         partial_exec = Physical::HashAggregateExec.new(
           agg.input,
           agg.group_exprs,

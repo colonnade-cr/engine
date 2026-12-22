@@ -1,4 +1,4 @@
-require "querious-columnar"
+require "querious-common"
 require "./execution_plan"
 
 module Querious
@@ -6,12 +6,12 @@ module Querious
     # Streaming `UNNEST` operator: explodes a `ListArray` column at
     # `list_column_index` so each input row emits `0..N` output rows (one per
     # list element; null or empty lists emit 0 rows), repeating all non-list
-    # columns via `Columnar::Kernels.take`.
+    # columns via `Arrow::Kernels.take`.
     class UnnestExec < ExecutionPlan
       getter input : ExecutionPlan
       getter list_column_index : Int32
       getter output_column_name : String
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
 
       def initialize(
         @input : ExecutionPlan,
@@ -32,14 +32,14 @@ module Querious
         end
 
         elem_type = list_field.data_type.list_element_type
-        out_fields = Array(Columnar::Field).new(in_schema.size) do |i|
+        out_fields = Array(Arrow::Field).new(in_schema.size) do |i|
           if i == @list_column_index
-            Columnar::Field.new(@output_column_name, elem_type, nullable: true)
+            Arrow::Field.new(@output_column_name, elem_type, nullable: true)
           else
             in_schema[i]
           end
         end
-        @schema = Columnar::Schema.new(out_fields)
+        @schema = Arrow::Schema.new(out_fields)
       end
 
       def boundedness : Boundedness
@@ -73,10 +73,10 @@ module Querious
       end
 
       private class UnnestStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
         @input : RecordBatchStream
         @list_col_idx : Int32
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
 
         def initialize(@input, @list_col_idx, @schema, @pool)
         end
@@ -84,11 +84,11 @@ module Querious
         def next_message : StreamMessage
           loop do
             msg = @input.next_message
-            return msg unless msg.is_a?(Columnar::RecordBatch)
+            return msg unless msg.is_a?(Arrow::RecordBatch)
 
             batch = msg
             begin
-              list_col = batch[@list_col_idx].as(Columnar::ListArray)
+              list_col = batch[@list_col_idx].as(Arrow::ListArray)
               sel = batch.selection
               logical_rows = batch.row_count
 
@@ -111,23 +111,23 @@ module Querious
                 next
               end
 
-              row_sel = Columnar::SelectionVector.from_indices(row_indices, pool: @pool)
-              elem_sel = Columnar::SelectionVector.from_indices(elem_indices, pool: @pool)
-              out_cols = Array(Columnar::ColumnArray).new(batch.column_count)
-              out_ops : Columnar::Int8Array? = nil
+              row_sel = Arrow::SelectionVector.from_indices(row_indices, pool: @pool)
+              elem_sel = Arrow::SelectionVector.from_indices(elem_indices, pool: @pool)
+              out_cols = Array(Arrow::ColumnArray).new(batch.column_count)
+              out_ops : Arrow::Int8Array? = nil
 
               begin
                 batch.column_count.times do |c|
                   if c == @list_col_idx
-                    out_cols << Columnar::Kernels.take(list_col.values, elem_sel, @pool)
+                    out_cols << Arrow::Kernels.take(list_col.values, elem_sel, @pool)
                   else
-                    out_cols << Columnar::Kernels.take(batch[c], row_sel, @pool)
+                    out_cols << Arrow::Kernels.take(batch[c], row_sel, @pool)
                   end
                 end
                 if o = batch.ops
-                  out_ops = Columnar::Kernels.take_primitive(o, row_sel, @pool)
+                  out_ops = Arrow::Kernels.take_primitive(o, row_sel, @pool)
                 end
-                return Columnar::RecordBatch.new(@schema, out_cols, row_indices.size, nil, out_ops)
+                return Arrow::RecordBatch.new(@schema, out_cols, row_indices.size, nil, out_ops)
               rescue ex
                 out_cols.each(&.release)
                 out_ops.try(&.release)

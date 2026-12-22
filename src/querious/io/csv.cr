@@ -1,7 +1,7 @@
 require "./object_store_compat"
 require "../catalog/table_provider"
 require "../physical_plan/execution_plan"
-require "querious-columnar"
+require "querious-common"
 
 module Querious
   module IOFormat
@@ -71,13 +71,13 @@ module Querious
         store : IOStore::ObjectStore,
         path : String,
         options : CsvOptions,
-      ) : Columnar::Schema
+      ) : Arrow::Schema
         headers = [] of String
         sample_rows = [] of Array(String)
 
         store.open_read(path) do |io|
           first = io.gets
-          return Columnar::Schema.new([] of Columnar::Field) unless first
+          return Arrow::Schema.new([] of Arrow::Field) unless first
 
           first_cells = parse_line(first, options.delimiter)
           if options.has_header?
@@ -95,14 +95,14 @@ module Querious
           end
         end
 
-        fields = Array(Columnar::Field).new(headers.size) do |col_idx|
+        fields = Array(Arrow::Field).new(headers.size) do |col_idx|
           dt = infer_column_type(sample_rows, col_idx)
-          Columnar::Field.new(headers[col_idx], dt, nullable: true)
+          Arrow::Field.new(headers[col_idx], dt, nullable: true)
         end
-        Columnar::Schema.new(fields)
+        Arrow::Schema.new(fields)
       end
 
-      private def infer_column_type(rows : Array(Array(String)), col_idx : Int32) : Columnar::DataType
+      private def infer_column_type(rows : Array(Array(String)), col_idx : Int32) : Arrow::DataType
         saw_value = false
         all_bool = true
         all_int = true
@@ -121,11 +121,11 @@ module Querious
         end
 
         # Default empty / all-null sample columns to Utf8View (never Null)
-        return Columnar::DataType.utf8_view unless saw_value
-        return Columnar::DataType.boolean if all_bool
-        return Columnar::DataType.int64 if all_int
-        return Columnar::DataType.float64 if all_float
-        Columnar::DataType.utf8_view
+        return Arrow::DataType.utf8_view unless saw_value
+        return Arrow::DataType.boolean if all_bool
+        return Arrow::DataType.int64 if all_int
+        return Arrow::DataType.float64 if all_float
+        Arrow::DataType.utf8_view
       end
     end
 
@@ -135,13 +135,13 @@ module Querious
 
       getter store : IOStore::ObjectStore
       getter path : String
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter options : CsvOptions
 
       def initialize(
         @store : IOStore::ObjectStore,
         @path : String,
-        schema : Columnar::Schema? = nil,
+        schema : Arrow::Schema? = nil,
         @options : CsvOptions = CsvOptions.new,
       )
         @schema = schema || CsvLineParser.infer_schema(@store, @path, @options)
@@ -163,8 +163,8 @@ module Querious
     class CsvScanExec < ExecutionPlan
       getter store : IOStore::ObjectStore
       getter path : String
-      getter full_schema : Columnar::Schema
-      getter schema : Columnar::Schema
+      getter full_schema : Arrow::Schema
+      getter schema : Arrow::Schema
       getter options : CsvOptions
       getter projection : Array(Int32)?
       getter fetch : Int64?
@@ -172,7 +172,7 @@ module Querious
       def initialize(
         @store : IOStore::ObjectStore,
         @path : String,
-        @full_schema : Columnar::Schema,
+        @full_schema : Arrow::Schema,
         @options : CsvOptions,
         @projection : Array(Int32)? = nil,
         @fetch : Int64? = nil,
@@ -248,17 +248,17 @@ module Querious
       private def build_batch(
         rows : Array(Array(String)),
         col_indices : Array(Int32),
-        schema : Columnar::Schema,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::RecordBatch
+        schema : Arrow::Schema,
+        pool : Arrow::MemoryPool,
+      ) : Arrow::RecordBatch
         row_count = rows.size
-        cols = Array(Columnar::ColumnArray).new(schema.size)
+        cols = Array(Arrow::ColumnArray).new(schema.size)
         begin
           col_indices.each_with_index do |src_col, out_idx|
             dt = schema[out_idx].data_type
             cols << parse_column(rows, src_col, dt, row_count, pool)
           end
-          Columnar::RecordBatch.new(schema, cols, row_count, nil)
+          Arrow::RecordBatch.new(schema, cols, row_count, nil)
         rescue ex
           cols.each(&.release)
           raise ex
@@ -268,13 +268,13 @@ module Querious
       private def parse_column(
         rows : Array(Array(String)),
         src_col : Int32,
-        dt : Columnar::DataType,
+        dt : Arrow::DataType,
         row_count : Int32,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::ColumnArray
+        pool : Arrow::MemoryPool,
+      ) : Arrow::ColumnArray
         case dt.kind
         when .int64?, .timestamp?, .duration?
-          b = Columnar::PrimitiveArrayBuilder(Int64).new(row_count, pool: pool, data_type: dt)
+          b = Arrow::PrimitiveArrayBuilder(Int64).new(row_count, pool: pool, data_type: dt)
           begin
             rows.each do |r|
               cell = src_col < r.size ? r[src_col].strip : ""
@@ -290,7 +290,7 @@ module Querious
             raise ex
           end
         when .int32?
-          b = Columnar::PrimitiveArrayBuilder(Int32).new(row_count, pool: pool, data_type: dt)
+          b = Arrow::PrimitiveArrayBuilder(Int32).new(row_count, pool: pool, data_type: dt)
           begin
             rows.each do |r|
               cell = src_col < r.size ? r[src_col].strip : ""
@@ -302,7 +302,7 @@ module Querious
             raise ex
           end
         when .float64?
-          b = Columnar::PrimitiveArrayBuilder(Float64).new(row_count, pool: pool, data_type: dt)
+          b = Arrow::PrimitiveArrayBuilder(Float64).new(row_count, pool: pool, data_type: dt)
           begin
             rows.each do |r|
               cell = src_col < r.size ? r[src_col].strip : ""
@@ -327,9 +327,9 @@ module Querious
               raise CastError.new("Invalid boolean CSV value #{cell.inspect}")
             end
           end
-          Columnar::BooleanArray.from_nullable(vals, pool: pool)
+          Arrow::BooleanArray.from_nullable(vals, pool: pool)
         when .utf8_view?
-          b = Columnar::Utf8ViewArrayBuilder.new(row_count, pool: pool)
+          b = Arrow::Utf8ViewArrayBuilder.new(row_count, pool: pool)
           begin
             rows.each do |r|
               cell = src_col < r.size ? r[src_col] : ""
@@ -386,17 +386,17 @@ module Querious
         written_rows
       end
 
-      private def write_row(io : IO, batch : Columnar::RecordBatch, r : Int32, delim : Char) : Nil
+      private def write_row(io : IO, batch : Arrow::RecordBatch, r : Int32, delim : Char) : Nil
         batch.columns.each_with_index do |col, c_idx|
           io << delim if c_idx > 0
           next if col.null?(r)
           case col
-          when Columnar::Int64Array   then io << col.raw_value(r)
-          when Columnar::Int32Array   then io << col.raw_value(r)
-          when Columnar::Float64Array then io << col.raw_value(r)
-          when Columnar::Float32Array then io << col.raw_value(r)
-          when Columnar::BooleanArray then io << col.raw_value(r)
-          when Columnar::Utf8ViewArray
+          when Arrow::Int64Array   then io << col.raw_value(r)
+          when Arrow::Int32Array   then io << col.raw_value(r)
+          when Arrow::Float64Array then io << col.raw_value(r)
+          when Arrow::Float32Array then io << col.raw_value(r)
+          when Arrow::BooleanArray then io << col.raw_value(r)
+          when Arrow::Utf8ViewArray
             write_cell(io, String.new(col.raw_bytes(r)), delim)
           else
             raise UnsupportedError.new("CsvWriter does not support #{col.class}")

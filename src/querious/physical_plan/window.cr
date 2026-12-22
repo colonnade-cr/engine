@@ -1,7 +1,7 @@
 require "./execution_plan"
 require "./sort"
 require "../expr/window_expr"
-require "querious-columnar"
+require "querious-common"
 
 module Querious
   module Physical
@@ -11,8 +11,8 @@ module Querious
       getter partition_by : Array(PhysicalExpr)
       getter order_by : Array(PhysicalSortExpr)
       getter output_name : String
-      getter output_type : Columnar::DataType
-      getter frame : SQL::SqlWindowFrame?
+      getter output_type : Arrow::DataType
+      getter frame : SqlParser::SqlWindowFrame?
       getter udwf : WindowUDF?
 
       def initialize(
@@ -21,8 +21,8 @@ module Querious
         @partition_by : Array(PhysicalExpr),
         @order_by : Array(PhysicalSortExpr),
         @output_name : String,
-        @output_type : Columnar::DataType,
-        @frame : SQL::SqlWindowFrame? = nil,
+        @output_type : Arrow::DataType,
+        @frame : SqlParser::SqlWindowFrame? = nil,
         @udwf : WindowUDF? = nil,
       )
       end
@@ -34,12 +34,12 @@ module Querious
     class WindowExec < ExecutionPlan
       getter input : ExecutionPlan
       getter specs : Array(PhysicalWindowSpec)
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
 
       def initialize(
         @input : ExecutionPlan,
         @specs : Array(PhysicalWindowSpec),
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
       )
       end
 
@@ -72,11 +72,11 @@ module Querious
       end
 
       private class WindowStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
 
         @input : RecordBatchStream
         @specs : Array(PhysicalWindowSpec)
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
         @cancellation : CancellationToken
         @ready = Deque(StreamMessage).new
         @finished = false
@@ -99,13 +99,13 @@ module Querious
           @closed = true
           until @ready.empty?
             msg = @ready.shift
-            msg.release if msg.is_a?(Columnar::RecordBatch)
+            msg.release if msg.is_a?(Arrow::RecordBatch)
           end
           @input.close
         end
 
         private def compute_all : Nil
-          chunks = [] of Columnar::RecordBatch
+          chunks = [] of Arrow::RecordBatch
           begin
             @input.each_batch do |b|
               @cancellation.check!
@@ -118,7 +118,7 @@ module Querious
 
             unless chunks.empty?
               @cancellation.check!
-              dense = Columnar::Kernels.concat_batches(chunks, @input.schema, @pool)
+              dense = Arrow::Kernels.concat_batches(chunks, @input.schema, @pool)
               begin
                 out_cols = dense.columns.map(&.retain)
                 # Count how many specs share each column-only partition_by key so we
@@ -153,7 +153,7 @@ module Querious
                                  end
                     out_cols << eval_window(dense, spec, partitions)
                   end
-                  @ready << Columnar::RecordBatch.new(@schema, out_cols, dense.row_count, nil)
+                  @ready << Arrow::RecordBatch.new(@schema, out_cols, dense.row_count, nil)
                 rescue ex
                   out_cols.each(&.release)
                   raise ex
@@ -181,14 +181,14 @@ module Querious
         end
 
         private def eval_window(
-          batch : Columnar::RecordBatch,
+          batch : Arrow::RecordBatch,
           spec : PhysicalWindowSpec,
           partitions : Array(Array(Int32)),
-        ) : Columnar::ColumnArray
+        ) : Arrow::ColumnArray
           n = batch.row_count
 
-          order_cols = Array(Columnar::ColumnArray).new(spec.order_by.size)
-          arg_cols = Array(Columnar::ColumnArray).new(spec.args.size)
+          order_cols = Array(Arrow::ColumnArray).new(spec.order_by.size)
+          arg_cols = Array(Arrow::ColumnArray).new(spec.args.size)
           begin
             spec.order_by.each do |ob|
               raw = ob.expr.evaluate(batch, @pool)
@@ -218,7 +218,7 @@ module Querious
 
         private def sort_partitions!(
           partitions : Array(Array(Int32)),
-          order_cols : Array(Columnar::ColumnArray),
+          order_cols : Array(Arrow::ColumnArray),
           order_by : Array(PhysicalSortExpr),
         ) : Nil
           if order_by.size == 1 && sort_partitions_single_numeric!(partitions, order_cols[0], order_by[0])
@@ -232,28 +232,28 @@ module Querious
 
         private def sort_partitions_single_numeric!(
           partitions : Array(Array(Int32)),
-          col : Columnar::ColumnArray,
+          col : Arrow::ColumnArray,
           se : PhysicalSortExpr,
         ) : Bool
           asc = se.asc?
           nulls_first = se.nulls_first?
           case col
-          when Columnar::Float64Array
+          when Arrow::Float64Array
             radix_sort_partitions_64(partitions, col, asc, nulls_first) { |v| float64_to_sortable_u64(v, asc) }
             true
-          when Columnar::Int64Array
+          when Arrow::Int64Array
             radix_sort_partitions_64(partitions, col, asc, nulls_first) { |v| u = v.to_u64! ^ 0x8000_0000_0000_0000_u64; asc ? u : ~u }
             true
-          when Columnar::UInt64Array
+          when Arrow::UInt64Array
             radix_sort_partitions_64(partitions, col, asc, nulls_first) { |v| asc ? v : ~v }
             true
-          when Columnar::Float32Array
+          when Arrow::Float32Array
             radix_sort_partitions_32(partitions, col, asc, nulls_first) { |v| float32_to_sortable_u32(v, asc) }
             true
-          when Columnar::Int32Array
+          when Arrow::Int32Array
             radix_sort_partitions_32(partitions, col, asc, nulls_first) { |v| u = v.to_u32! ^ 0x8000_0000_u32; asc ? u : ~u }
             true
-          when Columnar::UInt32Array
+          when Arrow::UInt32Array
             radix_sort_partitions_32(partitions, col, asc, nulls_first) { |v| asc ? v : ~v }
             true
           else
@@ -291,7 +291,7 @@ module Querious
 
         private def radix_sort_partitions_64(
           partitions : Array(Array(Int32)),
-          col : Columnar::PrimitiveArray(T),
+          col : Arrow::PrimitiveArray(T),
           asc : Bool,
           nulls_first : Bool,
           &to_key : T -> UInt64
@@ -304,21 +304,21 @@ module Querious
           valid = col.validity
           has_nulls = !valid.nil? && col.null_count > 0
 
-          ka_buf : Columnar::AlignedBuffer? = nil
-          kb_buf : Columnar::AlignedBuffer? = nil
-          ia_buf : Columnar::AlignedBuffer? = nil
-          ib_buf : Columnar::AlignedBuffer? = nil
-          null_buf : Columnar::AlignedBuffer? = nil
+          ka_buf : Arrow::AlignedBuffer? = nil
+          kb_buf : Arrow::AlignedBuffer? = nil
+          ia_buf : Arrow::AlignedBuffer? = nil
+          ib_buf : Arrow::AlignedBuffer? = nil
+          null_buf : Arrow::AlignedBuffer? = nil
           hist = StaticArray(UInt32, 2048).new(0_u32)
           hptr = hist.to_unsafe
 
           begin
-            ka_buf = Columnar::AlignedBuffer.allocate(max_m.to_i64 * sizeof(UInt64), pool: @pool, zero: false)
-            kb_buf = Columnar::AlignedBuffer.allocate(max_m.to_i64 * sizeof(UInt64), pool: @pool, zero: false)
-            ia_buf = Columnar::AlignedBuffer.allocate(max_m.to_i64 * sizeof(Int32), pool: @pool, zero: false)
-            ib_buf = Columnar::AlignedBuffer.allocate(max_m.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+            ka_buf = Arrow::AlignedBuffer.allocate(max_m.to_i64 * sizeof(UInt64), pool: @pool, zero: false)
+            kb_buf = Arrow::AlignedBuffer.allocate(max_m.to_i64 * sizeof(UInt64), pool: @pool, zero: false)
+            ia_buf = Arrow::AlignedBuffer.allocate(max_m.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+            ib_buf = Arrow::AlignedBuffer.allocate(max_m.to_i64 * sizeof(Int32), pool: @pool, zero: false)
             if has_nulls
-              null_buf = Columnar::AlignedBuffer.allocate(max_m.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+              null_buf = Arrow::AlignedBuffer.allocate(max_m.to_i64 * sizeof(Int32), pool: @pool, zero: false)
             end
 
             ka_init = ka_buf.as_ptr(UInt64)
@@ -378,18 +378,18 @@ module Querious
                   j += 1
                 end
                 if nc == 0
-                  Columnar::AlignedLibC.memcpy(rptr.as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64)
+                  Arrow::AlignedLibC.memcpy(rptr.as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64)
                 elsif nulls_first
-                  Columnar::AlignedLibC.memcpy(rptr.as(Void*), nptr.as(Void*), (nc.to_i64 * sizeof(Int32)).to_u64)
-                  Columnar::AlignedLibC.memcpy((rptr + nc).as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64) if nn > 0
+                  Arrow::AlignedLibC.memcpy(rptr.as(Void*), nptr.as(Void*), (nc.to_i64 * sizeof(Int32)).to_u64)
+                  Arrow::AlignedLibC.memcpy((rptr + nc).as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64) if nn > 0
                 else
-                  Columnar::AlignedLibC.memcpy(rptr.as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64) if nn > 0
-                  Columnar::AlignedLibC.memcpy((rptr + nn).as(Void*), nptr.as(Void*), (nc.to_i64 * sizeof(Int32)).to_u64)
+                  Arrow::AlignedLibC.memcpy(rptr.as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64) if nn > 0
+                  Arrow::AlignedLibC.memcpy((rptr + nn).as(Void*), nptr.as(Void*), (nc.to_i64 * sizeof(Int32)).to_u64)
                 end
                 next
               end
 
-              Columnar::AlignedLibC.memset(hptr.as(Void*), 0, (2048 * sizeof(UInt32)).to_u64)
+              Arrow::AlignedLibC.memset(hptr.as(Void*), 0, (2048 * sizeof(UInt32)).to_u64)
               ka = ka_init
               kb = kb_init
               ia = ia_init
@@ -477,13 +477,13 @@ module Querious
               end
 
               if nc == 0
-                Columnar::AlignedLibC.memcpy(rptr.as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64)
+                Arrow::AlignedLibC.memcpy(rptr.as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64)
               elsif nulls_first
-                Columnar::AlignedLibC.memcpy(rptr.as(Void*), nptr.as(Void*), (nc.to_i64 * sizeof(Int32)).to_u64)
-                Columnar::AlignedLibC.memcpy((rptr + nc).as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64) if nn > 0
+                Arrow::AlignedLibC.memcpy(rptr.as(Void*), nptr.as(Void*), (nc.to_i64 * sizeof(Int32)).to_u64)
+                Arrow::AlignedLibC.memcpy((rptr + nc).as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64) if nn > 0
               else
-                Columnar::AlignedLibC.memcpy(rptr.as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64) if nn > 0
-                Columnar::AlignedLibC.memcpy((rptr + nn).as(Void*), nptr.as(Void*), (nc.to_i64 * sizeof(Int32)).to_u64)
+                Arrow::AlignedLibC.memcpy(rptr.as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64) if nn > 0
+                Arrow::AlignedLibC.memcpy((rptr + nn).as(Void*), nptr.as(Void*), (nc.to_i64 * sizeof(Int32)).to_u64)
               end
             end
           ensure
@@ -497,7 +497,7 @@ module Querious
 
         private def radix_sort_partitions_32(
           partitions : Array(Array(Int32)),
-          col : Columnar::PrimitiveArray(T),
+          col : Arrow::PrimitiveArray(T),
           asc : Bool,
           nulls_first : Bool,
           &to_key : T -> UInt32
@@ -510,21 +510,21 @@ module Querious
           valid = col.validity
           has_nulls = !valid.nil? && col.null_count > 0
 
-          ka_buf : Columnar::AlignedBuffer? = nil
-          kb_buf : Columnar::AlignedBuffer? = nil
-          ia_buf : Columnar::AlignedBuffer? = nil
-          ib_buf : Columnar::AlignedBuffer? = nil
-          null_buf : Columnar::AlignedBuffer? = nil
+          ka_buf : Arrow::AlignedBuffer? = nil
+          kb_buf : Arrow::AlignedBuffer? = nil
+          ia_buf : Arrow::AlignedBuffer? = nil
+          ib_buf : Arrow::AlignedBuffer? = nil
+          null_buf : Arrow::AlignedBuffer? = nil
           hist = StaticArray(UInt32, 1024).new(0_u32)
           hptr = hist.to_unsafe
 
           begin
-            ka_buf = Columnar::AlignedBuffer.allocate(max_m.to_i64 * sizeof(UInt32), pool: @pool, zero: false)
-            kb_buf = Columnar::AlignedBuffer.allocate(max_m.to_i64 * sizeof(UInt32), pool: @pool, zero: false)
-            ia_buf = Columnar::AlignedBuffer.allocate(max_m.to_i64 * sizeof(Int32), pool: @pool, zero: false)
-            ib_buf = Columnar::AlignedBuffer.allocate(max_m.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+            ka_buf = Arrow::AlignedBuffer.allocate(max_m.to_i64 * sizeof(UInt32), pool: @pool, zero: false)
+            kb_buf = Arrow::AlignedBuffer.allocate(max_m.to_i64 * sizeof(UInt32), pool: @pool, zero: false)
+            ia_buf = Arrow::AlignedBuffer.allocate(max_m.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+            ib_buf = Arrow::AlignedBuffer.allocate(max_m.to_i64 * sizeof(Int32), pool: @pool, zero: false)
             if has_nulls
-              null_buf = Columnar::AlignedBuffer.allocate(max_m.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+              null_buf = Arrow::AlignedBuffer.allocate(max_m.to_i64 * sizeof(Int32), pool: @pool, zero: false)
             end
 
             ka_init = ka_buf.as_ptr(UInt32)
@@ -537,7 +537,7 @@ module Querious
               m = rows.size
               next if m <= 1
               rptr = rows.to_unsafe
-              Columnar::AlignedLibC.memset(hptr.as(Void*), 0, (1024 * sizeof(UInt32)).to_u64)
+              Arrow::AlignedLibC.memset(hptr.as(Void*), 0, (1024 * sizeof(UInt32)).to_u64)
               ka = ka_init
               kb = kb_init
               ia = ia_init
@@ -617,13 +617,13 @@ module Querious
               end
 
               if nc == 0
-                Columnar::AlignedLibC.memcpy(rptr.as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64)
+                Arrow::AlignedLibC.memcpy(rptr.as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64)
               elsif nulls_first
-                Columnar::AlignedLibC.memcpy(rptr.as(Void*), nptr.as(Void*), (nc.to_i64 * sizeof(Int32)).to_u64)
-                Columnar::AlignedLibC.memcpy((rptr + nc).as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64) if nn > 0
+                Arrow::AlignedLibC.memcpy(rptr.as(Void*), nptr.as(Void*), (nc.to_i64 * sizeof(Int32)).to_u64)
+                Arrow::AlignedLibC.memcpy((rptr + nc).as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64) if nn > 0
               else
-                Columnar::AlignedLibC.memcpy(rptr.as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64) if nn > 0
-                Columnar::AlignedLibC.memcpy((rptr + nn).as(Void*), nptr.as(Void*), (nc.to_i64 * sizeof(Int32)).to_u64)
+                Arrow::AlignedLibC.memcpy(rptr.as(Void*), ia.as(Void*), (nn.to_i64 * sizeof(Int32)).to_u64) if nn > 0
+                Arrow::AlignedLibC.memcpy((rptr + nn).as(Void*), nptr.as(Void*), (nc.to_i64 * sizeof(Int32)).to_u64)
               end
             end
           ensure
@@ -636,13 +636,13 @@ module Querious
         end
 
         private def build_partitions(
-          batch : Columnar::RecordBatch,
+          batch : Arrow::RecordBatch,
           part_exprs : Array(PhysicalExpr),
         ) : Array(Array(Int32))
           n = batch.row_count
           return [Array(Int32).new(n) { |i| i }] if part_exprs.empty?
 
-          part_cols = Array(Columnar::ColumnArray).new(part_exprs.size)
+          part_cols = Array(Arrow::ColumnArray).new(part_exprs.size)
           begin
             part_exprs.each do |pe|
               raw = pe.evaluate(batch, @pool)
@@ -651,19 +651,19 @@ module Querious
               part_cols << dense_col
             end
 
-            if part_cols.size == 1 && (ucol = part_cols[0].as?(Columnar::Utf8ViewArray))
+            if part_cols.size == 1 && (ucol = part_cols[0].as?(Arrow::Utf8ViewArray))
               return build_partitions_utf8(ucol, n)
             end
 
-            tbl = Columnar::FlatGroupTable.new(Math.max(16, n // 4), pool: @pool)
+            tbl = Querious::FlatGroupTable.new(Math.max(16, n // 4), pool: @pool)
             groups = [] of Array(Int32)
             begin
-              encoded = Columnar::RowEncoder.encode(part_cols, n, @pool)
+              encoded = Arrow::RowEncoder.encode(part_cols, n, @pool)
               begin
                 n.times do |r|
                   ptr = encoded.row_ptr(r)
                   len = encoded.row_len(r)
-                  h = Columnar::RowEncoder.hash_bytes(ptr, len)
+                  h = Arrow::RowEncoder.hash_bytes(ptr, len)
                   gid, inserted = tbl.find_or_insert(ptr, len, h)
                   if inserted
                     groups << [r]
@@ -686,19 +686,19 @@ module Querious
         # Fast 2-pass exact-capacity partition builder for single Utf8ViewArray keys:
         # bypasses RowEncoder completely using a 64-slot stack cache (with inline word
         # mixing so shared-prefix keys like "svc-alpha"/"svc-gamma" never thrash).
-        private def build_partitions_utf8(col : Columnar::Utf8ViewArray, n : Int32) : Array(Array(Int32))
+        private def build_partitions_utf8(col : Arrow::Utf8ViewArray, n : Int32) : Array(Array(Int32))
           return [] of Array(Int32) if n == 0
-          gids_buf = Columnar::AlignedBuffer.allocate(n.to_i64 * sizeof(Int32), pool: @pool, zero: false)
-          tbl = Columnar::FlatGroupTable.new(64, pool: @pool)
+          gids_buf = Arrow::AlignedBuffer.allocate(n.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+          tbl = Querious::FlatGroupTable.new(64, pool: @pool)
           counts = [] of Int32
           begin
             gids_ptr = gids_buf.as_ptr(Int32)
             null_byte = 0_u8
-            null_hash = Columnar::RowEncoder.hash_bytes(pointerof(null_byte), 1)
+            null_hash = Arrow::RowEncoder.hash_bytes(pointerof(null_byte), 1)
             has_nulls = col.null_count > 0
             vptr = col.views_ptr
 
-            cache_v = StaticArray(Columnar::StringView, 64).new(Columnar::StringView.new)
+            cache_v = StaticArray(Arrow::StringView, 64).new(Arrow::StringView.new)
             cache_ptr = StaticArray(Pointer(UInt8), 64).new(Pointer(UInt8).null)
             cache_gid = StaticArray(Int32, 64).new(-1)
             cache_rr = StaticArray(UInt8, 32).new(0_u8)
@@ -719,7 +719,7 @@ module Querious
               end
 
               sv = vptr[r]
-              hkey = if sv.length <= Columnar::StringView::INLINE_MAX_LEN
+              hkey = if sv.length <= Arrow::StringView::INLINE_MAX_LEN
                        (sv.prefix ^ sv.word_a.to_u32! ^ sv.word_b.to_u32! ^ sv.length.to_u32) &* 0x9e3779b1_u32
                      else
                        (sv.prefix ^ sv.length.to_u32) &* 0x9e3779b1_u32
@@ -734,9 +734,9 @@ module Querious
                 if sv.length == cv0.length && sv.prefix == cv0.prefix
                   if sv.word_a == cv0.word_a && sv.word_b == cv0.word_b
                     matched = cg0
-                  elsif sv.length > Columnar::StringView::INLINE_MAX_LEN
+                  elsif sv.length > Arrow::StringView::INLINE_MAX_LEN
                     raw = col.raw_bytes(r)
-                    if Columnar::AlignedLibC.memcmp((raw.to_unsafe + 4).as(Void*), (cp_ptr[base] + 4).as(Void*), (sv.length - 4).to_u64) == 0
+                    if Arrow::AlignedLibC.memcmp((raw.to_unsafe + 4).as(Void*), (cp_ptr[base] + 4).as(Void*), (sv.length - 4).to_u64) == 0
                       matched = cg0
                     end
                   end
@@ -748,9 +748,9 @@ module Querious
                     if sv.length == cv1.length && sv.prefix == cv1.prefix
                       if sv.word_a == cv1.word_a && sv.word_b == cv1.word_b
                         matched = cg1
-                      elsif sv.length > Columnar::StringView::INLINE_MAX_LEN
+                      elsif sv.length > Arrow::StringView::INLINE_MAX_LEN
                         raw = col.raw_bytes(r)
-                        if Columnar::AlignedLibC.memcmp((raw.to_unsafe + 4).as(Void*), (cp_ptr[base + 1] + 4).as(Void*), (sv.length - 4).to_u64) == 0
+                        if Arrow::AlignedLibC.memcmp((raw.to_unsafe + 4).as(Void*), (cp_ptr[base + 1] + 4).as(Void*), (sv.length - 4).to_u64) == 0
                           matched = cg1
                         end
                       end
@@ -769,7 +769,7 @@ module Querious
               raw = col.raw_bytes(r)
               slen = raw.size
               rptr = raw.to_unsafe
-              h = Columnar::RowEncoder.hash_utf8_key(rptr, slen)
+              h = Arrow::RowEncoder.hash_utf8_key(rptr, slen)
               gid, inserted = tbl.find_or_insert_utf8(rptr, slen, h)
               counts << 0 if inserted
               counts[gid] += 1
@@ -807,22 +807,22 @@ module Querious
         private def eval_function(
           spec : PhysicalWindowSpec,
           partitions : Array(Array(Int32)),
-          order_cols : Array(Columnar::ColumnArray),
-          arg_cols : Array(Columnar::ColumnArray),
+          order_cols : Array(Arrow::ColumnArray),
+          arg_cols : Array(Arrow::ColumnArray),
           n : Int32,
-        ) : Columnar::ColumnArray
+        ) : Arrow::ColumnArray
           has_order = !spec.order_by.empty?
 
           case spec.func
           when .row_number?
-            buf = Columnar::AlignedBuffer.allocate(n * sizeof(Int64), pool: @pool, zero: false)
+            buf = Arrow::AlignedBuffer.allocate(n * sizeof(Int64), pool: @pool, zero: false)
             ptr = buf.as_ptr(Int64)
             partitions.each do |rows|
               rows.each_with_index { |row_idx, pos| ptr[row_idx] = (pos + 1).to_i64 }
             end
-            Columnar::Int64Array.new(buf, n, nil)
+            Arrow::Int64Array.new(buf, n, nil)
           when .rank?, .dense_rank?
-            buf = Columnar::AlignedBuffer.allocate(n * sizeof(Int64), pool: @pool, zero: false)
+            buf = Arrow::AlignedBuffer.allocate(n * sizeof(Int64), pool: @pool, zero: false)
             ptr = buf.as_ptr(Int64)
             is_dense = spec.func.dense_rank?
             partitions.each do |rows|
@@ -836,13 +836,13 @@ module Querious
                 ptr[row_idx] = rank
               end
             end
-            Columnar::Int64Array.new(buf, n, nil)
+            Arrow::Int64Array.new(buf, n, nil)
           when .ntile?
             buckets = spec.args.empty? ? 1_i64 : read_i64(arg_cols[0], 0)
             if buckets <= 0_i64
               raise ExecutionError.new("NTILE bucket count must be positive, got #{buckets}")
             end
-            buf = Columnar::AlignedBuffer.allocate(n * sizeof(Int64), pool: @pool, zero: false)
+            buf = Arrow::AlignedBuffer.allocate(n * sizeof(Int64), pool: @pool, zero: false)
             ptr = buf.as_ptr(Int64)
             partitions.each do |rows|
               m = rows.size.to_i64
@@ -861,9 +861,9 @@ module Querious
                 in_bucket += 1_i64
               end
             end
-            Columnar::Int64Array.new(buf, n, nil)
+            Arrow::Int64Array.new(buf, n, nil)
           when .percent_rank?
-            buf = Columnar::AlignedBuffer.allocate(n * sizeof(Float64), pool: @pool, zero: false)
+            buf = Arrow::AlignedBuffer.allocate(n * sizeof(Float64), pool: @pool, zero: false)
             ptr = buf.as_ptr(Float64)
             partitions.each do |rows|
               m = rows.size
@@ -882,9 +882,9 @@ module Querious
                 ptr[row_idx] = (rank - 1_i64).to_f64 / denom
               end
             end
-            Columnar::Float64Array.new(buf, n, nil)
+            Arrow::Float64Array.new(buf, n, nil)
           when .cume_dist?
-            buf = Columnar::AlignedBuffer.allocate(n * sizeof(Float64), pool: @pool, zero: false)
+            buf = Arrow::AlignedBuffer.allocate(n * sizeof(Float64), pool: @pool, zero: false)
             ptr = buf.as_ptr(Float64)
             partitions.each do |rows|
               m = rows.size
@@ -909,7 +909,7 @@ module Querious
                 pos = peer_end + 1
               end
             end
-            Columnar::Float64Array.new(buf, n, nil)
+            Arrow::Float64Array.new(buf, n, nil)
           when .lag?, .lead?
             offset = if spec.args.size >= 2
                        read_i64(arg_cols[1], 0).to_i32
@@ -931,14 +931,14 @@ module Querious
             if dcol = default_col
               eval_lag_lead_with_default(arg_cols[0], dcol, gather_idx, n)
             else
-              Columnar::Kernels.take_nullable(arg_cols[0], gather_idx, @pool)
+              Arrow::Kernels.take_nullable(arg_cols[0], gather_idx, @pool)
             end
           when .count_all?, .count?
             src = spec.func.count? ? arg_cols[0] : nil
             if frame = spec.frame
               eval_window_count_framed(src, partitions, order_cols, spec.order_by, frame, n)
             else
-              buf = Columnar::AlignedBuffer.allocate(n * sizeof(Int64), pool: @pool, zero: false)
+              buf = Arrow::AlignedBuffer.allocate(n * sizeof(Int64), pool: @pool, zero: false)
               ptr = buf.as_ptr(Int64)
               partitions.each do |rows|
                 @cancellation.check!
@@ -970,7 +970,7 @@ module Querious
                   rows.each { |r| ptr[r] = total }
                 end
               end
-              Columnar::Int64Array.new(buf, n, nil)
+              Arrow::Int64Array.new(buf, n, nil)
             end
           when .sum?
             if frame = spec.frame
@@ -1010,7 +1010,7 @@ module Querious
                 end
               end
             end
-            Columnar::Kernels.take_nullable(arg_cols[0], gather_idx, @pool)
+            Arrow::Kernels.take_nullable(arg_cols[0], gather_idx, @pool)
           when .nth_value?
             nth = spec.args.size >= 2 ? read_i64(arg_cols[1], 0) : 1_i64
             gather_idx = Array(Int32).new(n, -1)
@@ -1037,11 +1037,11 @@ module Querious
                 end
               end
             end
-            Columnar::Kernels.take_nullable(arg_cols[0], gather_idx, @pool)
+            Arrow::Kernels.take_nullable(arg_cols[0], gather_idx, @pool)
           when .udf?
             udwf = spec.udwf || raise UnsupportedError.new("Missing WindowUDF implementation")
             return ScalarValue.null(spec.output_type).to_array(0, @pool) if n == 0
-            part_outputs = Array(Columnar::ColumnArray).new(partitions.size)
+            part_outputs = Array(Arrow::ColumnArray).new(partitions.size)
             scatter_pos = Array(UInt32).new(n, 0_u32)
             flat_offset = 0_u32
             begin
@@ -1054,11 +1054,11 @@ module Querious
                 end
                 flat_offset += rows.size.to_u32
               end
-              merged = Columnar::Kernels.concat_arrays(part_outputs, @pool)
+              merged = Arrow::Kernels.concat_arrays(part_outputs, @pool)
               begin
-                sel = Columnar::SelectionVector.from_indices(scatter_pos, pool: @pool)
+                sel = Arrow::SelectionVector.from_indices(scatter_pos, pool: @pool)
                 begin
-                  Columnar::Kernels.take(merged, sel, @pool)
+                  Arrow::Kernels.take(merged, sel, @pool)
                 ensure
                   sel.release
                 end
@@ -1076,9 +1076,9 @@ module Querious
         private def frame_range_for(
           rows : Array(Int32),
           pos : Int32,
-          order_cols : Array(Columnar::ColumnArray),
+          order_cols : Array(Arrow::ColumnArray),
           order_by : Array(PhysicalSortExpr),
-          frame : SQL::SqlWindowFrame,
+          frame : SqlParser::SqlWindowFrame,
         ) : {Int32, Int32}
           m = rows.size
           if frame.units.rows?
@@ -1277,28 +1277,28 @@ module Querious
         end
 
         private def eval_lag_lead_with_default(
-          src : Columnar::ColumnArray,
-          default_col : Columnar::ColumnArray,
+          src : Arrow::ColumnArray,
+          default_col : Arrow::ColumnArray,
           gather_idx : Array(Int32),
           n : Int32,
-        ) : Columnar::ColumnArray
+        ) : Arrow::ColumnArray
           case src
-          when Columnar::Int8Array    then lag_default_prim(Int8, src, default_col, gather_idx, n)
-          when Columnar::Int16Array   then lag_default_prim(Int16, src, default_col, gather_idx, n)
-          when Columnar::Int32Array   then lag_default_prim(Int32, src, default_col, gather_idx, n)
-          when Columnar::Int64Array   then lag_default_prim(Int64, src, default_col, gather_idx, n)
-          when Columnar::UInt8Array   then lag_default_prim(UInt8, src, default_col, gather_idx, n)
-          when Columnar::UInt16Array  then lag_default_prim(UInt16, src, default_col, gather_idx, n)
-          when Columnar::UInt32Array  then lag_default_prim(UInt32, src, default_col, gather_idx, n)
-          when Columnar::UInt64Array  then lag_default_prim(UInt64, src, default_col, gather_idx, n)
-          when Columnar::Float32Array then lag_default_prim(Float32, src, default_col, gather_idx, n)
-          when Columnar::Float64Array then lag_default_prim(Float64, src, default_col, gather_idx, n)
-          when Columnar::BooleanArray
-            words = Columnar::ValidityBitmap.words_for_bits(n)
-            val_buf = Columnar::AlignedBuffer.allocate(words * 8, pool: @pool, zero: true)
+          when Arrow::Int8Array    then lag_default_prim(Int8, src, default_col, gather_idx, n)
+          when Arrow::Int16Array   then lag_default_prim(Int16, src, default_col, gather_idx, n)
+          when Arrow::Int32Array   then lag_default_prim(Int32, src, default_col, gather_idx, n)
+          when Arrow::Int64Array   then lag_default_prim(Int64, src, default_col, gather_idx, n)
+          when Arrow::UInt8Array   then lag_default_prim(UInt8, src, default_col, gather_idx, n)
+          when Arrow::UInt16Array  then lag_default_prim(UInt16, src, default_col, gather_idx, n)
+          when Arrow::UInt32Array  then lag_default_prim(UInt32, src, default_col, gather_idx, n)
+          when Arrow::UInt64Array  then lag_default_prim(UInt64, src, default_col, gather_idx, n)
+          when Arrow::Float32Array then lag_default_prim(Float32, src, default_col, gather_idx, n)
+          when Arrow::Float64Array then lag_default_prim(Float64, src, default_col, gather_idx, n)
+          when Arrow::BooleanArray
+            words = Arrow::ValidityBitmap.words_for_bits(n)
+            val_buf = Arrow::AlignedBuffer.allocate(words * 8, pool: @pool, zero: true)
             val_ptr = val_buf.data_ptr
-            vb = Columnar::ValidityBitmapBuilder.new(n, pool: @pool)
-            d_arr = default_col.as(Columnar::BooleanArray)
+            vb = Arrow::ValidityBitmapBuilder.new(n, pool: @pool)
+            d_arr = default_col.as(Arrow::BooleanArray)
             n.times do |r|
               g = gather_idx[r]
               if g >= 0
@@ -1315,10 +1315,10 @@ module Querious
                 vb.append(false)
               end
             end
-            Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, n), vb.finish, n)
-          when Columnar::Utf8ViewArray
-            builder = Columnar::Utf8ViewArrayBuilder.new(n, pool: @pool)
-            d_arr = default_col.as(Columnar::Utf8ViewArray)
+            Arrow::BooleanArray.new(Arrow::ValidityBitmap.new(val_buf, 0, n), vb.finish, n)
+          when Arrow::Utf8ViewArray
+            builder = Arrow::Utf8ViewArrayBuilder.new(n, pool: @pool)
+            d_arr = default_col.as(Arrow::Utf8ViewArray)
             begin
               n.times do |r|
                 g = gather_idx[r]
@@ -1333,9 +1333,9 @@ module Querious
               builder.release
               raise ex
             end
-          when Columnar::BinaryViewArray
-            builder = Columnar::BinaryViewArrayBuilder.new(n, pool: @pool)
-            d_arr = default_col.as(Columnar::BinaryViewArray)
+          when Arrow::BinaryViewArray
+            builder = Arrow::BinaryViewArrayBuilder.new(n, pool: @pool)
+            d_arr = default_col.as(Arrow::BinaryViewArray)
             begin
               n.times do |r|
                 g = gather_idx[r]
@@ -1357,14 +1357,14 @@ module Querious
 
         private def lag_default_prim(
           type : T.class,
-          src : Columnar::PrimitiveArray(T),
-          default_col : Columnar::ColumnArray,
+          src : Arrow::PrimitiveArray(T),
+          default_col : Arrow::ColumnArray,
           gather_idx : Array(Int32),
           n : Int32,
-        ) : Columnar::PrimitiveArray(T) forall T
-          buf = Columnar::AlignedBuffer.allocate(n * sizeof(T), pool: @pool, zero: true)
+        ) : Arrow::PrimitiveArray(T) forall T
+          buf = Arrow::AlignedBuffer.allocate(n * sizeof(T), pool: @pool, zero: true)
           out_ptr = buf.as_ptr(T)
-          vb = Columnar::ValidityBitmapBuilder.new(n, pool: @pool)
+          vb = Arrow::ValidityBitmapBuilder.new(n, pool: @pool)
           n.times do |r|
             g = gather_idx[r]
             if g >= 0
@@ -1383,11 +1383,11 @@ module Querious
               end
             end
           end
-          Columnar::PrimitiveArray(T).new(buf, n, vb.finish, src.data_type)
+          Arrow::PrimitiveArray(T).new(buf, n, vb.finish, src.data_type)
         end
 
-        private def read_prim_as(type : T.class, col : Columnar::ColumnArray, row : Int32) : T forall T
-          if col.is_a?(Columnar::PrimitiveArray(T))
+        private def read_prim_as(type : T.class, col : Arrow::ColumnArray, row : Int32) : T forall T
+          if col.is_a?(Arrow::PrimitiveArray(T))
             return col.raw_value(row)
           end
           {% if T == Float64 %}
@@ -1414,14 +1414,14 @@ module Querious
         end
 
         private def eval_window_count_framed(
-          src : Columnar::ColumnArray?,
+          src : Arrow::ColumnArray?,
           partitions : Array(Array(Int32)),
-          order_cols : Array(Columnar::ColumnArray),
+          order_cols : Array(Arrow::ColumnArray),
           order_by : Array(PhysicalSortExpr),
-          frame : SQL::SqlWindowFrame,
+          frame : SqlParser::SqlWindowFrame,
           n : Int32,
-        ) : Columnar::Int64Array
-          buf = Columnar::AlignedBuffer.allocate(n * sizeof(Int64), pool: @pool, zero: true)
+        ) : Arrow::Int64Array
+          buf = Arrow::AlignedBuffer.allocate(n * sizeof(Int64), pool: @pool, zero: true)
           ptr = buf.as_ptr(Int64)
           partitions.each do |rows|
             @cancellation.check!
@@ -1439,20 +1439,20 @@ module Querious
               ptr[row_idx] = cnt
             end
           end
-          Columnar::Int64Array.new(buf, n, nil)
+          Arrow::Int64Array.new(buf, n, nil)
         end
 
         private def eval_window_sum_framed(
-          src : Columnar::ColumnArray,
-          out_type : Columnar::DataType,
+          src : Arrow::ColumnArray,
+          out_type : Arrow::DataType,
           partitions : Array(Array(Int32)),
-          order_cols : Array(Columnar::ColumnArray),
+          order_cols : Array(Arrow::ColumnArray),
           order_by : Array(PhysicalSortExpr),
-          frame : SQL::SqlWindowFrame,
+          frame : SqlParser::SqlWindowFrame,
           n : Int32,
-        ) : Columnar::ColumnArray
+        ) : Arrow::ColumnArray
           if out_type.kind.float64?
-            buf = Columnar::AlignedBuffer.allocate(n * sizeof(Float64), pool: @pool, zero: true)
+            buf = Arrow::AlignedBuffer.allocate(n * sizeof(Float64), pool: @pool, zero: true)
             ptr = buf.as_ptr(Float64)
             valid_flags = Array(Bool).new(n, false)
             partitions.each do |rows|
@@ -1475,10 +1475,10 @@ module Querious
                 end
               end
             end
-            vb = valid_flags.all? ? nil : Columnar::ValidityBitmap.from_bools(valid_flags, pool: @pool)
-            Columnar::Float64Array.new(buf, n, vb)
+            vb = valid_flags.all? ? nil : Arrow::ValidityBitmap.from_bools(valid_flags, pool: @pool)
+            Arrow::Float64Array.new(buf, n, vb)
           else
-            buf = Columnar::AlignedBuffer.allocate(n * sizeof(Int64), pool: @pool, zero: true)
+            buf = Arrow::AlignedBuffer.allocate(n * sizeof(Int64), pool: @pool, zero: true)
             ptr = buf.as_ptr(Int64)
             valid_flags = Array(Bool).new(n, false)
             partitions.each do |rows|
@@ -1501,20 +1501,20 @@ module Querious
                 end
               end
             end
-            vb = valid_flags.all? ? nil : Columnar::ValidityBitmap.from_bools(valid_flags, pool: @pool)
-            Columnar::Int64Array.new(buf, n, vb)
+            vb = valid_flags.all? ? nil : Arrow::ValidityBitmap.from_bools(valid_flags, pool: @pool)
+            Arrow::Int64Array.new(buf, n, vb)
           end
         end
 
         private def eval_window_avg_framed(
-          src : Columnar::ColumnArray,
+          src : Arrow::ColumnArray,
           partitions : Array(Array(Int32)),
-          order_cols : Array(Columnar::ColumnArray),
+          order_cols : Array(Arrow::ColumnArray),
           order_by : Array(PhysicalSortExpr),
-          frame : SQL::SqlWindowFrame,
+          frame : SqlParser::SqlWindowFrame,
           n : Int32,
-        ) : Columnar::Float64Array
-          buf = Columnar::AlignedBuffer.allocate(n * sizeof(Float64), pool: @pool, zero: true)
+        ) : Arrow::Float64Array
+          buf = Arrow::AlignedBuffer.allocate(n * sizeof(Float64), pool: @pool, zero: true)
           ptr = buf.as_ptr(Float64)
           valid_flags = Array(Bool).new(n, false)
           partitions.each do |rows|
@@ -1537,33 +1537,33 @@ module Querious
               end
             end
           end
-          vb = valid_flags.all? ? nil : Columnar::ValidityBitmap.from_bools(valid_flags, pool: @pool)
-          Columnar::Float64Array.new(buf, n, vb)
+          vb = valid_flags.all? ? nil : Arrow::ValidityBitmap.from_bools(valid_flags, pool: @pool)
+          Arrow::Float64Array.new(buf, n, vb)
         end
 
         private def eval_window_minmax(
-          src : Columnar::ColumnArray,
+          src : Arrow::ColumnArray,
           is_min : Bool,
           partitions : Array(Array(Int32)),
-          order_cols : Array(Columnar::ColumnArray),
+          order_cols : Array(Arrow::ColumnArray),
           order_by : Array(PhysicalSortExpr),
-          frame : SQL::SqlWindowFrame?,
+          frame : SqlParser::SqlWindowFrame?,
           has_order : Bool,
           n : Int32,
-        ) : Columnar::ColumnArray
+        ) : Arrow::ColumnArray
           case src
-          when Columnar::Int8Array       then eval_minmax_prim(Int8, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
-          when Columnar::Int16Array      then eval_minmax_prim(Int16, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
-          when Columnar::Int32Array      then eval_minmax_prim(Int32, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
-          when Columnar::Int64Array      then eval_minmax_prim(Int64, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
-          when Columnar::UInt8Array      then eval_minmax_prim(UInt8, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
-          when Columnar::UInt16Array     then eval_minmax_prim(UInt16, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
-          when Columnar::UInt32Array     then eval_minmax_prim(UInt32, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
-          when Columnar::UInt64Array     then eval_minmax_prim(UInt64, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
-          when Columnar::Float32Array    then eval_minmax_prim(Float32, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
-          when Columnar::Float64Array    then eval_minmax_prim(Float64, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
-          when Columnar::Utf8ViewArray   then eval_minmax_bytes(src, is_min, partitions, order_cols, order_by, frame, has_order, n)
-          when Columnar::BinaryViewArray then eval_minmax_bytes(src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Arrow::Int8Array       then eval_minmax_prim(Int8, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Arrow::Int16Array      then eval_minmax_prim(Int16, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Arrow::Int32Array      then eval_minmax_prim(Int32, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Arrow::Int64Array      then eval_minmax_prim(Int64, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Arrow::UInt8Array      then eval_minmax_prim(UInt8, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Arrow::UInt16Array     then eval_minmax_prim(UInt16, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Arrow::UInt32Array     then eval_minmax_prim(UInt32, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Arrow::UInt64Array     then eval_minmax_prim(UInt64, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Arrow::Float32Array    then eval_minmax_prim(Float32, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Arrow::Float64Array    then eval_minmax_prim(Float64, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Arrow::Utf8ViewArray   then eval_minmax_bytes(src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Arrow::BinaryViewArray then eval_minmax_bytes(src, is_min, partitions, order_cols, order_by, frame, has_order, n)
           else
             raise UnsupportedError.new("Window MIN/MAX not supported for #{src.data_type}")
           end
@@ -1571,16 +1571,16 @@ module Querious
 
         private def eval_minmax_prim(
           type : T.class,
-          src : Columnar::PrimitiveArray(T),
+          src : Arrow::PrimitiveArray(T),
           is_min : Bool,
           partitions : Array(Array(Int32)),
-          order_cols : Array(Columnar::ColumnArray),
+          order_cols : Array(Arrow::ColumnArray),
           order_by : Array(PhysicalSortExpr),
-          frame : SQL::SqlWindowFrame?,
+          frame : SqlParser::SqlWindowFrame?,
           has_order : Bool,
           n : Int32,
-        ) : Columnar::PrimitiveArray(T) forall T
-          buf = Columnar::AlignedBuffer.allocate(n * sizeof(T), pool: @pool, zero: true)
+        ) : Arrow::PrimitiveArray(T) forall T
+          buf = Arrow::AlignedBuffer.allocate(n * sizeof(T), pool: @pool, zero: true)
           ptr = buf.as_ptr(T)
           valid_flags = Array(Bool).new(n, false)
 
@@ -1660,30 +1660,30 @@ module Querious
             end
           end
 
-          vb = valid_flags.all? ? nil : Columnar::ValidityBitmap.from_bools(valid_flags, pool: @pool)
-          Columnar::PrimitiveArray(T).new(buf, n, vb, src.data_type)
+          vb = valid_flags.all? ? nil : Arrow::ValidityBitmap.from_bools(valid_flags, pool: @pool)
+          Arrow::PrimitiveArray(T).new(buf, n, vb, src.data_type)
         end
 
         @[AlwaysInline]
         private def compare_raw_bytes(a : Bytes, b : Bytes) : Int32
           min_len = Math.min(a.size, b.size)
           if min_len > 0
-            c = Columnar::AlignedLibC.memcmp(a.to_unsafe.as(Void*), b.to_unsafe.as(Void*), min_len.to_u64)
+            c = Arrow::AlignedLibC.memcmp(a.to_unsafe.as(Void*), b.to_unsafe.as(Void*), min_len.to_u64)
             return c if c != 0
           end
           a.size <=> b.size
         end
 
         private def eval_minmax_bytes(
-          src : Columnar::Utf8ViewArray | Columnar::BinaryViewArray,
+          src : Arrow::Utf8ViewArray | Arrow::BinaryViewArray,
           is_min : Bool,
           partitions : Array(Array(Int32)),
-          order_cols : Array(Columnar::ColumnArray),
+          order_cols : Array(Arrow::ColumnArray),
           order_by : Array(PhysicalSortExpr),
-          frame : SQL::SqlWindowFrame?,
+          frame : SqlParser::SqlWindowFrame?,
           has_order : Bool,
           n : Int32,
-        ) : Columnar::ColumnArray
+        ) : Arrow::ColumnArray
           best_rows = Array(Int32).new(n, -1)
           partitions.each do |rows|
             @cancellation.check!
@@ -1753,8 +1753,8 @@ module Querious
             end
           end
 
-          if src.is_a?(Columnar::Utf8ViewArray)
-            builder = Columnar::Utf8ViewArrayBuilder.new(n, pool: @pool)
+          if src.is_a?(Arrow::Utf8ViewArray)
+            builder = Arrow::Utf8ViewArrayBuilder.new(n, pool: @pool)
             begin
               n.times do |r|
                 br = best_rows[r]
@@ -1766,7 +1766,7 @@ module Querious
               raise ex
             end
           else
-            builder = Columnar::BinaryViewArrayBuilder.new(n, pool: @pool)
+            builder = Arrow::BinaryViewArrayBuilder.new(n, pool: @pool)
             begin
               n.times do |r|
                 br = best_rows[r]
@@ -1781,17 +1781,17 @@ module Querious
         end
 
         private def eval_window_sum(
-          src : Columnar::ColumnArray,
-          out_type : Columnar::DataType,
+          src : Arrow::ColumnArray,
+          out_type : Arrow::DataType,
           partitions : Array(Array(Int32)),
-          order_cols : Array(Columnar::ColumnArray),
+          order_cols : Array(Arrow::ColumnArray),
           order_by : Array(PhysicalSortExpr),
           has_order : Bool,
           n : Int32,
-        ) : Columnar::ColumnArray
+        ) : Arrow::ColumnArray
           if out_type.kind.float64?
-            if !has_order && src.is_a?(Columnar::Float64Array) && src.null_count == 0
-              buf = Columnar::AlignedBuffer.allocate(n.to_i64 * sizeof(Float64), pool: @pool, zero: false)
+            if !has_order && src.is_a?(Arrow::Float64Array) && src.null_count == 0
+              buf = Arrow::AlignedBuffer.allocate(n.to_i64 * sizeof(Float64), pool: @pool, zero: false)
               ptr = buf.as_ptr(Float64)
               s_ptr = src.values_ptr
               partitions.each do |rows|
@@ -1810,9 +1810,9 @@ module Querious
                   i += 1
                 end
               end
-              return Columnar::Float64Array.new(buf, n, nil)
+              return Arrow::Float64Array.new(buf, n, nil)
             end
-            buf = Columnar::AlignedBuffer.allocate(n * sizeof(Float64), pool: @pool, zero: true)
+            buf = Arrow::AlignedBuffer.allocate(n * sizeof(Float64), pool: @pool, zero: true)
             ptr = buf.as_ptr(Float64)
             valid_flags = Array(Bool).new(n, false)
             partitions.each do |rows|
@@ -1862,10 +1862,10 @@ module Querious
                 end
               end
             end
-            vb = valid_flags.all? ? nil : Columnar::ValidityBitmap.from_bools(valid_flags, pool: @pool)
-            Columnar::Float64Array.new(buf, n, vb)
+            vb = valid_flags.all? ? nil : Arrow::ValidityBitmap.from_bools(valid_flags, pool: @pool)
+            Arrow::Float64Array.new(buf, n, vb)
           else
-            buf = Columnar::AlignedBuffer.allocate(n * sizeof(Int64), pool: @pool, zero: true)
+            buf = Arrow::AlignedBuffer.allocate(n * sizeof(Int64), pool: @pool, zero: true)
             ptr = buf.as_ptr(Int64)
             valid_flags = Array(Bool).new(n, false)
             partitions.each do |rows|
@@ -1915,20 +1915,20 @@ module Querious
                 end
               end
             end
-            vb = valid_flags.all? ? nil : Columnar::ValidityBitmap.from_bools(valid_flags, pool: @pool)
-            Columnar::Int64Array.new(buf, n, vb)
+            vb = valid_flags.all? ? nil : Arrow::ValidityBitmap.from_bools(valid_flags, pool: @pool)
+            Arrow::Int64Array.new(buf, n, vb)
           end
         end
 
         private def eval_window_avg(
-          src : Columnar::ColumnArray,
+          src : Arrow::ColumnArray,
           partitions : Array(Array(Int32)),
-          order_cols : Array(Columnar::ColumnArray),
+          order_cols : Array(Arrow::ColumnArray),
           order_by : Array(PhysicalSortExpr),
           has_order : Bool,
           n : Int32,
-        ) : Columnar::ColumnArray
-          buf = Columnar::AlignedBuffer.allocate(n * sizeof(Float64), pool: @pool, zero: true)
+        ) : Arrow::ColumnArray
+          buf = Arrow::AlignedBuffer.allocate(n * sizeof(Float64), pool: @pool, zero: true)
           ptr = buf.as_ptr(Float64)
           valid_flags = Array(Bool).new(n, false)
 
@@ -1982,60 +1982,60 @@ module Querious
             end
           end
 
-          vb = valid_flags.all? ? nil : Columnar::ValidityBitmap.from_bools(valid_flags, pool: @pool)
-          Columnar::Float64Array.new(buf, n, vb)
+          vb = valid_flags.all? ? nil : Arrow::ValidityBitmap.from_bools(valid_flags, pool: @pool)
+          Arrow::Float64Array.new(buf, n, vb)
         end
 
         @[AlwaysInline]
-        private def read_f64(arr : Columnar::ColumnArray, row : Int32) : Float64
+        private def read_f64(arr : Arrow::ColumnArray, row : Int32) : Float64
           case arr
-          when Columnar::Float64Array then arr.raw_value(row)
-          when Columnar::Float32Array then arr.raw_value(row).to_f64
-          when Columnar::Int64Array   then arr.raw_value(row).to_f64
-          when Columnar::Int32Array   then arr.raw_value(row).to_f64
-          when Columnar::Int16Array   then arr.raw_value(row).to_f64
-          when Columnar::Int8Array    then arr.raw_value(row).to_f64
-          when Columnar::UInt64Array  then arr.raw_value(row).to_f64
-          when Columnar::UInt32Array  then arr.raw_value(row).to_f64
-          when Columnar::UInt16Array  then arr.raw_value(row).to_f64
-          when Columnar::UInt8Array   then arr.raw_value(row).to_f64
-          else                             raise UnsupportedError.new("Cannot read numeric value from #{arr.class}")
+          when Arrow::Float64Array then arr.raw_value(row)
+          when Arrow::Float32Array then arr.raw_value(row).to_f64
+          when Arrow::Int64Array   then arr.raw_value(row).to_f64
+          when Arrow::Int32Array   then arr.raw_value(row).to_f64
+          when Arrow::Int16Array   then arr.raw_value(row).to_f64
+          when Arrow::Int8Array    then arr.raw_value(row).to_f64
+          when Arrow::UInt64Array  then arr.raw_value(row).to_f64
+          when Arrow::UInt32Array  then arr.raw_value(row).to_f64
+          when Arrow::UInt16Array  then arr.raw_value(row).to_f64
+          when Arrow::UInt8Array   then arr.raw_value(row).to_f64
+          else                          raise UnsupportedError.new("Cannot read numeric value from #{arr.class}")
           end
         end
 
         @[AlwaysInline]
-        private def read_i64(arr : Columnar::ColumnArray, row : Int32) : Int64
+        private def read_i64(arr : Arrow::ColumnArray, row : Int32) : Int64
           case arr
-          when Columnar::Int64Array  then arr.raw_value(row)
-          when Columnar::Int32Array  then arr.raw_value(row).to_i64
-          when Columnar::Int16Array  then arr.raw_value(row).to_i64
-          when Columnar::Int8Array   then arr.raw_value(row).to_i64
-          when Columnar::UInt64Array then arr.raw_value(row).to_i64!
-          when Columnar::UInt32Array then arr.raw_value(row).to_i64
-          when Columnar::UInt16Array then arr.raw_value(row).to_i64
-          when Columnar::UInt8Array  then arr.raw_value(row).to_i64
-          else                            raise UnsupportedError.new("Cannot read integer value from #{arr.class}")
+          when Arrow::Int64Array  then arr.raw_value(row)
+          when Arrow::Int32Array  then arr.raw_value(row).to_i64
+          when Arrow::Int16Array  then arr.raw_value(row).to_i64
+          when Arrow::Int8Array   then arr.raw_value(row).to_i64
+          when Arrow::UInt64Array then arr.raw_value(row).to_i64!
+          when Arrow::UInt32Array then arr.raw_value(row).to_i64
+          when Arrow::UInt16Array then arr.raw_value(row).to_i64
+          when Arrow::UInt8Array  then arr.raw_value(row).to_i64
+          else                         raise UnsupportedError.new("Cannot read integer value from #{arr.class}")
           end
         end
 
         @[AlwaysInline]
-        private def read_i128(arr : Columnar::ColumnArray, row : Int32) : Int128
+        private def read_i128(arr : Arrow::ColumnArray, row : Int32) : Int128
           case arr
-          when Columnar::Int64Array      then arr.raw_value(row).to_i128
-          when Columnar::Int32Array      then arr.raw_value(row).to_i128
-          when Columnar::Int16Array      then arr.raw_value(row).to_i128
-          when Columnar::Int8Array       then arr.raw_value(row).to_i128
-          when Columnar::UInt64Array     then arr.raw_value(row).to_i128
-          when Columnar::UInt32Array     then arr.raw_value(row).to_i128
-          when Columnar::UInt16Array     then arr.raw_value(row).to_i128
-          when Columnar::UInt8Array      then arr.raw_value(row).to_i128
-          when Columnar::Decimal128Array then arr.raw_value(row)
-          else                                raise UnsupportedError.new("Cannot read exact integer value from #{arr.class}")
+          when Arrow::Int64Array      then arr.raw_value(row).to_i128
+          when Arrow::Int32Array      then arr.raw_value(row).to_i128
+          when Arrow::Int16Array      then arr.raw_value(row).to_i128
+          when Arrow::Int8Array       then arr.raw_value(row).to_i128
+          when Arrow::UInt64Array     then arr.raw_value(row).to_i128
+          when Arrow::UInt32Array     then arr.raw_value(row).to_i128
+          when Arrow::UInt16Array     then arr.raw_value(row).to_i128
+          when Arrow::UInt8Array      then arr.raw_value(row).to_i128
+          when Arrow::Decimal128Array then arr.raw_value(row)
+          else                             raise UnsupportedError.new("Cannot read exact integer value from #{arr.class}")
           end
         end
 
         private def compare_order_rows(
-          cols : Array(Columnar::ColumnArray),
+          cols : Array(Arrow::ColumnArray),
           specs : Array(PhysicalSortExpr),
           a : Int32,
           b : Int32,
@@ -2049,30 +2049,30 @@ module Querious
               return an ? (se.nulls_first? ? -1 : 1) : (se.nulls_first? ? 1 : -1)
             end
             cmp = case col
-                  when Columnar::Int64Array      then col.raw_value(a) <=> col.raw_value(b)
-                  when Columnar::Int32Array      then col.raw_value(a) <=> col.raw_value(b)
-                  when Columnar::Int16Array      then col.raw_value(a) <=> col.raw_value(b)
-                  when Columnar::Int8Array       then col.raw_value(a) <=> col.raw_value(b)
-                  when Columnar::UInt64Array     then col.raw_value(a) <=> col.raw_value(b)
-                  when Columnar::UInt32Array     then col.raw_value(a) <=> col.raw_value(b)
-                  when Columnar::UInt16Array     then col.raw_value(a) <=> col.raw_value(b)
-                  when Columnar::UInt8Array      then col.raw_value(a) <=> col.raw_value(b)
-                  when Columnar::Float64Array    then col.raw_value(a) < col.raw_value(b) ? -1 : (col.raw_value(a) > col.raw_value(b) ? 1 : 0)
-                  when Columnar::Float32Array    then col.raw_value(a) < col.raw_value(b) ? -1 : (col.raw_value(a) > col.raw_value(b) ? 1 : 0)
-                  when Columnar::BooleanArray    then (col.raw_value(a) ? 1 : 0) <=> (col.raw_value(b) ? 1 : 0)
-                  when Columnar::Decimal128Array then col.raw_value(a) <=> col.raw_value(b)
-                  when Columnar::IntervalArray   then col[a].not_nil! <=> col[b].not_nil!
-                  when Columnar::Utf8ViewArray
+                  when Arrow::Int64Array      then col.raw_value(a) <=> col.raw_value(b)
+                  when Arrow::Int32Array      then col.raw_value(a) <=> col.raw_value(b)
+                  when Arrow::Int16Array      then col.raw_value(a) <=> col.raw_value(b)
+                  when Arrow::Int8Array       then col.raw_value(a) <=> col.raw_value(b)
+                  when Arrow::UInt64Array     then col.raw_value(a) <=> col.raw_value(b)
+                  when Arrow::UInt32Array     then col.raw_value(a) <=> col.raw_value(b)
+                  when Arrow::UInt16Array     then col.raw_value(a) <=> col.raw_value(b)
+                  when Arrow::UInt8Array      then col.raw_value(a) <=> col.raw_value(b)
+                  when Arrow::Float64Array    then col.raw_value(a) < col.raw_value(b) ? -1 : (col.raw_value(a) > col.raw_value(b) ? 1 : 0)
+                  when Arrow::Float32Array    then col.raw_value(a) < col.raw_value(b) ? -1 : (col.raw_value(a) > col.raw_value(b) ? 1 : 0)
+                  when Arrow::BooleanArray    then (col.raw_value(a) ? 1 : 0) <=> (col.raw_value(b) ? 1 : 0)
+                  when Arrow::Decimal128Array then col.raw_value(a) <=> col.raw_value(b)
+                  when Arrow::IntervalArray   then col[a].not_nil! <=> col[b].not_nil!
+                  when Arrow::Utf8ViewArray
                     ba = col.raw_bytes(a)
                     bb = col.raw_bytes(b)
                     min_len = Math.min(ba.size, bb.size)
-                    c = min_len > 0 ? Columnar::AlignedLibC.memcmp(ba.to_unsafe.as(Void*), bb.to_unsafe.as(Void*), min_len.to_u64) : 0
+                    c = min_len > 0 ? Arrow::AlignedLibC.memcmp(ba.to_unsafe.as(Void*), bb.to_unsafe.as(Void*), min_len.to_u64) : 0
                     c != 0 ? c : (ba.size <=> bb.size)
-                  when Columnar::BinaryViewArray
+                  when Arrow::BinaryViewArray
                     ba = col.raw_bytes(a)
                     bb = col.raw_bytes(b)
                     min_len = Math.min(ba.size, bb.size)
-                    c = min_len > 0 ? Columnar::AlignedLibC.memcmp(ba.to_unsafe.as(Void*), bb.to_unsafe.as(Void*), min_len.to_u64) : 0
+                    c = min_len > 0 ? Arrow::AlignedLibC.memcmp(ba.to_unsafe.as(Void*), bb.to_unsafe.as(Void*), min_len.to_u64) : 0
                     c != 0 ? c : (ba.size <=> bb.size)
                   else 0
                   end

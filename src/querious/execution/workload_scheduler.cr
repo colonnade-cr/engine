@@ -1,3 +1,4 @@
+require "sync"
 require "../common/stream_message"
 
 module Querious
@@ -260,7 +261,7 @@ module Querious
 
     getter total_max_concurrency : Int32
 
-    @mutex = Mutex.new
+    @mutex = Sync::Mutex.new
     @total_active : Int32 = 0
     @states : Hash(WorkloadClass, ClassState)
 

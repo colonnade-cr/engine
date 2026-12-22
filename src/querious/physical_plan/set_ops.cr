@@ -1,6 +1,7 @@
+require "sync"
 require "./execution_plan"
 require "../expr/logical_plan"
-require "querious-columnar"
+require "querious-common"
 
 module Querious
   module Physical
@@ -10,13 +11,13 @@ module Querious
       getter left : ExecutionPlan
       getter right : ExecutionPlan
       getter? all : Bool
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter? preserve_dictionary : Bool
 
       def initialize(
         @left : ExecutionPlan,
         @right : ExecutionPlan,
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
         @all : Bool = false,
         @preserve_dictionary : Bool = false,
       )
@@ -67,19 +68,19 @@ module Querious
       end
 
       private class UnionStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
         @left : RecordBatchStream
         @right : RecordBatchStream
         @all : Bool
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
         @cancellation : CancellationToken
         @preserve_dictionary : Bool
         @phase = 0 # 0=left, 1=right, 2=done
-        @seen : Columnar::FlatGroupTable? = nil
+        @seen : Querious::FlatGroupTable? = nil
         @closed = false
 
         def initialize(@left, @right, @schema, @all, @pool, @cancellation, @preserve_dictionary = false)
-          @seen = @all ? nil : Columnar::FlatGroupTable.new(64, pool: @pool)
+          @seen = @all ? nil : Querious::FlatGroupTable.new(64, pool: @pool)
         end
 
         def next_message : StreamMessage
@@ -102,7 +103,7 @@ module Querious
               end
             when Watermark
               next # emit only at very end or skip intermediate
-            when Columnar::RecordBatch
+            when Arrow::RecordBatch
               begin
                 next if msg.empty?
                 coerced = SetOpHelper.coerce_batch(msg, @schema, @pool, preserve_dictionary: @preserve_dictionary && @all)
@@ -145,13 +146,13 @@ module Querious
       getter left : ExecutionPlan
       getter right : ExecutionPlan
       getter? all : Bool
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter? preserve_dictionary : Bool
 
       def initialize(
         @left : ExecutionPlan,
         @right : ExecutionPlan,
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
         @all : Bool = false,
         @preserve_dictionary : Bool = false,
       )
@@ -191,16 +192,16 @@ module Querious
       end
 
       private class IntersectStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
         @left : RecordBatchStream
         @right : RecordBatchStream
         @all : Bool
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
         @cancellation : CancellationToken
         @built = false
-        @right_tbl : Columnar::FlatGroupTable? = nil
+        @right_tbl : Querious::FlatGroupTable? = nil
         @right_counts = [] of Int64
-        @emitted_tbl : Columnar::FlatGroupTable? = nil
+        @emitted_tbl : Querious::FlatGroupTable? = nil
         @closed = false
         @done = false
 
@@ -222,7 +223,7 @@ module Querious
               return EndOfStream.new
             when Watermark
               next
-            when Columnar::RecordBatch
+            when Arrow::RecordBatch
               begin
                 next if msg.empty?
                 coerced = SetOpHelper.coerce_batch(msg, @schema, @pool)
@@ -252,9 +253,9 @@ module Querious
 
         private def build_right : Nil
           @built = true
-          tbl = Columnar::FlatGroupTable.new(64, pool: @pool)
+          tbl = Querious::FlatGroupTable.new(64, pool: @pool)
           @right_tbl = tbl
-          @emitted_tbl = Columnar::FlatGroupTable.new(64, pool: @pool) unless @all
+          @emitted_tbl = Querious::FlatGroupTable.new(64, pool: @pool) unless @all
 
           @right.each_batch do |b|
             @cancellation.check!
@@ -262,12 +263,12 @@ module Querious
               next if b.empty?
               coerced = SetOpHelper.coerce_batch(b, @schema, @pool)
               begin
-                encoded = Columnar::RowEncoder.encode(coerced.columns, coerced.row_count, @pool)
+                encoded = Arrow::RowEncoder.encode(coerced.columns, coerced.row_count, @pool)
                 begin
                   coerced.row_count.times do |r|
                     ptr = encoded.row_ptr(r)
                     len = encoded.row_len(r)
-                    h = Columnar::RowEncoder.hash_bytes(ptr, len)
+                    h = Arrow::RowEncoder.hash_bytes(ptr, len)
                     gid, inserted = tbl.find_or_insert(ptr, len, h)
                     if inserted
                       @right_counts << 1_i64
@@ -287,17 +288,17 @@ module Querious
           end
         end
 
-        private def filter_intersect(batch : Columnar::RecordBatch) : Columnar::RecordBatch?
+        private def filter_intersect(batch : Arrow::RecordBatch) : Arrow::RecordBatch?
           rtbl = @right_tbl
           return nil if rtbl.nil? || rtbl.empty?
 
-          encoded = Columnar::RowEncoder.encode(batch.columns, batch.row_count, @pool)
+          encoded = Arrow::RowEncoder.encode(batch.columns, batch.row_count, @pool)
           keep = [] of UInt32
           begin
             batch.row_count.times do |r|
               ptr = encoded.row_ptr(r)
               len = encoded.row_len(r)
-              h = Columnar::RowEncoder.hash_bytes(ptr, len)
+              h = Arrow::RowEncoder.hash_bytes(ptr, len)
               if gid = rtbl.find(ptr, len, h)
                 if @all
                   if @right_counts[gid] > 0_i64
@@ -317,10 +318,10 @@ module Querious
           end
 
           return nil if keep.empty?
-          sel = Columnar::SelectionVector.from_indices(keep, pool: @pool)
+          sel = Arrow::SelectionVector.from_indices(keep, pool: @pool)
           begin
-            cols = batch.columns.map { |c| Columnar::Kernels.take(c, sel, @pool) }
-            Columnar::RecordBatch.new(@schema, cols, keep.size, nil)
+            cols = batch.columns.map { |c| Arrow::Kernels.take(c, sel, @pool) }
+            Arrow::RecordBatch.new(@schema, cols, keep.size, nil)
           ensure
             sel.release
           end
@@ -340,13 +341,13 @@ module Querious
       getter left : ExecutionPlan
       getter right : ExecutionPlan
       getter? all : Bool
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter? preserve_dictionary : Bool
 
       def initialize(
         @left : ExecutionPlan,
         @right : ExecutionPlan,
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
         @all : Bool = false,
         @preserve_dictionary : Bool = false,
       )
@@ -386,16 +387,16 @@ module Querious
       end
 
       private class ExceptStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
         @left : RecordBatchStream
         @right : RecordBatchStream
         @all : Bool
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
         @cancellation : CancellationToken
         @built = false
-        @right_tbl : Columnar::FlatGroupTable? = nil
+        @right_tbl : Querious::FlatGroupTable? = nil
         @right_counts = [] of Int64
-        @emitted_tbl : Columnar::FlatGroupTable? = nil
+        @emitted_tbl : Querious::FlatGroupTable? = nil
         @closed = false
         @done = false
 
@@ -417,7 +418,7 @@ module Querious
               return EndOfStream.new
             when Watermark
               next
-            when Columnar::RecordBatch
+            when Arrow::RecordBatch
               begin
                 next if msg.empty?
                 coerced = SetOpHelper.coerce_batch(msg, @schema, @pool)
@@ -447,9 +448,9 @@ module Querious
 
         private def build_right : Nil
           @built = true
-          tbl = Columnar::FlatGroupTable.new(64, pool: @pool)
+          tbl = Querious::FlatGroupTable.new(64, pool: @pool)
           @right_tbl = tbl
-          @emitted_tbl = Columnar::FlatGroupTable.new(64, pool: @pool) unless @all
+          @emitted_tbl = Querious::FlatGroupTable.new(64, pool: @pool) unless @all
 
           @right.each_batch do |b|
             @cancellation.check!
@@ -457,12 +458,12 @@ module Querious
               next if b.empty?
               coerced = SetOpHelper.coerce_batch(b, @schema, @pool)
               begin
-                encoded = Columnar::RowEncoder.encode(coerced.columns, coerced.row_count, @pool)
+                encoded = Arrow::RowEncoder.encode(coerced.columns, coerced.row_count, @pool)
                 begin
                   coerced.row_count.times do |r|
                     ptr = encoded.row_ptr(r)
                     len = encoded.row_len(r)
-                    h = Columnar::RowEncoder.hash_bytes(ptr, len)
+                    h = Arrow::RowEncoder.hash_bytes(ptr, len)
                     gid, inserted = tbl.find_or_insert(ptr, len, h)
                     if inserted
                       @right_counts << 1_i64
@@ -482,15 +483,15 @@ module Querious
           end
         end
 
-        private def filter_except(batch : Columnar::RecordBatch) : Columnar::RecordBatch?
+        private def filter_except(batch : Arrow::RecordBatch) : Arrow::RecordBatch?
           rtbl = @right_tbl
-          encoded = Columnar::RowEncoder.encode(batch.columns, batch.row_count, @pool)
+          encoded = Arrow::RowEncoder.encode(batch.columns, batch.row_count, @pool)
           keep = [] of UInt32
           begin
             batch.row_count.times do |r|
               ptr = encoded.row_ptr(r)
               len = encoded.row_len(r)
-              h = Columnar::RowEncoder.hash_bytes(ptr, len)
+              h = Arrow::RowEncoder.hash_bytes(ptr, len)
               if rtbl && (gid = rtbl.find(ptr, len, h))
                 if @all && @right_counts[gid] > 0_i64
                   @right_counts[gid] -= 1_i64
@@ -511,10 +512,10 @@ module Querious
           end
 
           return nil if keep.empty?
-          sel = Columnar::SelectionVector.from_indices(keep, pool: @pool)
+          sel = Arrow::SelectionVector.from_indices(keep, pool: @pool)
           begin
-            cols = batch.columns.map { |c| Columnar::Kernels.take(c, sel, @pool) }
-            Columnar::RecordBatch.new(@schema, cols, keep.size, nil)
+            cols = batch.columns.map { |c| Arrow::Kernels.take(c, sel, @pool) }
+            Arrow::RecordBatch.new(@schema, cols, keep.size, nil)
           ensure
             sel.release
           end
@@ -534,8 +535,8 @@ module Querious
       def self.create(
         left : ExecutionPlan,
         right : ExecutionPlan,
-        kind : SQL::SetOpKind,
-        schema : Columnar::Schema,
+        kind : SqlParser::SetOpKind,
+        schema : Arrow::Schema,
         all : Bool = false,
       ) : ExecutionPlan
         case kind
@@ -550,19 +551,19 @@ module Querious
     # Shared helpers for set operation type coercion and deduplication.
     private module SetOpHelper
       def self.coerce_batch(
-        raw : Columnar::RecordBatch,
-        target_schema : Columnar::Schema,
-        pool : Columnar::MemoryPool,
+        raw : Arrow::RecordBatch,
+        target_schema : Arrow::Schema,
+        pool : Arrow::MemoryPool,
         preserve_dictionary : Bool = false,
-      ) : Columnar::RecordBatch
-        dense = raw.filtered? ? Columnar::Kernels.compact(raw, pool) : raw.retain
+      ) : Arrow::RecordBatch
+        dense = raw.filtered? ? Arrow::Kernels.compact(raw, pool) : raw.retain
         begin
-          cols = Array(Columnar::ColumnArray).new(target_schema.size)
+          cols = Array(Arrow::ColumnArray).new(target_schema.size)
           begin
             target_schema.fields.each_with_index do |field, i|
               col = dense[i]
               if col.data_type == field.data_type ||
-                 (preserve_dictionary && col.is_a?(Columnar::DictionaryArray) && col.data_type.dict_value_type == field.data_type)
+                 (preserve_dictionary && col.is_a?(Arrow::DictionaryArray) && col.data_type.dict_value_type == field.data_type)
                 cols << col.retain
               else
                 cast_expr = PhysicalCast.new(
@@ -574,7 +575,7 @@ module Querious
               end
             end
             out_schema = preserve_dictionary ? ExecutionPlan.schema_for_columns(target_schema, cols) : target_schema
-            Columnar::RecordBatch.new(out_schema, cols, dense.row_count, nil)
+            Arrow::RecordBatch.new(out_schema, cols, dense.row_count, nil)
           rescue ex
             cols.each(&.release)
             raise ex
@@ -585,17 +586,17 @@ module Querious
       end
 
       def self.dedup_batch(
-        batch : Columnar::RecordBatch,
-        tbl : Columnar::FlatGroupTable,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::RecordBatch?
-        encoded = Columnar::RowEncoder.encode(batch.columns, batch.row_count, pool)
+        batch : Arrow::RecordBatch,
+        tbl : Querious::FlatGroupTable,
+        pool : Arrow::MemoryPool,
+      ) : Arrow::RecordBatch?
+        encoded = Arrow::RowEncoder.encode(batch.columns, batch.row_count, pool)
         keep = [] of UInt32
         begin
           batch.row_count.times do |r|
             ptr = encoded.row_ptr(r)
             len = encoded.row_len(r)
-            h = Columnar::RowEncoder.hash_bytes(ptr, len)
+            h = Arrow::RowEncoder.hash_bytes(ptr, len)
             _, inserted = tbl.find_or_insert(ptr, len, h)
             keep << r.to_u32 if inserted
           end
@@ -605,10 +606,10 @@ module Querious
 
         return nil if keep.empty?
         return batch.retain if keep.size == batch.row_count
-        sel = Columnar::SelectionVector.from_indices(keep, pool: pool)
+        sel = Arrow::SelectionVector.from_indices(keep, pool: pool)
         begin
-          cols = batch.columns.map { |c| Columnar::Kernels.take(c, sel, pool) }
-          Columnar::RecordBatch.new(batch.schema, cols, keep.size, nil)
+          cols = batch.columns.map { |c| Arrow::Kernels.take(c, sel, pool) }
+          Arrow::RecordBatch.new(batch.schema, cols, keep.size, nil)
         ensure
           sel.release
         end
@@ -620,9 +621,9 @@ module Querious
     class CrossJoinExec < ExecutionPlan
       getter left : ExecutionPlan
       getter right : ExecutionPlan
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
 
-      def initialize(@left : ExecutionPlan, @right : ExecutionPlan, @schema : Columnar::Schema)
+      def initialize(@left : ExecutionPlan, @right : ExecutionPlan, @schema : Arrow::Schema)
       end
 
       def boundedness : Boundedness
@@ -664,12 +665,12 @@ module Querious
       end
 
       private class CrossJoinStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
         @left : RecordBatchStream
         @right : RecordBatchStream
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
         @cancellation : CancellationToken
-        @right_batch : Columnar::RecordBatch? = nil
+        @right_batch : Arrow::RecordBatch? = nil
         @built = false
         @closed = false
 
@@ -688,7 +689,7 @@ module Querious
             when EndOfStream
               release_right
               return msg
-            when Columnar::RecordBatch
+            when Arrow::RecordBatch
               begin
                 next if msg.empty?
                 rb = @right_batch
@@ -713,7 +714,7 @@ module Querious
 
         private def build_right : Nil
           @built = true
-          chunks = [] of Columnar::RecordBatch
+          chunks = [] of Arrow::RecordBatch
           begin
             @right.each_batch do |b|
               @cancellation.check!
@@ -724,15 +725,15 @@ module Querious
               end
             end
             unless chunks.empty?
-              @right_batch = chunks.size == 1 && !chunks[0].filtered? ? chunks[0].retain : Columnar::Kernels.concat_batches(chunks, @right.schema, @pool)
+              @right_batch = chunks.size == 1 && !chunks[0].filtered? ? chunks[0].retain : Arrow::Kernels.concat_batches(chunks, @right.schema, @pool)
             end
           ensure
             chunks.each(&.release)
           end
         end
 
-        private def cross_batch(raw_left : Columnar::RecordBatch, right : Columnar::RecordBatch) : Columnar::RecordBatch
-          left = raw_left.filtered? ? Columnar::Kernels.compact(raw_left, @pool) : raw_left.retain
+        private def cross_batch(raw_left : Arrow::RecordBatch, right : Arrow::RecordBatch) : Arrow::RecordBatch
+          left = raw_left.filtered? ? Arrow::Kernels.compact(raw_left, @pool) : raw_left.retain
           begin
             ln = left.row_count
             rn = right.row_count
@@ -745,13 +746,13 @@ module Querious
                 r_idx << ri.to_u32
               end
             end
-            lsel = Columnar::SelectionVector.from_indices(l_idx, pool: @pool)
-            rsel = Columnar::SelectionVector.from_indices(r_idx, pool: @pool)
-            cols = Array(Columnar::ColumnArray).new(@schema.size)
+            lsel = Arrow::SelectionVector.from_indices(l_idx, pool: @pool)
+            rsel = Arrow::SelectionVector.from_indices(r_idx, pool: @pool)
+            cols = Array(Arrow::ColumnArray).new(@schema.size)
             begin
-              left.columns.each { |c| cols << Columnar::Kernels.take(c, lsel, @pool) }
-              right.columns.each { |c| cols << Columnar::Kernels.take(c, rsel, @pool) }
-              Columnar::RecordBatch.new(@schema, cols, out_n, nil)
+              left.columns.each { |c| cols << Arrow::Kernels.take(c, lsel, @pool) }
+              right.columns.each { |c| cols << Arrow::Kernels.take(c, rsel, @pool) }
+              Arrow::RecordBatch.new(@schema, cols, out_n, nil)
             rescue ex
               cols.each(&.release)
               raise ex
@@ -776,10 +777,10 @@ module Querious
     # freeing all cached batches deterministically when the last consumer closes.
     class SharedCteExec < ExecutionPlan
       private class CacheEntry
-        getter batches : Array(Columnar::RecordBatch)
+        getter batches : Array(Arrow::RecordBatch)
         property remaining_consumers : Int32
 
-        def initialize(@batches : Array(Columnar::RecordBatch), @remaining_consumers : Int32)
+        def initialize(@batches : Array(Arrow::RecordBatch), @remaining_consumers : Int32)
         end
 
         def release_all : Nil
@@ -788,7 +789,7 @@ module Querious
         end
       end
 
-      @@cache_mutex = Mutex.new
+      @@cache_mutex = Sync::RWLock.new
       @@cache = {} of {UInt64, UInt64} => CacheEntry
 
       getter name : String
@@ -799,7 +800,7 @@ module Querious
       def initialize(@name : String, @input : ExecutionPlan, @cte_id : UInt64, @consumer_count : Int32 = 2)
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         @input.schema
       end
 
@@ -825,7 +826,7 @@ module Querious
 
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         cache_key = {context.object_id, @cte_id}
-        batches = @@cache_mutex.synchronize do
+        batches = @@cache_mutex.read do
           if entry = @@cache[cache_key]?
             entry.batches.map(&.retain)
           else
@@ -834,7 +835,7 @@ module Querious
         end
 
         unless batches
-          materialized = [] of Columnar::RecordBatch
+          materialized = [] of Arrow::RecordBatch
           stream = @input.execute(0, context)
           begin
             stream.each_batch do |b|
@@ -850,7 +851,7 @@ module Querious
             raise ex
           end
 
-          batches = @@cache_mutex.synchronize do
+          batches = @@cache_mutex.write do
             if existing = @@cache[cache_key]?
               materialized.each(&.release)
               existing.batches.map(&.retain)
@@ -874,7 +875,7 @@ module Querious
       end
 
       protected def self.release_consumer(cache_key : {UInt64, UInt64}) : Nil
-        @@cache_mutex.synchronize do
+        @@cache_mutex.write do
           if entry = @@cache[cache_key]?
             entry.remaining_consumers -= 1
             if entry.remaining_consumers <= 0
@@ -886,8 +887,8 @@ module Querious
       end
 
       private class SharedCteStream < RecordBatchStream
-        getter schema : Columnar::Schema
-        @batches : Array(Columnar::RecordBatch)
+        getter schema : Arrow::Schema
+        @batches : Array(Arrow::RecordBatch)
         @cache_key : {UInt64, UInt64}
         @cached : Bool
         @cancellation : CancellationToken

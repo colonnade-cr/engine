@@ -1,16 +1,16 @@
 require "./logical_expr"
-require "querious-columnar"
+require "querious-common"
 
 module Querious
   # Vectorized Scalar User-Defined Function contract.
   # Operates directly on whole off-GC `ColumnArray`s for full columnar speed.
   module ScalarUDF
     abstract def name : String
-    abstract def return_type(arg_types : Array(Columnar::DataType)) : Columnar::DataType
+    abstract def return_type(arg_types : Array(Arrow::DataType)) : Arrow::DataType
 
     # Optional hook for UDFs whose output DataType depends on literal argument
     # values (e.g. `struct_extract(s, 'field')`, `named_struct('k', v, ...)`).
-    def return_type_for_args(args : Array(LogicalExpr), schema : Columnar::Schema) : Columnar::DataType
+    def return_type_for_args(args : Array(LogicalExpr), schema : Arrow::Schema) : Arrow::DataType
       return_type(args.map(&.data_type(schema)))
     end
 
@@ -27,9 +27,9 @@ module Querious
     end
 
     abstract def invoke(
-      args : Array(Columnar::ColumnArray),
-      pool : Columnar::MemoryPool,
-    ) : Columnar::ColumnArray
+      args : Array(Arrow::ColumnArray),
+      pool : Arrow::MemoryPool,
+    ) : Arrow::ColumnArray
   end
 
   # Ergonomic block-based vectorized `ScalarUDF`.
@@ -38,24 +38,24 @@ module Querious
 
     getter name : String
 
-    @return_type : Columnar::DataType
+    @return_type : Arrow::DataType
     @nullable : Bool
     @volatile : Bool
     @accepts_constants : Bool
-    @fn : Proc(Array(Columnar::ColumnArray), Columnar::MemoryPool, Columnar::ColumnArray)
+    @fn : Proc(Array(Arrow::ColumnArray), Arrow::MemoryPool, Arrow::ColumnArray)
 
     def initialize(
       @name : String,
-      @return_type : Columnar::DataType,
+      @return_type : Arrow::DataType,
       @nullable : Bool = true,
       @volatile : Bool = false,
       @accepts_constants : Bool = false,
-      &block : Array(Columnar::ColumnArray), Columnar::MemoryPool -> Columnar::ColumnArray
+      &block : Array(Arrow::ColumnArray), Arrow::MemoryPool -> Arrow::ColumnArray
     )
       @fn = block
     end
 
-    def return_type(arg_types : Array(Columnar::DataType)) : Columnar::DataType
+    def return_type(arg_types : Array(Arrow::DataType)) : Arrow::DataType
       @return_type
     end
 
@@ -72,9 +72,9 @@ module Querious
     end
 
     def invoke(
-      args : Array(Columnar::ColumnArray),
-      pool : Columnar::MemoryPool,
-    ) : Columnar::ColumnArray
+      args : Array(Arrow::ColumnArray),
+      pool : Arrow::MemoryPool,
+    ) : Arrow::ColumnArray
       @fn.call(args, pool)
     end
   end
@@ -95,11 +95,11 @@ module Querious
       ScalarUdfExpr.new(@udf, children)
     end
 
-    def data_type(schema : Columnar::Schema) : Columnar::DataType
+    def data_type(schema : Arrow::Schema) : Arrow::DataType
       @udf.return_type_for_args(@args, schema)
     end
 
-    def nullable?(schema : Columnar::Schema) : Bool
+    def nullable?(schema : Arrow::Schema) : Bool
       @udf.nullable?(@args.map(&.nullable?(schema)))
     end
 
@@ -132,12 +132,12 @@ module Querious
       IsNullExpr.new(children[0], @negated)
     end
 
-    def data_type(schema : Columnar::Schema) : Columnar::DataType
+    def data_type(schema : Arrow::Schema) : Arrow::DataType
       @expr.data_type(schema)
-      Columnar::DataType.boolean
+      Arrow::DataType.boolean
     end
 
-    def nullable?(schema : Columnar::Schema) : Bool
+    def nullable?(schema : Arrow::Schema) : Bool
       false
     end
 
@@ -186,8 +186,8 @@ module Querious
       CaseExpr.new(new_branches, new_else)
     end
 
-    def data_type(schema : Columnar::Schema) : Columnar::DataType
-      dt = Columnar::DataType.null
+    def data_type(schema : Arrow::Schema) : Arrow::DataType
+      dt = Arrow::DataType.null
       @branches.each do |cond, val|
         cdt = cond.data_type(schema)
         unless cdt.boolean? || cdt.kind.null?
@@ -201,7 +201,7 @@ module Querious
       dt
     end
 
-    def nullable?(schema : Columnar::Schema) : Bool
+    def nullable?(schema : Arrow::Schema) : Bool
       return true if @else_expr.nil?
       @branches.any? { |_, v| v.nullable?(schema) } || @else_expr.not_nil!.nullable?(schema)
     end
@@ -251,13 +251,13 @@ module Querious
       LikeExpr.new(children[0], children[1], @case_insensitive, @negated, @escape)
     end
 
-    def data_type(schema : Columnar::Schema) : Columnar::DataType
+    def data_type(schema : Arrow::Schema) : Arrow::DataType
       @expr.data_type(schema)
       @pattern.data_type(schema)
-      Columnar::DataType.boolean
+      Arrow::DataType.boolean
     end
 
-    def nullable?(schema : Columnar::Schema) : Bool
+    def nullable?(schema : Arrow::Schema) : Bool
       @expr.nullable?(schema) || @pattern.nullable?(schema)
     end
 
@@ -296,13 +296,13 @@ module Querious
       InListExpr.new(children[0], children[1..], @negated)
     end
 
-    def data_type(schema : Columnar::Schema) : Columnar::DataType
+    def data_type(schema : Arrow::Schema) : Arrow::DataType
       @expr.data_type(schema)
       @list.each(&.data_type(schema))
-      Columnar::DataType.boolean
+      Arrow::DataType.boolean
     end
 
-    def nullable?(schema : Columnar::Schema) : Bool
+    def nullable?(schema : Arrow::Schema) : Bool
       return false if @list.empty?
       @expr.nullable?(schema) || @list.any?(&.nullable?(schema))
     end

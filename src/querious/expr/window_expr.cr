@@ -6,7 +6,7 @@ module Querious
   # User-Defined Window Function (UDWF) contract.
   module WindowUDF
     abstract def name : String
-    abstract def return_type(arg_types : Array(Columnar::DataType)) : Columnar::DataType
+    abstract def return_type(arg_types : Array(Arrow::DataType)) : Arrow::DataType
 
     def nullable?(arg_nullables : Array(Bool)) : Bool
       true
@@ -17,30 +17,30 @@ module Querious
     # lists the row indices belonging to this partition in sorted order.
     # Must return a `ColumnArray` of length `partition_rows.size`.
     abstract def evaluate_partition(
-      args : Array(Columnar::ColumnArray),
+      args : Array(Arrow::ColumnArray),
       partition_rows : Array(Int32),
-      pool : Columnar::MemoryPool,
-    ) : Columnar::ColumnArray
+      pool : Arrow::MemoryPool,
+    ) : Arrow::ColumnArray
   end
 
   class BlockWindowUDF
     include WindowUDF
 
     getter name : String
-    @return_type : Columnar::DataType
+    @return_type : Arrow::DataType
     @nullable : Bool
-    @fn : Proc(Array(Columnar::ColumnArray), Array(Int32), Columnar::MemoryPool, Columnar::ColumnArray)
+    @fn : Proc(Array(Arrow::ColumnArray), Array(Int32), Arrow::MemoryPool, Arrow::ColumnArray)
 
     def initialize(
       @name : String,
-      @return_type : Columnar::DataType,
+      @return_type : Arrow::DataType,
       @nullable : Bool = true,
-      &block : Array(Columnar::ColumnArray), Array(Int32), Columnar::MemoryPool -> Columnar::ColumnArray
+      &block : Array(Arrow::ColumnArray), Array(Int32), Arrow::MemoryPool -> Arrow::ColumnArray
     )
       @fn = block
     end
 
-    def return_type(arg_types : Array(Columnar::DataType)) : Columnar::DataType
+    def return_type(arg_types : Array(Arrow::DataType)) : Arrow::DataType
       @return_type
     end
 
@@ -49,10 +49,10 @@ module Querious
     end
 
     def evaluate_partition(
-      args : Array(Columnar::ColumnArray),
+      args : Array(Arrow::ColumnArray),
       partition_rows : Array(Int32),
-      pool : Columnar::MemoryPool,
-    ) : Columnar::ColumnArray
+      pool : Arrow::MemoryPool,
+    ) : Arrow::ColumnArray
       @fn.call(args, partition_rows, pool)
     end
   end
@@ -108,7 +108,7 @@ module Querious
     getter args : Array(LogicalExpr)
     getter partition_by : Array(LogicalExpr)
     getter order_by : Array(SortExpr)
-    getter frame : SQL::SqlWindowFrame?
+    getter frame : SqlParser::SqlWindowFrame?
     getter udwf : WindowUDF?
 
     def initialize(
@@ -116,7 +116,7 @@ module Querious
       @args : Array(LogicalExpr) = [] of LogicalExpr,
       @partition_by : Array(LogicalExpr) = [] of LogicalExpr,
       @order_by : Array(SortExpr) = [] of SortExpr,
-      @frame : SQL::SqlWindowFrame? = nil,
+      @frame : SqlParser::SqlWindowFrame? = nil,
       @udwf : WindowUDF? = nil,
     )
     end
@@ -147,15 +147,15 @@ module Querious
       WindowExpr.new(@func, new_args, new_parts, new_orders, @frame, @udwf)
     end
 
-    def data_type(schema : Columnar::Schema) : Columnar::DataType
+    def data_type(schema : Arrow::Schema) : Arrow::DataType
       case @func
       when .row_number?, .rank?, .dense_rank?, .ntile?, .count?, .count_all?
-        Columnar::DataType.int64
+        Arrow::DataType.int64
       when .avg?, .percent_rank?, .cume_dist?
-        Columnar::DataType.float64
+        Arrow::DataType.float64
       when .sum?
         dt = @args[0].data_type(schema)
-        dt.float? ? Columnar::DataType.float64 : Columnar::DataType.int64
+        dt.float? ? Arrow::DataType.float64 : Arrow::DataType.int64
       when .lag?, .lead?, .min?, .max?, .first_value?, .last_value?, .nth_value?
         @args[0].data_type(schema)
       when .udf?
@@ -166,7 +166,7 @@ module Querious
       end
     end
 
-    def nullable?(schema : Columnar::Schema) : Bool
+    def nullable?(schema : Arrow::Schema) : Bool
       case @func
       when .row_number?, .rank?, .dense_rank?, .ntile?, .percent_rank?, .cume_dist?, .count?, .count_all?
         false
@@ -212,18 +212,18 @@ module Querious
     class Window < LogicalPlan
       getter input : LogicalPlan
       getter window_exprs : Array(LogicalExpr)
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
 
       def initialize(@input : LogicalPlan, @window_exprs : Array(LogicalExpr))
         in_schema = @input.schema
         fields = in_schema.fields.dup
         @window_exprs.each do |we|
-          fields << Columnar::Field.new(we.output_name, we.data_type(in_schema), nullable: we.nullable?(in_schema))
+          fields << Arrow::Field.new(we.output_name, we.data_type(in_schema), nullable: we.nullable?(in_schema))
         end
-        @schema = Columnar::Schema.new(fields)
+        @schema = Arrow::Schema.new(fields)
       end
 
-      protected def initialize(@input : LogicalPlan, @window_exprs : Array(LogicalExpr), @schema : Columnar::Schema)
+      protected def initialize(@input : LogicalPlan, @window_exprs : Array(LogicalExpr), @schema : Arrow::Schema)
       end
 
       def with_input_preserving_schema(new_input : LogicalPlan) : Window
