@@ -30,9 +30,21 @@ dependencies:
   arrow-vortex:
     github: arrow-cr/arrow-vortex
     branch: main
+  arrow-delta:
+    github: arrow-cr/arrow-delta
+    branch: main
+  arrow-iceberg:
+    github: arrow-cr/arrow-iceberg
+    branch: main
+  arrow-ducklake:
+    github: arrow-cr/arrow-ducklake
+    branch: main
   object-store:
     github: object-store-cr/object-store
     branch: main
   sql-parser:
     github: sql-parser-cr/sql-parser
+    branch: main
+  sketches:
+    github: algo-cr/sketches
     branch: main
