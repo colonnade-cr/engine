@@ -1,9 +1,22 @@
-require "sketches"
+require "xxhash"
+require "hyperloglog"
+require "tdigest"
 
 module Querious
-  # Mergeable approximate sketch primitives (`XXHash64`, `HyperLogLog`, `TDigest`,
-  # `CountMinSketch`, `SplitBlockBloomFilter`) backed by the `sketches` shard.
-  alias Sketches = ::Sketches
-  alias HyperLogLog = ::Sketches::HyperLogLog
-  alias TDigest = ::Sketches::TDigest
+  module Sketches
+    alias XXHash64 = ::XXHash::XXHash64
+    alias HyperLogLog = ::HyperLogLog
+    alias TDigest = ::TDigest
+
+    def self.xxhash64(bytes : Bytes, seed : UInt64 = 0_u64) : UInt64
+      ::XXHash.hash64(bytes, seed)
+    end
+
+    def self.xxhash64(value : String, seed : UInt64 = 0_u64) : UInt64
+      ::XXHash.hash64(value, seed)
+    end
+  end
+
+  alias HyperLogLog = ::HyperLogLog
+  alias TDigest = ::TDigest
 end

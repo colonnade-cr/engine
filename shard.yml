@@ -45,6 +45,12 @@ dependencies:
   sql-parser:
     github: sql-parser-cr/sql-parser
     branch: main
-  sketches:
-    github: algo-cr/sketches
+  xxhash:
+    github: algo-cr/xxhash
+    branch: main
+  hyperloglog:
+    github: algo-cr/hyperloglog
+    branch: main
+  tdigest:
+    github: algo-cr/tdigest
     branch: main
