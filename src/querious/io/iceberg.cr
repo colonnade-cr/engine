@@ -1,5 +1,6 @@
 require "arrow-iceberg"
 require "./object_store_compat"
+require "./predicate_translator"
 require "./parquet"
 require "../catalog/table_provider"
 require "../catalog/catalog"
@@ -48,8 +49,9 @@ module Querious
     alias RestClient = Arrow::Iceberg::RestClient
     alias RestServer = Arrow::Iceberg::RestServer
 
-    # Bridges `Querious::LogicalExpr` predicates to pure `Arrow::Iceberg::FilePredicate`s
-    # and delegates partition + min/max bounds file pruning to `Arrow::Iceberg::FilePruner`.
+    # Bridges `Querious::LogicalExpr` predicates to unified `Arrow::Predicate`s
+    # (`Arrow::Iceberg::FilePredicate`) and delegates partition + min/max bounds
+    # file pruning to `Arrow::Iceberg::FilePruner`.
     module FilePruner
       extend self
 
@@ -57,13 +59,7 @@ module Querious
         filters : Enumerable(LogicalExpr),
         schema : Arrow::Schema,
       ) : Array(Arrow::Iceberg::FilePredicate)
-        out = Array(Arrow::Iceberg::FilePredicate).new
-        filters.each do |f|
-          if pred = expr_to_predicate(f, schema)
-            out << pred
-          end
-        end
-        out
+        IOFormat::PredicateTranslator.to_predicates(filters, schema)
       end
 
       def can_prune?(
@@ -87,191 +83,7 @@ module Querious
       end
 
       def prunable_filter?(expr : LogicalExpr) : Bool
-        case expr
-        when BinaryExpr
-          return prunable_filter?(expr.left) || prunable_filter?(expr.right) if expr.op.and?
-          return prunable_filter?(expr.left) && prunable_filter?(expr.right) if expr.op.or?
-          expr.op.comparison? && (
-            (expr.left.is_a?(ColumnExpr) && expr.right.is_a?(LiteralExpr)) ||
-              (expr.left.is_a?(LiteralExpr) && expr.right.is_a?(ColumnExpr))
-          )
-        when InListExpr
-          !expr.negated? &&
-            expr.expr.is_a?(ColumnExpr) &&
-            !expr.list.empty? &&
-            expr.list.all?(&.is_a?(LiteralExpr))
-        else
-          false
-        end
-      end
-
-      private def expr_to_predicate(
-        expr : LogicalExpr,
-        schema : Arrow::Schema,
-      ) : Arrow::Iceberg::FilePredicate?
-        case expr
-        when BinaryExpr
-          if expr.op.and?
-            lp = expr_to_predicate(expr.left, schema)
-            rp = expr_to_predicate(expr.right, schema)
-            return Arrow::Iceberg::FilePredicate.and(lp, rp) if lp && rp
-            return lp || rp
-          elsif expr.op.or?
-            lp = expr_to_predicate(expr.left, schema)
-            rp = expr_to_predicate(expr.right, schema)
-            return Arrow::Iceberg::FilePredicate.or(lp, rp) if lp && rp
-            return nil
-          end
-          return nil unless expr.op.comparison?
-
-          col_name : String? = nil
-          lit : Querious::ScalarValue? = nil
-          op = expr.op
-          if expr.left.is_a?(ColumnExpr) && expr.right.is_a?(LiteralExpr)
-            col_name = expr.left.as(ColumnExpr).name
-            lit = expr.right.as(LiteralExpr).value
-          elsif expr.left.is_a?(LiteralExpr) && expr.right.is_a?(ColumnExpr)
-            col_name = expr.right.as(ColumnExpr).name
-            lit = expr.left.as(LiteralExpr).value
-            op = flip_op(op)
-          else
-            return nil
-          end
-
-          return nil if lit.nil? || lit.null?
-          pred_op = to_predicate_op(op)
-          return nil unless pred_op
-          col_idx = schema.index_of?(col_name)
-          return nil unless col_idx
-          sv = scalar_to_iceberg_value(lit, schema[col_idx].data_type)
-          return nil if sv.nil?
-          Arrow::Iceberg::FilePredicate.new(
-            Arrow::Iceberg::FilePredicate::Kind::Compare,
-            column: col_name,
-            op: pred_op,
-            value: sv,
-          )
-        when InListExpr
-          return nil if expr.negated?
-          col_expr = expr.expr.as?(ColumnExpr)
-          return nil unless col_expr
-          return nil if expr.list.empty?
-          col_idx = schema.index_of?(col_expr.name)
-          return nil unless col_idx
-          dt = schema[col_idx].data_type
-
-          vals = Array(Arrow::Iceberg::ScalarValue).new(expr.list.size)
-          expr.list.each do |item|
-            lit_expr = item.as?(LiteralExpr)
-            return nil unless lit_expr
-            next if lit_expr.value.null?
-            sv = scalar_to_iceberg_value(lit_expr.value, dt)
-            return nil if sv.nil?
-            vals << sv
-          end
-          return nil if vals.empty?
-          Arrow::Iceberg::FilePredicate.in_list(col_expr.name, vals)
-        else
-          nil
-        end
-      end
-
-      private def to_predicate_op(op : BinaryOp) : Arrow::Iceberg::PredicateOp?
-        case op
-        when .eq?  then Arrow::Iceberg::PredicateOp::Eq
-        when .neq? then Arrow::Iceberg::PredicateOp::Neq
-        when .lt?  then Arrow::Iceberg::PredicateOp::Lt
-        when .lte? then Arrow::Iceberg::PredicateOp::Lte
-        when .gt?  then Arrow::Iceberg::PredicateOp::Gt
-        when .gte? then Arrow::Iceberg::PredicateOp::Gte
-        else            nil
-        end
-      end
-
-      private def flip_op(op : BinaryOp) : BinaryOp
-        case op
-        when .lt?  then BinaryOp::Gt
-        when .lte? then BinaryOp::Gte
-        when .gt?  then BinaryOp::Lt
-        when .gte? then BinaryOp::Lte
-        else            op
-        end
-      end
-
-      private def scalar_to_iceberg_value(
-        lit : Querious::ScalarValue,
-        dt : Arrow::DataType,
-      ) : Arrow::Iceberg::ScalarValue
-        return nil if lit.null?
-        case dt.kind
-        when .int8?, .int16?, .int32?, .int64?, .date32?, .timestamp?, .duration?
-          lit.cast_to(Arrow::DataType.int64).value.as(Int64)
-        when .uint8?, .uint16?, .uint32?, .uint64?
-          lit.cast_to(Arrow::DataType.uint64).value.as(UInt64)
-        when .float32?
-          lit.cast_to(Arrow::DataType.float32).value.as(Float32)
-        when .float64?
-          lit.cast_to(Arrow::DataType.float64).value.as(Float64)
-        when .boolean?
-          lit.value.as?(Bool)
-        when .utf8_view?
-          lit.value.as?(String)
-        when .binary_view?
-          lit.value.as?(Bytes)
-        else
-          nil
-        end
-      rescue CastError | OverflowError
-        nil
-      end
-    end
-
-    private class IcebergRecordBatchStream < RecordBatchStream
-      getter schema : Arrow::Schema
-
-      @inner : Arrow::BatchStream
-      @context : TaskContext
-      @closed = false
-      @watermark_sent = false
-
-      def initialize(@inner : Arrow::BatchStream, @context : TaskContext)
-        @schema = @inner.schema
-      end
-
-      def next_message : StreamMessage
-        return EndOfStream.new if @closed
-        if @context.cancellation.cancelled?
-          close
-          return EndOfStream.new
-        end
-
-        if batch = @inner.next_batch
-          begin
-            @context.record_scan_bytes!(ColumnarSpillCodec.estimate_batch_bytes(batch))
-          rescue ex
-            batch.release
-            close
-            return StreamError.new(ex)
-          end
-          return batch
-        end
-
-        unless @watermark_sent
-          @watermark_sent = true
-          return Watermark::MAX
-        end
-
-        close
-        EndOfStream.new
-      rescue ex
-        close
-        StreamError.new(ex)
-      end
-
-      def close : Nil
-        return if @closed
-        @closed = true
-        @inner.close
+        IOFormat::PredicateTranslator.prunable_filter?(expr)
       end
     end
 
@@ -338,7 +150,7 @@ module Querious
         raise ArgumentError.new("IcebergScanExec only has 1 partition, got #{partition}") unless partition == 0
 
         stream = @plan.open_stream(pool: context.memory_pool, cancellation: context.cancellation)
-        IcebergRecordBatchStream.new(stream, context)
+        IOFormat::ArrowBatchStreamAdapter.new(stream, context, bounded: true)
       end
 
       def describe(io : IO, indent : Int32 = 0) : Nil

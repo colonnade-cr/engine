@@ -1,5 +1,6 @@
 require "arrow-vortex"
 require "./object_store_compat"
+require "./predicate_translator"
 require "../catalog/table_provider"
 require "../physical_plan/execution_plan"
 
@@ -94,22 +95,17 @@ module Querious
     alias FileMetadata = Arrow::Vortex::FileMetadata
     alias Writer = Arrow::Vortex::Writer
 
-    # Bridges `Querious::LogicalExpr` filters to pure `Arrow::Vortex::ZonePredicate`s
-    # and delegates zone-map statistics pruning to `Arrow::Vortex::ZonePruner`.
+    # Bridges `Querious::LogicalExpr` filters to unified `Arrow::Predicate`s
+    # (`Arrow::Vortex::ZonePredicate`) and delegates zone-map statistics pruning
+    # to `Arrow::Vortex::ZonePruner`.
     module ZonePruner
       extend self
 
       def to_predicates(
-        filters : Array(LogicalExpr),
+        filters : Enumerable(LogicalExpr),
         schema : Arrow::Schema,
       ) : Array(Arrow::Vortex::ZonePredicate)
-        out = Array(Arrow::Vortex::ZonePredicate).new(filters.size)
-        filters.each do |f|
-          if pred = expr_to_predicate(f, schema)
-            out << pred
-          end
-        end
-        out
+        IOFormat::PredicateTranslator.to_predicates(filters, schema)
       end
 
       def can_prune_range?(
@@ -132,185 +128,6 @@ module Querious
         predicates : Array(Arrow::Vortex::ZonePredicate),
       ) : Bool forall T
         Arrow::Vortex::ZonePruner.can_prune_range?(range_start, range_end, zone_maps, schema, predicates)
-      end
-
-      private def expr_to_predicate(
-        expr : LogicalExpr,
-        schema : Arrow::Schema,
-      ) : Arrow::Vortex::ZonePredicate?
-        case expr
-        when NotExpr
-          not_expr_to_predicate(expr.expr, schema)
-        when IsNullExpr
-          col_expr = expr.expr.as?(ColumnExpr) || return nil
-          return nil unless schema.index_of?(col_expr.name)
-          expr.negated? ? Arrow::Vortex::ZonePredicate.is_not_null(col_expr.name) : Arrow::Vortex::ZonePredicate.is_null(col_expr.name)
-        when InListExpr
-          col_expr = expr.expr.as?(ColumnExpr) || return nil
-          col_idx = schema.index_of?(col_expr.name) || return nil
-          dt = schema[col_idx].data_type
-
-          if expr.negated?
-            vals = Array(Arrow::Vortex::PredicateValue).new(expr.list.size)
-            expr.list.each do |item|
-              lit_expr = item.as?(LiteralExpr) || return nil
-              return Arrow::Vortex::ZonePredicate.always_false if lit_expr.value.null?
-              if pv = scalar_to_predicate_value(lit_expr.value, dt)
-                vals << pv
-              end
-            end
-            return nil if vals.empty?
-            Arrow::Vortex::ZonePredicate.not_in_list(col_expr.name, vals)
-          else
-            return Arrow::Vortex::ZonePredicate.always_false if expr.list.empty?
-            vals = Array(Arrow::Vortex::PredicateValue).new(expr.list.size)
-            expr.list.each do |item|
-              lit_expr = item.as?(LiteralExpr) || return nil
-              next if lit_expr.value.null?
-              pv = scalar_to_predicate_value(lit_expr.value, dt)
-              return nil if pv.nil?
-              vals << pv
-            end
-            return Arrow::Vortex::ZonePredicate.always_false if vals.empty?
-            Arrow::Vortex::ZonePredicate.in_list(col_expr.name, vals)
-          end
-        when BinaryExpr
-          if expr.op.and?
-            lp = expr_to_predicate(expr.left, schema)
-            rp = expr_to_predicate(expr.right, schema)
-            return Arrow::Vortex::ZonePredicate.and(lp, rp) if lp && rp
-            return lp || rp
-          elsif expr.op.or?
-            lp = expr_to_predicate(expr.left, schema)
-            rp = expr_to_predicate(expr.right, schema)
-            return Arrow::Vortex::ZonePredicate.or(lp, rp) if lp && rp
-            return nil
-          end
-          return nil unless expr.op.comparison?
-
-          col_name : String? = nil
-          lit : ScalarValue? = nil
-          op = expr.op
-          if expr.left.is_a?(ColumnExpr) && expr.right.is_a?(LiteralExpr)
-            col_name = expr.left.as(ColumnExpr).name
-            lit = expr.right.as(LiteralExpr).value
-          elsif expr.left.is_a?(LiteralExpr) && expr.right.is_a?(ColumnExpr)
-            col_name = expr.right.as(ColumnExpr).name
-            lit = expr.left.as(LiteralExpr).value
-            op = flip_op(op)
-          else
-            return nil
-          end
-
-          return nil if lit.nil? || lit.null?
-          pred_op = to_predicate_op(op) || return nil
-          col_idx = schema.index_of?(col_name) || return nil
-          pv = scalar_to_predicate_value(lit, schema[col_idx].data_type)
-          return nil if pv.nil?
-          Arrow::Vortex::ZonePredicate.new(
-            Arrow::Vortex::ZonePredicate::Kind::Compare,
-            column: col_name,
-            op: pred_op,
-            value: pv,
-          )
-        else
-          nil
-        end
-      end
-
-      private def not_expr_to_predicate(
-        inner : LogicalExpr,
-        schema : Arrow::Schema,
-      ) : Arrow::Vortex::ZonePredicate?
-        case inner
-        when NotExpr
-          expr_to_predicate(inner.expr, schema)
-        when IsNullExpr
-          expr_to_predicate(IsNullExpr.new(inner.expr, !inner.negated?), schema)
-        when InListExpr
-          expr_to_predicate(InListExpr.new(inner.expr, inner.list, !inner.negated?), schema)
-        when BinaryExpr
-          if inner.op.and?
-            # NOT (a AND b) => (NOT a) OR (NOT b)
-            lp = not_expr_to_predicate(inner.left, schema)
-            rp = not_expr_to_predicate(inner.right, schema)
-            return Arrow::Vortex::ZonePredicate.or(lp, rp) if lp && rp
-            nil
-          elsif inner.op.or?
-            # NOT (a OR b) => (NOT a) AND (NOT b)
-            lp = not_expr_to_predicate(inner.left, schema)
-            rp = not_expr_to_predicate(inner.right, schema)
-            return Arrow::Vortex::ZonePredicate.and(lp, rp) if lp && rp
-            lp || rp
-          elsif neg_op = negate_comparison_op(inner.op)
-            expr_to_predicate(BinaryExpr.new(inner.left, neg_op, inner.right), schema)
-          else
-            nil
-          end
-        else
-          nil
-        end
-      end
-
-      private def to_predicate_op(op : BinaryOp) : Arrow::Vortex::PredicateOp?
-        case op
-        when .eq?  then Arrow::Vortex::PredicateOp::Eq
-        when .neq? then Arrow::Vortex::PredicateOp::Neq
-        when .lt?  then Arrow::Vortex::PredicateOp::Lt
-        when .lte? then Arrow::Vortex::PredicateOp::Lte
-        when .gt?  then Arrow::Vortex::PredicateOp::Gt
-        when .gte? then Arrow::Vortex::PredicateOp::Gte
-        else            nil
-        end
-      end
-
-      private def negate_comparison_op(op : BinaryOp) : BinaryOp?
-        case op
-        when .eq?  then BinaryOp::Neq
-        when .neq? then BinaryOp::Eq
-        when .lt?  then BinaryOp::Gte
-        when .lte? then BinaryOp::Gt
-        when .gt?  then BinaryOp::Lte
-        when .gte? then BinaryOp::Lt
-        else            nil
-        end
-      end
-
-      private def flip_op(op : BinaryOp) : BinaryOp
-        case op
-        when .lt?  then BinaryOp::Gt
-        when .lte? then BinaryOp::Gte
-        when .gt?  then BinaryOp::Lt
-        when .gte? then BinaryOp::Lte
-        else            op
-        end
-      end
-
-      private def scalar_to_predicate_value(
-        lit : ScalarValue,
-        dt : Arrow::DataType,
-      ) : Arrow::Vortex::PredicateValue?
-        return nil if lit.null?
-        case dt.kind
-        when .int8?, .int16?, .int32?, .int64?, .date32?, .timestamp?, .duration?
-          lit.cast_to(Arrow::DataType.int64).value.as(Int64)
-        when .uint8?, .uint16?, .uint32?, .uint64?
-          lit.cast_to(Arrow::DataType.uint64).value.as(UInt64)
-        when .float32?
-          lit.cast_to(Arrow::DataType.float32).value.as(Float32)
-        when .float64?
-          lit.cast_to(Arrow::DataType.float64).value.as(Float64)
-        when .boolean?
-          lit.value.as?(Bool)
-        when .utf8_view?
-          lit.value.as?(String)
-        when .binary_view?
-          lit.value.as?(Bytes) || lit.value.as?(String)
-        else
-          nil
-        end
-      rescue CastError | OverflowError
-        nil
       end
     end
 
@@ -633,22 +450,16 @@ module Querious
       end
 
       private def prunable_expr?(expr : LogicalExpr) : Bool
+        return true if IOFormat::PredicateTranslator.prunable_filter?(expr)
         case expr
         when NotExpr
           prunable_expr?(expr.expr)
-        when IsNullExpr
-          expr.expr.is_a?(ColumnExpr)
-        when InListExpr
-          expr.expr.is_a?(ColumnExpr) && expr.list.all?(&.is_a?(LiteralExpr))
         when LikeExpr
           expr.expr.is_a?(ColumnExpr) && expr.pattern.is_a?(LiteralExpr)
         when BinaryExpr
           return prunable_expr?(expr.left) || prunable_expr?(expr.right) if expr.op.and?
           return prunable_expr?(expr.left) && prunable_expr?(expr.right) if expr.op.or?
-          expr.op.comparison? && (
-            (expr.left.is_a?(ColumnExpr) && expr.right.is_a?(LiteralExpr)) ||
-              (expr.left.is_a?(LiteralExpr) && expr.right.is_a?(ColumnExpr))
-          )
+          false
         else
           false
         end

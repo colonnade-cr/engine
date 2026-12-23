@@ -1,5 +1,6 @@
 require "arrow-orc"
 require "./object_store_compat"
+require "./predicate_translator"
 require "../catalog/table_provider"
 require "../physical_plan/execution_plan"
 require "../physical_plan/channel_stream"
@@ -14,36 +15,21 @@ module Querious
     alias ReadMetrics = Arrow::ORC::ReadMetrics
     alias ColumnStatistics = Arrow::ORC::ColumnStatistics
 
-    # Bridges `Querious::LogicalExpr` filters to pure `Arrow::ORC::ColumnPredicate`s
-    # and delegates stripe & row-group pruning to `Arrow::ORC::StatisticsPruner`.
+    # Bridges `Querious::LogicalExpr` filters to unified `Arrow::Predicate`s
+    # (`Arrow::ORC::ColumnPredicate`) and delegates stripe & row-group pruning
+    # to `Arrow::ORC::StatisticsPruner`.
     module OrcPruner
       extend self
 
       def prunable_filter?(expr : LogicalExpr) : Bool
-        case expr
-        when IsNullExpr
-          expr.expr.is_a?(ColumnExpr)
-        when BinaryExpr
-          if expr.op.and?
-            prunable_filter?(expr.left) || prunable_filter?(expr.right)
-          else
-            expr.op.comparison? && (
-              (expr.left.is_a?(ColumnExpr) && expr.right.is_a?(LiteralExpr)) ||
-                (expr.left.is_a?(LiteralExpr) && expr.right.is_a?(ColumnExpr))
-            )
-          end
-        else
-          false
-        end
+        IOFormat::PredicateTranslator.prunable_filter?(expr)
       end
 
       def to_predicates(
-        filters : Array(LogicalExpr),
+        filters : Enumerable(LogicalExpr),
         schema : Arrow::Schema,
       ) : Array(Arrow::ORC::ColumnPredicate)
-        preds = Array(Arrow::ORC::ColumnPredicate).new(filters.size)
-        filters.each { |f| collect_predicates(f, schema, preds) }
-        preds
+        IOFormat::PredicateTranslator.to_predicates(filters, schema)
       end
 
       def can_prune_stripe?(
@@ -54,95 +40,6 @@ module Querious
         preds = to_predicates(filters, schema)
         return false if preds.empty?
         Arrow::ORC::StatisticsPruner.can_prune_stripe?(col_stats, schema, preds)
-      end
-
-      private def collect_predicates(
-        expr : LogicalExpr,
-        schema : Arrow::Schema,
-        preds : Array(Arrow::ORC::ColumnPredicate),
-      ) : Nil
-        case expr
-        when IsNullExpr
-          col_expr = expr.expr.as?(ColumnExpr)
-          return unless col_expr
-          if expr.negated?
-            preds << Arrow::ORC::ColumnPredicate.is_not_null(col_expr.name)
-          else
-            preds << Arrow::ORC::ColumnPredicate.is_null(col_expr.name)
-          end
-        when BinaryExpr
-          if expr.op.and?
-            collect_predicates(expr.left, schema, preds)
-            collect_predicates(expr.right, schema, preds)
-            return
-          end
-          return unless expr.op.comparison?
-
-          col_name : String? = nil
-          lit : ScalarValue? = nil
-          op = expr.op
-          if expr.left.is_a?(ColumnExpr) && expr.right.is_a?(LiteralExpr)
-            col_name = expr.left.as(ColumnExpr).name
-            lit = expr.right.as(LiteralExpr).value
-          elsif expr.left.is_a?(LiteralExpr) && expr.right.is_a?(ColumnExpr)
-            col_name = expr.right.as(ColumnExpr).name
-            lit = expr.left.as(LiteralExpr).value
-            op = flip_op(op)
-          else
-            return
-          end
-
-          return if lit.nil? || lit.null?
-          col_idx = schema.index_of?(col_name)
-          return unless col_idx
-          pred_op = to_predicate_op(op)
-          return unless pred_op
-          pv = scalar_to_predicate_value(lit, schema[col_idx].data_type)
-          return if pv.nil?
-          preds << Arrow::ORC::ColumnPredicate.new(col_name, pred_op, pv)
-        end
-      end
-
-      private def to_predicate_op(op : BinaryOp) : Arrow::ORC::PredicateOp?
-        case op
-        when .eq?  then Arrow::ORC::PredicateOp::Eq
-        when .lt?  then Arrow::ORC::PredicateOp::Lt
-        when .lte? then Arrow::ORC::PredicateOp::Lte
-        when .gt?  then Arrow::ORC::PredicateOp::Gt
-        when .gte? then Arrow::ORC::PredicateOp::Gte
-        else            nil
-        end
-      end
-
-      private def flip_op(op : BinaryOp) : BinaryOp
-        case op
-        when .lt?  then BinaryOp::Gt
-        when .lte? then BinaryOp::Gte
-        when .gt?  then BinaryOp::Lt
-        when .gte? then BinaryOp::Lte
-        else            op
-        end
-      end
-
-      private def scalar_to_predicate_value(
-        lit : ScalarValue,
-        dt : Arrow::DataType,
-      ) : Arrow::ORC::PredicateValue
-        return nil if lit.null?
-        case dt.kind
-        when .int8?, .int16?, .int32?, .int64?, .date32?, .timestamp?
-          lit.cast_to(Arrow::DataType.int64).value.as(Int64)
-        when .float32?, .float64?
-          lit.cast_to(Arrow::DataType.float64).value.as(Float64)
-        when .utf8_view?
-          lit.value.as?(String)
-        when .boolean?
-          lit.value.as?(Bool)
-        else
-          nil
-        end
-      rescue CastError | OverflowError
-        nil
       end
     end
 
@@ -236,9 +133,11 @@ module Querious
           @active_stripe_indices = [] of Int32
           pruned = 0
           fm = @file_meta.metadata
+          always_false = @predicates.any?(&.kind.always_false?)
           @file_meta.footer.stripes.each_index do |si|
-            if !@predicates.empty? && fm && (ss = fm.stripe_stats[si]?) &&
-               Arrow::ORC::StatisticsPruner.can_prune_stripe?(ss.col_stats, @full_schema, @predicates)
+            if always_false ||
+               (!@predicates.empty? && fm && (ss = fm.stripe_stats[si]?) &&
+               Arrow::ORC::StatisticsPruner.can_prune_stripe?(ss.col_stats, @full_schema, @predicates))
               pruned += 1
             else
               @active_stripe_indices << si
@@ -246,7 +145,7 @@ module Querious
           end
           @pruned_stripes = pruned
         end
-        @metrics.stripes_pruned = @pruned_stripes
+        @metrics.record_stripes_pruned(@pruned_stripes) if @pruned_stripes > 0
       end
 
       def boundedness : Boundedness

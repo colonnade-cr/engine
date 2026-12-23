@@ -1,5 +1,6 @@
 require "arrow-parquet"
 require "./object_store_compat"
+require "./predicate_translator"
 require "../catalog/table_provider"
 require "../physical_plan/execution_plan"
 require "../physical_plan/channel_stream"
@@ -34,22 +35,17 @@ module Querious
       alias SnappyCodec = Arrow::Parquet::SnappyCodec
       alias ZstdCodec = Arrow::Parquet::ZstdCodec
 
-      # Bridges `Querious::LogicalExpr` predicates to pure `Arrow::Parquet::RowGroupPredicate`s
-      # and delegates min/max + Split-Block Bloom Filter pruning to `Arrow::Parquet::RowGroupPruner`.
+      # Bridges `Querious::LogicalExpr` predicates to unified `Arrow::Predicate`s
+      # (`Arrow::Parquet::RowGroupPredicate`) and delegates min/max + Split-Block
+      # Bloom Filter pruning to `Arrow::Parquet::RowGroupPruner`.
       module RowGroupPruner
         extend self
 
         def to_predicates(
-          filters : Array(LogicalExpr),
+          filters : Enumerable(LogicalExpr),
           schema : Arrow::Schema,
         ) : Array(Arrow::Parquet::RowGroupPredicate)
-          out = Array(Arrow::Parquet::RowGroupPredicate).new(filters.size)
-          filters.each do |f|
-            if pred = expr_to_predicate(f, schema)
-              out << pred
-            end
-          end
-          out
+          PredicateTranslator.to_predicates(filters, schema)
         end
 
         def can_prune?(
@@ -72,125 +68,6 @@ module Querious
           preds = to_predicates(filters, schema)
           return {false, false} if preds.empty?
           Arrow::Parquet::RowGroupPruner.prune_row_group(rg, schema, preds, &bloom_loader)
-        end
-
-        private def expr_to_predicate(
-          expr : LogicalExpr,
-          schema : Arrow::Schema,
-        ) : Arrow::Parquet::RowGroupPredicate?
-          case expr
-          when BinaryExpr
-            if expr.op.and?
-              lp = expr_to_predicate(expr.left, schema)
-              rp = expr_to_predicate(expr.right, schema)
-              return Arrow::Parquet::RowGroupPredicate.and(lp, rp) if lp && rp
-              return lp || rp
-            elsif expr.op.or?
-              lp = expr_to_predicate(expr.left, schema)
-              rp = expr_to_predicate(expr.right, schema)
-              return Arrow::Parquet::RowGroupPredicate.or(lp, rp) if lp && rp
-              return nil
-            end
-            return nil unless expr.op.comparison?
-
-            col_name : String? = nil
-            lit : ScalarValue? = nil
-            op = expr.op
-            if expr.left.is_a?(ColumnExpr) && expr.right.is_a?(LiteralExpr)
-              col_name = expr.left.as(ColumnExpr).name
-              lit = expr.right.as(LiteralExpr).value
-            elsif expr.left.is_a?(LiteralExpr) && expr.right.is_a?(ColumnExpr)
-              col_name = expr.right.as(ColumnExpr).name
-              lit = expr.left.as(LiteralExpr).value
-              op = flip_op(op)
-            else
-              return nil
-            end
-
-            return nil if lit.nil? || lit.null?
-            pred_op = to_predicate_op(op)
-            return nil unless pred_op
-            col_idx = schema.index_of?(col_name)
-            return nil unless col_idx
-            pv = scalar_to_predicate_value(lit, schema[col_idx].data_type)
-            return nil if pv.nil?
-            Arrow::Parquet::RowGroupPredicate.new(
-              Arrow::Parquet::RowGroupPredicate::Kind::Compare,
-              column: col_name,
-              op: pred_op,
-              value: pv,
-            )
-          when InListExpr
-            return nil if expr.negated?
-            col_expr = expr.expr.as?(ColumnExpr)
-            return nil unless col_expr
-            return nil if expr.list.empty?
-            col_idx = schema.index_of?(col_expr.name)
-            return nil unless col_idx
-            dt = schema[col_idx].data_type
-
-            vals = Array(Arrow::Parquet::PredicateValue).new(expr.list.size)
-            expr.list.each do |item|
-              lit_expr = item.as?(LiteralExpr)
-              return nil unless lit_expr
-              next if lit_expr.value.null?
-              pv = scalar_to_predicate_value(lit_expr.value, dt)
-              return nil if pv.nil?
-              vals << pv
-            end
-            return nil if vals.empty?
-            Arrow::Parquet::RowGroupPredicate.in_list(col_expr.name, vals)
-          else
-            nil
-          end
-        end
-
-        private def to_predicate_op(op : BinaryOp) : Arrow::Parquet::PredicateOp?
-          case op
-          when .eq?  then Arrow::Parquet::PredicateOp::Eq
-          when .lt?  then Arrow::Parquet::PredicateOp::Lt
-          when .lte? then Arrow::Parquet::PredicateOp::Lte
-          when .gt?  then Arrow::Parquet::PredicateOp::Gt
-          when .gte? then Arrow::Parquet::PredicateOp::Gte
-          else            nil
-          end
-        end
-
-        private def flip_op(op : BinaryOp) : BinaryOp
-          case op
-          when .lt?  then BinaryOp::Gt
-          when .lte? then BinaryOp::Gte
-          when .gt?  then BinaryOp::Lt
-          when .gte? then BinaryOp::Lte
-          else            op
-          end
-        end
-
-        private def scalar_to_predicate_value(
-          lit : ScalarValue,
-          dt : Arrow::DataType,
-        ) : Arrow::Parquet::PredicateValue?
-          return nil if lit.null?
-          case dt.kind
-          when .int8?, .int16?, .int32?, .int64?, .date32?, .timestamp?, .duration?
-            lit.cast_to(Arrow::DataType.int64).value.as(Int64)
-          when .uint8?, .uint16?, .uint32?, .uint64?
-            lit.cast_to(Arrow::DataType.uint64).value.as(UInt64)
-          when .float32?
-            lit.cast_to(Arrow::DataType.float32).value.as(Float32)
-          when .float64?
-            lit.cast_to(Arrow::DataType.float64).value.as(Float64)
-          when .boolean?
-            lit.value.as?(Bool)
-          when .utf8_view?
-            lit.value.as?(String)
-          when .binary_view?
-            lit.value.as?(Bytes)
-          else
-            nil
-          end
-        rescue CastError | OverflowError
-          nil
         end
       end
 
@@ -225,30 +102,11 @@ module Querious
 
         def supports_filter_pushdown(filters : Array(LogicalExpr)) : Array(FilterPushdown)
           filters.map do |f|
-            if prunable_filter?(f)
+            if PredicateTranslator.prunable_filter?(f)
               FilterPushdown::Inexact
             else
               FilterPushdown::Unsupported
             end
-          end
-        end
-
-        private def prunable_filter?(expr : LogicalExpr) : Bool
-          case expr
-          when BinaryExpr
-            return prunable_filter?(expr.left) || prunable_filter?(expr.right) if expr.op.and?
-            return prunable_filter?(expr.left) && prunable_filter?(expr.right) if expr.op.or?
-            expr.op.comparison? && (
-              (expr.left.is_a?(ColumnExpr) && expr.right.is_a?(LiteralExpr)) ||
-                (expr.left.is_a?(LiteralExpr) && expr.right.is_a?(ColumnExpr))
-            )
-          when InListExpr
-            !expr.negated? &&
-              expr.expr.is_a?(ColumnExpr) &&
-              !expr.list.empty? &&
-              expr.list.all?(&.is_a?(LiteralExpr))
-          else
-            false
           end
         end
 

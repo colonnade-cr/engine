@@ -1,5 +1,6 @@
 require "arrow-delta"
 require "./object_store_compat"
+require "./predicate_translator"
 require "./parquet"
 require "../catalog/table_provider"
 require "../physical_plan/execution_plan"
@@ -32,21 +33,23 @@ module Querious
     alias ScanScratch = Arrow::Delta::ScanScratch
     alias ParquetScratchPool = Arrow::Delta::ParquetScratchPool
     alias FastParquetIO = Arrow::Delta::FastParquetIO
-    alias DirectDeltaBatchStream = Arrow::Delta::DirectDeltaBatchStream
+    alias DirectDeltaBatchStream = Arrow::Dataset::DirectParquetStream
     alias IncrementalDeltaBatchStream = Arrow::Delta::IncrementalDeltaBatchStream
+    alias ScanPlan = Arrow::Delta::ScanPlan
     alias Reader = Arrow::Delta::Reader
     alias Writer = Arrow::Delta::Writer
 
-    # Bridges `Querious::LogicalExpr` filters to pure `Arrow::Delta::FilePredicate`s
-    # and delegates partition-value + JSON stats file pruning to `Arrow::Delta::DeltaFilePruner`.
+    # Bridges `Querious::LogicalExpr` filters to unified `Arrow::Predicate`s
+    # (`Arrow::Delta::FilePredicate`) and delegates partition-value + JSON stats
+    # file pruning to `Arrow::Delta::DeltaFilePruner`.
     module DeltaFilePruner
       extend self
 
       def to_predicates(
-        filters : Array(LogicalExpr),
+        filters : Enumerable(LogicalExpr),
         schema : Arrow::Schema,
       ) : Array(Arrow::Delta::FilePredicate)
-        IOFormat::Parquet::RowGroupPruner.to_predicates(filters, schema)
+        IOFormat::PredicateTranslator.to_predicates(filters, schema)
       end
 
       def can_prune?(
@@ -70,83 +73,17 @@ module Querious
       end
 
       def prunable_filter?(expr : LogicalExpr) : Bool
-        case expr
-        when BinaryExpr
-          return prunable_filter?(expr.left) || prunable_filter?(expr.right) if expr.op.and?
-          return prunable_filter?(expr.left) && prunable_filter?(expr.right) if expr.op.or?
-          expr.op.comparison? && (
-            (expr.left.is_a?(ColumnExpr) && expr.right.is_a?(LiteralExpr)) ||
-              (expr.left.is_a?(LiteralExpr) && expr.right.is_a?(ColumnExpr))
-          )
-        when InListExpr
-          !expr.negated? &&
-            expr.expr.is_a?(ColumnExpr) &&
-            !expr.list.empty? &&
-            expr.list.all?(&.is_a?(LiteralExpr))
-        else
-          false
-        end
-      end
-    end
-
-    # Pull-based `RecordBatchStream` adapting an `Arrow::BatchStream` with
-    # cooperative cancellation, scan-byte accounting, and bounded `Watermark::MAX`.
-    private class DeltaRecordBatchStream < RecordBatchStream
-      getter schema : Arrow::Schema
-
-      @inner : Arrow::BatchStream
-      @context : TaskContext
-      @bounded : Bool
-      @closed = false
-      @watermark_sent = false
-
-      def initialize(@inner : Arrow::BatchStream, @context : TaskContext, @bounded : Bool = true)
-        @schema = @inner.schema
-      end
-
-      def next_message : StreamMessage
-        return EndOfStream.new if @closed
-        if @context.cancellation.cancelled?
-          close
-          return EndOfStream.new
-        end
-
-        if batch = @inner.next_batch
-          begin
-            @context.record_scan_bytes!(ColumnarSpillCodec.estimate_batch_bytes(batch))
-          rescue ex
-            batch.release
-            close
-            return StreamError.new(ex)
-          end
-          return batch
-        end
-
-        if @bounded && !@watermark_sent
-          @watermark_sent = true
-          return Watermark::MAX
-        end
-
-        close
-        EndOfStream.new
-      rescue ex
-        close
-        StreamError.new(ex)
-      end
-
-      def close : Nil
-        return if @closed
-        @closed = true
-        @inner.close
+        IOFormat::PredicateTranslator.prunable_filter?(expr)
       end
     end
 
     # Physical scan operator over a Delta Lake snapshot delegating file pruning,
     # Parquet row-group/Bloom pruning, projection pushdown, parallel decoding,
-    # and fetch limits directly to `Arrow::Delta::Reader`.
+    # and fetch limits directly to `Arrow::Delta::Reader` / `Arrow::Delta::ScanPlan`.
     class DeltaScanExec < ExecutionPlan
       getter log : DeltaLog
       getter snapshot : DeltaSnapshot
+      getter plan : Arrow::Delta::ScanPlan
       getter full_schema : Arrow::Schema
       getter schema : Arrow::Schema
       getter projection : Array(Int32)?
@@ -169,18 +106,19 @@ module Querious
         @metrics : ReadMetrics = ReadMetrics.new,
       )
         @full_schema = @snapshot.schema
-        @schema = if proj = @projection
-                    @full_schema.project(proj)
-                  else
-                    @full_schema
-                  end
         @predicates = DeltaFilePruner.to_predicates(@filters, @full_schema)
-        @active_files, @pruned_files = Arrow::Delta::ScanHelpers.prune_files(
-          @snapshot,
-          @predicates,
-          @cache,
-          @metrics,
+        @plan = Arrow::Delta::Reader.plan_scan(
+          @log,
+          projection: @projection,
+          predicates: @predicates,
+          limit: @fetch,
+          cache: @cache,
+          metrics: @metrics,
+          snapshot: @snapshot,
         )
+        @schema = @plan.schema
+        @active_files = @plan.active_files
+        @pruned_files = @plan.pruned_files
       end
 
       def boundedness : Boundedness
@@ -194,21 +132,11 @@ module Querious
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         raise ArgumentError.new("DeltaScanExec only has 1 partition, got #{partition}") unless partition == 0
 
-        if @active_files.empty?
-          return DeltaRecordBatchStream.new(Arrow::ArrayBatchStream.new(@schema), context, bounded: true)
-        end
-
-        stream = Arrow::Delta::Reader.scan(
-          @log,
-          projection: @projection,
-          predicates: @predicates,
-          limit: @fetch,
+        stream = @plan.open_stream(
           pool: context.memory_pool,
-          cache: @cache,
-          metrics: @metrics,
-          snapshot: @snapshot,
+          cancellation: context.cancellation,
         )
-        DeltaRecordBatchStream.new(stream, context, bounded: true)
+        IOFormat::ArrowBatchStreamAdapter.new(stream, context, bounded: true)
       end
 
       def describe(io : IO, indent : Int32 = 0) : Nil
@@ -471,8 +399,9 @@ module Querious
           limit: @fetch,
           pool: context.memory_pool,
           schema: @full_schema,
+          cancellation: context.cancellation,
         )
-        DeltaRecordBatchStream.new(stream, context, bounded: @bounded)
+        IOFormat::ArrowBatchStreamAdapter.new(stream, context, bounded: @bounded)
       end
 
       def describe(io : IO, indent : Int32 = 0) : Nil

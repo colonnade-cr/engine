@@ -1,5 +1,6 @@
 require "arrow-ducklake"
 require "./object_store_compat"
+require "./predicate_translator"
 require "./parquet"
 require "../catalog/table_provider"
 require "../catalog/catalog"
@@ -30,20 +31,21 @@ module Querious
     alias ColumnStatistics = Arrow::DuckLake::ColumnStatistics
     alias TableStatistics = Arrow::DuckLake::TableStatistics
     alias ScanPlan = Arrow::DuckLake::ScanPlan
-    alias ScanStream = Arrow::DuckLake::ScanStream
+    alias ScanStream = Arrow::Dataset::DirectParquetStream
     alias Table = Arrow::DuckLake::Table
     alias Catalog = Arrow::DuckLake::Catalog
 
-    # Bridges `Querious::LogicalExpr` predicates to pure `Arrow::DuckLake::FilePredicate`s
-    # and delegates file-level min/max + null-count pruning to `Arrow::DuckLake::FilePruner`.
+    # Bridges `Querious::LogicalExpr` predicates to unified `Arrow::Predicate`s
+    # (`Arrow::DuckLake::FilePredicate`) and delegates file-level min/max +
+    # null-count pruning to `Arrow::DuckLake::FilePruner`.
     module FilePruner
       extend self
 
       def to_predicates(
-        filters : Array(LogicalExpr),
+        filters : Enumerable(LogicalExpr),
         schema : Arrow::Schema,
       ) : Array(Arrow::DuckLake::FilePredicate)
-        IOFormat::Parquet::RowGroupPruner.to_predicates(filters, schema)
+        IOFormat::PredicateTranslator.to_predicates(filters, schema)
       end
 
       def can_prune?(
@@ -68,71 +70,7 @@ module Querious
       end
 
       def prunable_filter?(expr : LogicalExpr) : Bool
-        case expr
-        when BinaryExpr
-          return prunable_filter?(expr.left) || prunable_filter?(expr.right) if expr.op.and?
-          return prunable_filter?(expr.left) && prunable_filter?(expr.right) if expr.op.or?
-          expr.op.comparison? && (
-            (expr.left.is_a?(ColumnExpr) && expr.right.is_a?(LiteralExpr)) ||
-              (expr.left.is_a?(LiteralExpr) && expr.right.is_a?(ColumnExpr))
-          )
-        when InListExpr
-          !expr.negated? &&
-            expr.expr.is_a?(ColumnExpr) &&
-            !expr.list.empty? &&
-            expr.list.all?(&.is_a?(LiteralExpr))
-        else
-          false
-        end
-      end
-    end
-
-    private class DuckLakeRecordBatchStream < RecordBatchStream
-      getter schema : Arrow::Schema
-
-      @inner : Arrow::BatchStream
-      @context : TaskContext
-      @closed = false
-      @watermark_sent = false
-
-      def initialize(@inner : Arrow::BatchStream, @context : TaskContext)
-        @schema = @inner.schema
-      end
-
-      def next_message : StreamMessage
-        return EndOfStream.new if @closed
-        if @context.cancellation.cancelled?
-          close
-          return EndOfStream.new
-        end
-
-        if batch = @inner.next_batch
-          begin
-            @context.record_scan_bytes!(ColumnarSpillCodec.estimate_batch_bytes(batch))
-          rescue ex
-            batch.release
-            close
-            return StreamError.new(ex)
-          end
-          return batch
-        end
-
-        unless @watermark_sent
-          @watermark_sent = true
-          return Watermark::MAX
-        end
-
-        close
-        EndOfStream.new
-      rescue ex
-        close
-        StreamError.new(ex)
-      end
-
-      def close : Nil
-        return if @closed
-        @closed = true
-        @inner.close
+        IOFormat::PredicateTranslator.prunable_filter?(expr)
       end
     end
 
@@ -194,8 +132,8 @@ module Querious
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         raise ArgumentError.new("DuckLakeScanExec only has 1 partition, got #{partition}") unless partition == 0
 
-        stream = @plan.open_stream(pool: context.memory_pool)
-        DuckLakeRecordBatchStream.new(stream, context)
+        stream = @plan.open_stream(pool: context.memory_pool, cancellation: context.cancellation)
+        IOFormat::ArrowBatchStreamAdapter.new(stream, context, bounded: true)
       end
 
       def describe(io : IO, indent : Int32 = 0) : Nil
