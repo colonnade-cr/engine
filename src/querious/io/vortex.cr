@@ -84,7 +84,6 @@ module Querious
     alias FlatLayoutMeta = Arrow::Vortex::FlatLayoutMeta
     alias DictLayoutMeta = Arrow::Vortex::DictLayoutMeta
     alias ZoneLayoutMeta = Arrow::Vortex::ZoneLayoutMeta
-    alias ZoneStatsBuilder = Arrow::Vortex::ZoneStatsBuilder
     alias ColumnZoneMap = Arrow::Vortex::ColumnZoneMap
     alias CachedZoneBound = Arrow::Vortex::CachedZoneBound
     alias CachedZoneMap = Arrow::Vortex::CachedZoneMap

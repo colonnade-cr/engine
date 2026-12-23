@@ -287,7 +287,7 @@ module Querious
         timestamp_ms : Int64? = nil,
         options : Arrow::Parquet::WriterOptions = Arrow::Parquet::WriterOptions.new,
       ) : IcebergSnapshot
-        @inner.append(
+        @inner.append_snapshot(
           batches,
           pool: pool,
           partition_values: partition_values,
@@ -526,7 +526,7 @@ module Querious
       end
 
       def list_tables(namespace : Array(String) | String) : Array(IcebergTableIdentifier)
-        @client.list_tables(namespace)
+        @client.list_table_identifiers(namespace)
       end
 
       def table_exists?(namespace : Array(String) | String, name : String) : Bool
