@@ -20,8 +20,10 @@ module Querious
   module SQLPlanParamCache
     extend self
 
+    # Maximum number of normalized parameterized plan templates retained per `Session`.
     MAX_ENTRIES = 128
 
+    # Kind of extracted SQL literal parameter placeholder.
     enum ParamKind : UInt8
       String
       Int64
@@ -30,51 +32,81 @@ module Querious
       Offset
     end
 
+    # Typed value extracted from a literal slot during SQL query normalization.
     struct ParamValue
+      # Discriminator identifying which typed field is active.
       getter kind : ParamKind
+
+      # Extracted string value when `#kind` is `ParamKind::String`.
       getter str_val : String
+
+      # Extracted 64-bit integer value when `#kind` is `Int64`, `Limit`, or `Offset`.
       getter int_val : Int64
+
+      # Extracted 64-bit float value when `#kind` is `ParamKind::Float64`.
       getter float_val : Float64
 
+      # Creates a `ParamValue` with the given `kind` and typed payload.
       def initialize(@kind : ParamKind, @str_val : String = "", @int_val : Int64 = 0_i64, @float_val : Float64 = 0.0_f64)
       end
 
+      # Creates a `ParamKind::String` parameter holding `v`.
       def self.string(v : String) : ParamValue
         new(ParamKind::String, str_val: v)
       end
 
+      # Creates a `ParamKind::Int64` parameter holding `v`.
       def self.int64(v : Int64) : ParamValue
         new(ParamKind::Int64, int_val: v)
       end
 
+      # Creates a `ParamKind::Float64` parameter holding `v`.
       def self.float64(v : Float64) : ParamValue
         new(ParamKind::Float64, float_val: v)
       end
 
+      # Creates a `ParamKind::Limit` parameter holding `v`.
       def self.limit(v : Int64) : ParamValue
         new(ParamKind::Limit, int_val: v)
       end
 
+      # Creates a `ParamKind::Offset` parameter holding `v`.
       def self.offset(v : Int64) : ParamValue
         new(ParamKind::Offset, int_val: v)
       end
     end
 
+    # Result of normalizing a SQL query string into its placeholder form and extracted parameters.
     struct NormalizedQuery
+      # SQL query text with eligible literals replaced by positional placeholders.
       getter normalized_sql : String
+
+      # Extracted parameter values in placeholder order.
       getter params : Array(ParamValue)
 
+      # Creates a `NormalizedQuery` pairing `normalized_sql` with its extracted `params`.
       def initialize(@normalized_sql : String, @params : Array(ParamValue))
       end
     end
 
+    # Cached optimized `LogicalPlan` template paired with parameter binding metadata.
     class CachedParamPlan
+      # Optimized seed `LogicalPlan` used as the template for rebinding.
       getter template : LogicalPlan
+
+      # Maps template `LiteralExpr#object_id` to its positional index in `params`.
       getter literal_param_map : Hash(UInt64, Int32)
+
+      # Positional parameter index bound to `LIMIT`, if present.
       getter limit_param_idx : Int32?
+
+      # Positional parameter index bound to `OFFSET`, if present.
       getter offset_param_idx : Int32?
+
+      # Expected number of extracted parameters for this template.
       getter param_count : Int32
 
+      # Creates a `CachedParamPlan` for `template` and its parameter slot mappings.
       def initialize(
         @template : LogicalPlan,
         @literal_param_map : Hash(UInt64, Int32),

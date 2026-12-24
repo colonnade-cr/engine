@@ -8,12 +8,21 @@ module Querious
   #
   # Thread-safe: a background fiber can continuously feed `#apply_batch` while
   # readers call `#rows` / `#row_count`.
+  #
+  # ```
+  # stream = session.execute_stream(plan)
+  # view = Querious::MaterializedView.new(stream.schema)
+  # view.consume(stream)
+  # view.row_count
+  # ```
   class MaterializedView
+    # Output Arrow schema of rows maintained by this materialized view.
     getter schema : Arrow::Schema
 
     @mutex = Sync::RWLock.new
     @zset = {} of Array(ScalarValue) => Int64
 
+    # Creates an empty `MaterializedView` tracking rows matching `schema`.
     def initialize(@schema : Arrow::Schema)
     end
 
@@ -54,6 +63,7 @@ module Querious
       end
     end
 
+    # Returns the current count of active rows (sum of positive Z-set weights).
     def row_count : Int64
       @mutex.read do
         total = 0_i64

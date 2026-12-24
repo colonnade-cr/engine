@@ -2,52 +2,65 @@ require "querious-common"
 require "../execution/session"
 
 module Querious
+  # Runtime type-mapping and typed row-streaming support backing `Querious.define_schema`
+  # and `Session#stream_typed`.
   module Typed
-    # Maps Crystal scalar types to Querious `Arrow::DataType`.
+    # Maps `Int8` to `Arrow::DataType.int8`.
     def self.data_type_for(type : Int8.class) : Arrow::DataType
       Arrow::DataType.int8
     end
 
+    # Maps `Int16` to `Arrow::DataType.int16`.
     def self.data_type_for(type : Int16.class) : Arrow::DataType
       Arrow::DataType.int16
     end
 
+    # Maps `Int32` to `Arrow::DataType.int32`.
     def self.data_type_for(type : Int32.class) : Arrow::DataType
       Arrow::DataType.int32
     end
 
+    # Maps `Int64` to `Arrow::DataType.int64`.
     def self.data_type_for(type : Int64.class) : Arrow::DataType
       Arrow::DataType.int64
     end
 
+    # Maps `UInt8` to `Arrow::DataType.uint8`.
     def self.data_type_for(type : UInt8.class) : Arrow::DataType
       Arrow::DataType.uint8
     end
 
+    # Maps `UInt16` to `Arrow::DataType.uint16`.
     def self.data_type_for(type : UInt16.class) : Arrow::DataType
       Arrow::DataType.uint16
     end
 
+    # Maps `UInt32` to `Arrow::DataType.uint32`.
     def self.data_type_for(type : UInt32.class) : Arrow::DataType
       Arrow::DataType.uint32
     end
 
+    # Maps `UInt64` to `Arrow::DataType.uint64`.
     def self.data_type_for(type : UInt64.class) : Arrow::DataType
       Arrow::DataType.uint64
     end
 
+    # Maps `Float32` to `Arrow::DataType.float32`.
     def self.data_type_for(type : Float32.class) : Arrow::DataType
       Arrow::DataType.float32
     end
 
+    # Maps `Float64` to `Arrow::DataType.float64`.
     def self.data_type_for(type : Float64.class) : Arrow::DataType
       Arrow::DataType.float64
     end
 
+    # Maps `Bool` to `Arrow::DataType.boolean`.
     def self.data_type_for(type : Bool.class) : Arrow::DataType
       Arrow::DataType.boolean
     end
 
+    # Maps `String` to `Arrow::DataType.utf8_view`.
     def self.data_type_for(type : String.class) : Arrow::DataType
       Arrow::DataType.utf8_view
     end
@@ -60,61 +73,73 @@ module Querious
       false
     end
 
+    # Extracts a nullable `Int64` value at `row` from `col`.
     @[AlwaysInline]
     def self.read_cell(col : Arrow::ColumnArray, row : Int32, type : Int64.class) : Int64?
       col.as(Arrow::Int64Array)[row]
     end
 
+    # Extracts a nullable `Int32` value at `row` from `col`.
     @[AlwaysInline]
     def self.read_cell(col : Arrow::ColumnArray, row : Int32, type : Int32.class) : Int32?
       col.as(Arrow::Int32Array)[row]
     end
 
+    # Extracts a nullable `Int16` value at `row` from `col`.
     @[AlwaysInline]
     def self.read_cell(col : Arrow::ColumnArray, row : Int32, type : Int16.class) : Int16?
       col.as(Arrow::Int16Array)[row]
     end
 
+    # Extracts a nullable `Int8` value at `row` from `col`.
     @[AlwaysInline]
     def self.read_cell(col : Arrow::ColumnArray, row : Int32, type : Int8.class) : Int8?
       col.as(Arrow::Int8Array)[row]
     end
 
+    # Extracts a nullable `UInt64` value at `row` from `col`.
     @[AlwaysInline]
     def self.read_cell(col : Arrow::ColumnArray, row : Int32, type : UInt64.class) : UInt64?
       col.as(Arrow::UInt64Array)[row]
     end
 
+    # Extracts a nullable `UInt32` value at `row` from `col`.
     @[AlwaysInline]
     def self.read_cell(col : Arrow::ColumnArray, row : Int32, type : UInt32.class) : UInt32?
       col.as(Arrow::UInt32Array)[row]
     end
 
+    # Extracts a nullable `UInt16` value at `row` from `col`.
     @[AlwaysInline]
     def self.read_cell(col : Arrow::ColumnArray, row : Int32, type : UInt16.class) : UInt16?
       col.as(Arrow::UInt16Array)[row]
     end
 
+    # Extracts a nullable `UInt8` value at `row` from `col`.
     @[AlwaysInline]
     def self.read_cell(col : Arrow::ColumnArray, row : Int32, type : UInt8.class) : UInt8?
       col.as(Arrow::UInt8Array)[row]
     end
 
+    # Extracts a nullable `Float64` value at `row` from `col`.
     @[AlwaysInline]
     def self.read_cell(col : Arrow::ColumnArray, row : Int32, type : Float64.class) : Float64?
       col.as(Arrow::Float64Array)[row]
     end
 
+    # Extracts a nullable `Float32` value at `row` from `col`.
     @[AlwaysInline]
     def self.read_cell(col : Arrow::ColumnArray, row : Int32, type : Float32.class) : Float32?
       col.as(Arrow::Float32Array)[row]
     end
 
+    # Extracts a nullable `Bool` value at `row` from `col`.
     @[AlwaysInline]
     def self.read_cell(col : Arrow::ColumnArray, row : Int32, type : Bool.class) : Bool?
       col.as(Arrow::BooleanArray)[row]
     end
 
+    # Extracts a nullable `String` value at `row` from `col`.
     @[AlwaysInline]
     def self.read_cell(col : Arrow::ColumnArray, row : Int32, type : String.class) : String?
       col.as(Arrow::Utf8ViewArray)[row]
@@ -129,10 +154,12 @@ module Querious
       @stream : RecordBatchStream
       @indices : Array(Int32)
 
+      # Creates a `TypedRowStream` binding `S`'s columns against `stream.schema`.
       def initialize(@stream : RecordBatchStream)
         @indices = S.bind_indices(@stream.schema)
       end
 
+      # Yields each typed `R` row across all batches in the stream, releasing each batch afterward.
       def each(&) : Nil
         @stream.each_batch do |batch|
           begin
@@ -143,6 +170,7 @@ module Querious
         end
       end
 
+      # Closes the underlying `RecordBatchStream`.
       def close : Nil
         @stream.close
       end

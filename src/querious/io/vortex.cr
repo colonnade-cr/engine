@@ -5,101 +5,199 @@ require "../catalog/table_provider"
 require "../physical_plan/execution_plan"
 
 module Querious
+  # Vortex (`vortex.dev`) columnar file format integration for Querious, providing
+  # compressed columnar scans, zone-map statistics pruning, two-phase late
+  # materialization, parallel range sharding, and random-access row lookups.
+  #
+  # ```
+  # session = Querious::Session.new
+  # session.register_vortex("events", "file:///data/events.vortex")
+  # batches = session.collect(session.sql("SELECT service, COUNT(*) FROM events GROUP BY service"))
+  # batches.each(&.release)
+  # ```
   module Vortex
-    MAGIC          = Arrow::Vortex::MAGIC
+    # Four-byte Vortex file magic header/footer identifier (`"VTXF"`).
+    MAGIC = Arrow::Vortex::MAGIC
+    # Supported Vortex binary container format version number.
     FORMAT_VERSION = Arrow::Vortex::FORMAT_VERSION
-    EOF_SIZE       = Arrow::Vortex::EOF_SIZE
+    # Fixed byte length of the Vortex EOF trailer record.
+    EOF_SIZE = Arrow::Vortex::EOF_SIZE
 
-    LAYOUT_FLAT            = Arrow::Vortex::LAYOUT_FLAT
-    LAYOUT_STRUCT          = Arrow::Vortex::LAYOUT_STRUCT
-    LAYOUT_CHUNKED         = Arrow::Vortex::LAYOUT_CHUNKED
-    LAYOUT_DICT            = Arrow::Vortex::LAYOUT_DICT
-    LAYOUT_ZONED           = Arrow::Vortex::LAYOUT_ZONED
-    LAYOUT_STATS           = Arrow::Vortex::LAYOUT_STATS
+    # Layout ID for a flat leaf array segment.
+    LAYOUT_FLAT = Arrow::Vortex::LAYOUT_FLAT
+    # Layout ID for a struct layout grouping child column layouts.
+    LAYOUT_STRUCT = Arrow::Vortex::LAYOUT_STRUCT
+    # Layout ID for a chunked layout partitioning rows across child ranges.
+    LAYOUT_CHUNKED = Arrow::Vortex::LAYOUT_CHUNKED
+    # Layout ID for a dictionary-encoded column layout sharing values and codes.
+    LAYOUT_DICT = Arrow::Vortex::LAYOUT_DICT
+    # Layout ID for a zone-map layout wrapping data with per-zone min/max statistics.
+    LAYOUT_ZONED = Arrow::Vortex::LAYOUT_ZONED
+    # Legacy alias layout ID for zone-map statistics layouts.
+    LAYOUT_STATS = Arrow::Vortex::LAYOUT_STATS
+    # Transparent extension layout ID for Sequins indexed Vortex wrapper nodes.
     LAYOUT_SEQUINS_INDEXED = "sequins.indexed"
 
     Arrow::Vortex.register_transparent_layout(LAYOUT_SEQUINS_INDEXED)
 
+    # Extension dtype ID for Vortex timestamp columns.
     EXT_TIMESTAMP = Arrow::Vortex::EXT_TIMESTAMP
-    EXT_DATE      = Arrow::Vortex::EXT_DATE
-    EXT_TIME      = Arrow::Vortex::EXT_TIME
-    EXT_DURATION  = Arrow::Vortex::EXT_DURATION
+    # Extension dtype ID for Vortex date columns.
+    EXT_DATE = Arrow::Vortex::EXT_DATE
+    # Extension dtype ID for Vortex time-of-day columns.
+    EXT_TIME = Arrow::Vortex::EXT_TIME
+    # Extension dtype ID for Vortex duration columns.
+    EXT_DURATION = Arrow::Vortex::EXT_DURATION
 
-    ENC_CONSTANT        = Arrow::Vortex::ENC_CONSTANT
-    ENC_PRIMITIVE       = Arrow::Vortex::ENC_PRIMITIVE
-    ENC_BOOL            = Arrow::Vortex::ENC_BOOL
-    ENC_BYTEBOOL        = Arrow::Vortex::ENC_BYTEBOOL
-    ENC_NULL            = Arrow::Vortex::ENC_NULL
-    ENC_VARBINVIEW      = Arrow::Vortex::ENC_VARBINVIEW
-    ENC_VARBIN          = Arrow::Vortex::ENC_VARBIN
-    ENC_STRUCT          = Arrow::Vortex::ENC_STRUCT
-    ENC_LIST            = Arrow::Vortex::ENC_LIST
-    ENC_LISTVIEW        = Arrow::Vortex::ENC_LISTVIEW
+    # Encoding ID for constant-value arrays.
+    ENC_CONSTANT = Arrow::Vortex::ENC_CONSTANT
+    # Encoding ID for uncompressed primitive numeric arrays.
+    ENC_PRIMITIVE = Arrow::Vortex::ENC_PRIMITIVE
+    # Encoding ID for bit-packed boolean arrays.
+    ENC_BOOL = Arrow::Vortex::ENC_BOOL
+    # Encoding ID for byte-per-value boolean arrays.
+    ENC_BYTEBOOL = Arrow::Vortex::ENC_BYTEBOOL
+    # Encoding ID for all-null arrays.
+    ENC_NULL = Arrow::Vortex::ENC_NULL
+    # Encoding ID for Arrow-compatible variable-length binary/UTF-8 view arrays.
+    ENC_VARBINVIEW = Arrow::Vortex::ENC_VARBINVIEW
+    # Encoding ID for offset-based variable-length binary/UTF-8 arrays.
+    ENC_VARBIN = Arrow::Vortex::ENC_VARBIN
+    # Encoding ID for struct arrays.
+    ENC_STRUCT = Arrow::Vortex::ENC_STRUCT
+    # Encoding ID for offset-based list arrays.
+    ENC_LIST = Arrow::Vortex::ENC_LIST
+    # Encoding ID for offset+size list-view arrays.
+    ENC_LISTVIEW = Arrow::Vortex::ENC_LISTVIEW
+    # Encoding ID for fixed-size list arrays.
     ENC_FIXED_SIZE_LIST = Arrow::Vortex::ENC_FIXED_SIZE_LIST
-    ENC_EXT             = Arrow::Vortex::ENC_EXT
-    ENC_MASKED          = Arrow::Vortex::ENC_MASKED
-    ENC_CHUNKED         = Arrow::Vortex::ENC_CHUNKED
-    ENC_RUNEND          = Arrow::Vortex::ENC_RUNEND
-    ENC_DICT            = Arrow::Vortex::ENC_DICT
-    ENC_SEQUENCE        = Arrow::Vortex::ENC_SEQUENCE
-    ENC_SPARSE          = Arrow::Vortex::ENC_SPARSE
-    ENC_DATETIMEPARTS   = Arrow::Vortex::ENC_DATETIMEPARTS
-    ENC_ZIGZAG          = Arrow::Vortex::ENC_ZIGZAG
-    ENC_FL_BITPACKED    = Arrow::Vortex::ENC_FL_BITPACKED
-    ENC_FL_FOR          = Arrow::Vortex::ENC_FL_FOR
-    ENC_FL_DELTA        = Arrow::Vortex::ENC_FL_DELTA
-    ENC_FL_RLE          = Arrow::Vortex::ENC_FL_RLE
-    ENC_ZSTD            = Arrow::Vortex::ENC_ZSTD
-    ENC_ZSTD_BUFFERS    = Arrow::Vortex::ENC_ZSTD_BUFFERS
-    ENC_FSST            = Arrow::Vortex::ENC_FSST
-    ENC_ALP             = Arrow::Vortex::ENC_ALP
-    ENC_ALPRD           = Arrow::Vortex::ENC_ALPRD
-    ENC_PCO             = Arrow::Vortex::ENC_PCO
-    ENC_DECIMAL         = Arrow::Vortex::ENC_DECIMAL
+    # Encoding ID for logical extension arrays.
+    ENC_EXT = Arrow::Vortex::ENC_EXT
+    # Encoding ID for validity-masked arrays.
+    ENC_MASKED = Arrow::Vortex::ENC_MASKED
+    # Encoding ID for chunked arrays.
+    ENC_CHUNKED = Arrow::Vortex::ENC_CHUNKED
+    # Encoding ID for run-end encoded arrays.
+    ENC_RUNEND = Arrow::Vortex::ENC_RUNEND
+    # Encoding ID for dictionary-encoded arrays.
+    ENC_DICT = Arrow::Vortex::ENC_DICT
+    # Encoding ID for arithmetic sequence encoded integer arrays.
+    ENC_SEQUENCE = Arrow::Vortex::ENC_SEQUENCE
+    # Encoding ID for sparse arrays storing fill value plus exception patches.
+    ENC_SPARSE = Arrow::Vortex::ENC_SPARSE
+    # Encoding ID for decomposed date/time-parts arrays.
+    ENC_DATETIMEPARTS = Arrow::Vortex::ENC_DATETIMEPARTS
+    # Encoding ID for ZigZag-encoded signed integer arrays.
+    ENC_ZIGZAG = Arrow::Vortex::ENC_ZIGZAG
+    # Encoding ID for FastLanes bit-packed integer arrays.
+    ENC_FL_BITPACKED = Arrow::Vortex::ENC_FL_BITPACKED
+    # Encoding ID for FastLanes Frame-of-Reference (FoR) integer arrays.
+    ENC_FL_FOR = Arrow::Vortex::ENC_FL_FOR
+    # Encoding ID for FastLanes delta-encoded integer arrays.
+    ENC_FL_DELTA = Arrow::Vortex::ENC_FL_DELTA
+    # Encoding ID for FastLanes run-length encoded arrays.
+    ENC_FL_RLE = Arrow::Vortex::ENC_FL_RLE
+    # Encoding ID for Zstandard-compressed arrays.
+    ENC_ZSTD = Arrow::Vortex::ENC_ZSTD
+    # Encoding ID for Zstandard-compressed raw buffer arrays.
+    ENC_ZSTD_BUFFERS = Arrow::Vortex::ENC_ZSTD_BUFFERS
+    # Encoding ID for FSST (Fast Static Symbol Table) compressed string arrays.
+    ENC_FSST = Arrow::Vortex::ENC_FSST
+    # Encoding ID for ALP (Adaptive Lossless Floating-Point) compressed float arrays.
+    ENC_ALP = Arrow::Vortex::ENC_ALP
+    # Encoding ID for ALP-RD (real-double) compressed float arrays.
+    ENC_ALPRD = Arrow::Vortex::ENC_ALPRD
+    # Encoding ID for Pcodec (PCO) compressed numeric arrays.
+    ENC_PCO = Arrow::Vortex::ENC_PCO
+    # Encoding ID for decimal fixed-precision numeric arrays.
+    ENC_DECIMAL = Arrow::Vortex::ENC_DECIMAL
 
+    # FlatBuffers reader/writer primitives for Vortex footer and layout metadata.
     alias FB = Arrow::Vortex::FB
+    # Protobuf reader/writer primitives for Vortex array metadata messages.
     alias Proto = Arrow::Vortex::Proto
+    # Typed scalar value decoded from Vortex metadata or constant encodings.
     alias VortexScalar = Arrow::Vortex::VortexScalar
+    # Metadata describing sparse patch indices and values for compressed encodings.
     alias PatchesMeta = Arrow::Vortex::PatchesMeta
+    # Vortex primitive numeric element type enumeration (`u8`..`f64`).
     alias PType = Arrow::Vortex::PType
+    # Vortex logical data-type discriminant tag.
     alias DTypeTag = Arrow::Vortex::DTypeTag
+    # Vortex logical data-type tree with Arrow schema conversion support.
     alias DType = Arrow::Vortex::DType
+    # FastLanes SIMD-friendly bit-packing, FoR, delta, and RLE codecs.
     alias FastLanes = Arrow::Vortex::FastLanes
+    # ALP and ALP-RD lossless floating-point compression codecs.
     alias Alp = Arrow::Vortex::Alp
+    # FSST string compression and decompression codec.
     alias Fsst = Arrow::Vortex::Fsst
+    # Zstandard buffer compression codec.
     alias ZstdCodec = Arrow::Vortex::ZstdCodec
+    # Pcodec numeric compression codec.
     alias PcoCodec = Arrow::Vortex::PcoCodec
+    # LZ4 frame/block compression codec.
     alias Lz4Codec = Arrow::Vortex::Lz4Codec
+    # Compression strategy selector controlling Vortex writer encodings.
     alias CompressionStrategy = Arrow::Vortex::CompressionStrategy
+    # Registry mapping Vortex encoding IDs to encoder/decoder implementations.
     alias EncodingRegistry = Arrow::Vortex::EncodingRegistry
+    # Buffer offset/length descriptor within a decoded Vortex array segment.
     alias BufferEntry = Arrow::Vortex::BufferEntry
+    # Tree node representing an encoded Vortex array and its child arrays.
     alias ArrayNode = Arrow::Vortex::ArrayNode
+    # Codec serializing and deserializing Vortex array segments.
     alias ArraySegmentCodec = Arrow::Vortex::ArraySegmentCodec
+    # Top-level Vortex array encoding/decoding dispatcher.
     alias Codec = Arrow::Vortex::Codec
+    # Statistic kind stored in Vortex zone maps (e.g., min, max, null count).
     alias StatKind = Arrow::Vortex::StatKind
+    # Byte offset, length, alignment, and compression descriptor for a file segment.
     alias SegmentSpec = Arrow::Vortex::SegmentSpec
+    # Vortex file postscript pointing to the dtype, layout, and footer segments.
     alias Postscript = Arrow::Vortex::Postscript
+    # Parsed Vortex file footer containing segment specs, layout tree, and registries.
     alias Footer = Arrow::Vortex::Footer
+    # Node in a Vortex file's hierarchical layout tree.
     alias LayoutNode = Arrow::Vortex::LayoutNode
+    # Metadata attached to a `LAYOUT_FLAT` leaf layout node.
     alias FlatLayoutMeta = Arrow::Vortex::FlatLayoutMeta
+    # Metadata attached to a `LAYOUT_DICT` dictionary layout node.
     alias DictLayoutMeta = Arrow::Vortex::DictLayoutMeta
+    # Metadata attached to a `LAYOUT_ZONED` zone-map layout node.
     alias ZoneLayoutMeta = Arrow::Vortex::ZoneLayoutMeta
+    # Decoded per-zone min/max/null statistics for a single column.
     alias ColumnZoneMap = Arrow::Vortex::ColumnZoneMap
+    # Cached scalar min/max bound entry for fast zone pruning.
     alias CachedZoneBound = Arrow::Vortex::CachedZoneBound
+    # Cached per-zone statistics structure reused across repeated scans of a file.
     alias CachedZoneMap = Arrow::Vortex::CachedZoneMap
+    # Comparison operator supported by Vortex `ZonePredicate`.
     alias PredicateOp = Arrow::Vortex::PredicateOp
+    # Typed literal value used in a Vortex `ZonePredicate`.
     alias PredicateValue = Arrow::Vortex::PredicateValue
+    # Column predicate evaluated against Vortex zone-map statistics.
     alias ZonePredicate = Arrow::Vortex::ZonePredicate
+    # Configuration options for `Writer` (compression strategy, chunk size, zone maps).
     alias WriterOptions = Arrow::Vortex::WriterOptions
+    # Parsed metadata for an open `.vortex` file (schema, row count, chunks, layout).
     alias FileMetadata = Arrow::Vortex::FileMetadata
+    # Streaming Vortex file writer encoding Arrow record batches to `.vortex` format.
     alias Writer = Arrow::Vortex::Writer
 
     # Bridges `Querious::LogicalExpr` filters to unified `Arrow::Predicate`s
     # (`Arrow::Vortex::ZonePredicate`) and delegates zone-map statistics pruning
     # to `Arrow::Vortex::ZonePruner`.
+    #
+    # ```
+    # preds = Querious::Vortex::ZonePruner.to_predicates(filters, schema)
+    # skip = Querious::Vortex::ZonePruner.can_prune_range?(0_i64, 8192_i64, zone_maps, schema, preds)
+    # ```
     module ZonePruner
       extend self
 
+      # Translates Querious `LogicalExpr` filter expressions into Vortex
+      # `ZonePredicate`s against `schema`.
       def to_predicates(
         filters : Enumerable(LogicalExpr),
         schema : Arrow::Schema,
@@ -107,6 +205,8 @@ module Querious
         IOFormat::PredicateTranslator.to_predicates(filters, schema)
       end
 
+      # Returns `true` if the row range `[range_start, range_end)` can be provably
+      # skipped for `filters` using the column `zone_maps`.
       def can_prune_range?(
         range_start : Int64,
         range_end : Int64,
@@ -119,6 +219,8 @@ module Querious
         Arrow::Vortex::ZonePruner.can_prune_range?(range_start, range_end, zone_maps, schema, preds)
       end
 
+      # Returns `true` if the row range `[range_start, range_end)` can be provably
+      # skipped for pre-translated `predicates` using the column `zone_maps`.
       def can_prune_range?(
         range_start : Int64,
         range_end : Int64,
@@ -133,27 +235,43 @@ module Querious
     # Compatibility facade over `Arrow::Vortex::Reader` adding `LogicalExpr`-aware
     # `prune_chunks_cached` while delegating all file/segment/random-access operations
     # directly to `Arrow::Vortex::Reader`.
+    #
+    # ```
+    # meta = Querious::Vortex::Reader.read_metadata(store, "events.vortex")
+    # batch = Querious::Vortex::Reader.with_store_io(store, "events.vortex") do |io|
+    #   Querious::Vortex::Reader.read_slice(io, meta, 0_i64, 100_i64, Arrow::MemoryPool.default)
+    # end
+    # batch.release
+    # ```
     module Reader
       extend self
 
+      # Shared I/O context coordinating pread/range reads across concurrent scan fibers.
       alias ScanIOContext = Arrow::Vortex::Reader::ScanIOContext
 
+      # Opens a readable `IO` for `path` on `store`, yields it to the block, and
+      # ensures the handle is closed afterward.
       def with_store_io(store : IOStore::ObjectStore, path : String, &)
         Arrow::Vortex::Reader.with_store_io(store, path) { |io| yield io }
       end
 
+      # Returns `true` if `io` supports thread-safe concurrent positional reads.
       def thread_safe_io?(io : IO) : Bool
         Arrow::Vortex::Reader.thread_safe_io?(io)
       end
 
+      # Reads and parses the Vortex footer and layout `FileMetadata` from `io`.
       def read_metadata(io : IO) : FileMetadata
         Arrow::Vortex::Reader.read_metadata(io)
       end
 
+      # Reads and parses the Vortex `FileMetadata` for `path` on `store`.
       def read_metadata(store : IOStore::ObjectStore, path : String) : FileMetadata
         Arrow::Vortex::Reader.read_metadata(store, path)
       end
 
+      # Decodes the row range `[start_row, end_row)` for `col_indices` from `io`
+      # into an `Arrow::RecordBatch` allocated from `pool`.
       def read_range(
         io : IO,
         metadata : FileMetadata,
@@ -180,6 +298,7 @@ module Querious
         )
       end
 
+      # Decodes chunk `chunk_idx` for `col_indices` from `io` into an `Arrow::RecordBatch`.
       def read_chunk(
         io : IO,
         metadata : FileMetadata,
@@ -202,6 +321,8 @@ module Querious
         )
       end
 
+      # Reads `row_count` contiguous rows starting at `start_row` from `io`,
+      # optionally projecting `projection` columns.
       def read_slice(
         io : IO,
         metadata : FileMetadata,
@@ -214,6 +335,8 @@ module Querious
         Arrow::Vortex::Reader.read_slice(io, metadata, start_row, row_count, pool, projection, preserve_dictionary: preserve_dictionary)
       end
 
+      # Random-access point lookup gathering the rows at `row_indices` from `io`,
+      # optionally projecting `projection` columns.
       def take_rows(
         io : IO,
         metadata : FileMetadata,
@@ -225,6 +348,8 @@ module Querious
         Arrow::Vortex::Reader.take_rows(io, metadata, row_indices, pool, projection, preserve_dictionary: preserve_dictionary)
       end
 
+      # Loads (or retrieves from cache) `CachedZoneMap` statistics for `col_indices`
+      # in `path` on `store`.
       def load_cached_zone_maps(
         store : IOStore::ObjectStore,
         path : String,
@@ -235,6 +360,7 @@ module Querious
         Arrow::Vortex::Reader.load_cached_zone_maps(store, path, metadata, col_indices, pool)
       end
 
+      # Decodes `ColumnZoneMap` statistics directly from `io` for `col_indices`.
       def load_zone_maps(
         io : IO,
         metadata : FileMetadata,
@@ -244,6 +370,8 @@ module Querious
         Arrow::Vortex::Reader.load_zone_maps(io, metadata, col_indices, pool)
       end
 
+      # Prunes chunk indices using cached zone maps and Querious `LogicalExpr`
+      # `filters`, returning `{surviving_chunk_indices, pruned_count}`.
       def prune_chunks_cached(
         store : IOStore::ObjectStore,
         path : String,
@@ -257,6 +385,8 @@ module Querious
         Arrow::Vortex::Reader.prune_chunks_cached(store, path, metadata, full_schema, preds, pool, candidates: candidates)
       end
 
+      # Prunes chunk indices using cached zone maps and pre-translated `ZonePredicate`s,
+      # returning `{surviving_chunk_indices, pruned_count}`.
       def prune_chunks_cached(
         store : IOStore::ObjectStore,
         path : String,
@@ -269,14 +399,20 @@ module Querious
         Arrow::Vortex::Reader.prune_chunks_cached(store, path, metadata, full_schema, predicates, pool, candidates: candidates)
       end
 
+      # Reads and decompresses a raw segment described by `spec` from `io`.
       def read_segment_spec(io : IO, spec : SegmentSpec, compression_specs : Array(UInt8)? = nil) : Bytes
         Arrow::Vortex::Reader.read_segment_spec(io, spec, compression_specs)
       end
 
+      # Validates checksums/alignment and decodes a pre-fetched segment buffer `raw`
+      # according to `spec`.
       def validate_and_decode_segment(raw : Bytes, spec : SegmentSpec, compression_specs : Array(UInt8)? = nil) : Bytes
         Arrow::Vortex::Reader.validate_and_decode_segment(raw, spec, compression_specs)
       end
 
+      # Fused equality fast path evaluating `col == target` directly over compressed
+      # UTF-8 encodings in `[start_row, end_row)`, returning matching local row indices
+      # or `nil` when the encoding does not support fused evaluation.
       def eval_range_eq_utf8_rows(
         io : IO,
         metadata : FileMetadata,
@@ -289,6 +425,9 @@ module Querious
         Arrow::Vortex::Reader.eval_range_eq_utf8_rows(io, metadata, start_row, end_row, col_idx, target, pool)
       end
 
+      # Fused substring-contains fast path evaluating `LIKE '%needle%'` directly over
+      # UTF-8 encodings in `[start_row, end_row)`, returning `{matching_rows, matched_array, next_local}`
+      # or `nil` when unsupported.
       def eval_range_contains_utf8_rows(
         io : IO,
         metadata : FileMetadata,
@@ -303,6 +442,8 @@ module Querious
         Arrow::Vortex::Reader.eval_range_contains_utf8_rows(io, metadata, start_row, end_row, col_idx, needle, start_local, limit, pool)
       end
 
+      # Decodes only the selected `row_indices` / `sel` for column `col_idx` within
+      # `[start_row, end_row)`, used during two-phase late materialization.
       def read_range_column_rows(
         io : IO,
         metadata : FileMetadata,
@@ -331,6 +472,7 @@ module Querious
         )
       end
 
+      # Decodes a single layout subtree `node` of logical `dtype` over `[start_row, end_row)`.
       def read_layout_range(
         io : IO,
         metadata : FileMetadata,
@@ -357,6 +499,8 @@ module Querious
         )
       end
 
+      # Builds an `Arrow::Schema` matching the actual decoded `cols` (e.g., when
+      # dictionary-encoded columns are preserved instead of expanded).
       def schema_for_columns(
         base_schema : Arrow::Schema,
         cols : Array(Arrow::ColumnArray),
@@ -377,13 +521,25 @@ module Querious
     class VortexTable
       include TableProvider
 
+      # Backing `IOStore::ObjectStore` storing the `.vortex` file.
       getter store : IOStore::ObjectStore
+      # Relative path of the `.vortex` file on `#store`.
       getter path : String
+      # Parsed Vortex `FileMetadata` read at initialization.
       getter metadata : FileMetadata
+      # Arrow schema of the `.vortex` file.
       getter schema : Arrow::Schema
+      # Optional `Arrow::MemoryPool` used for zone-map loading during scan planning.
       getter memory_pool : Arrow::MemoryPool?
+      # Returns `true` when dictionary-encoded columns are kept as Arrow dictionary
+      # arrays instead of expanding to flat arrays.
       getter? preserve_dictionary : Bool
 
+      # Opens a `.vortex` file at `path` on `store` and parses its footer metadata.
+      #
+      # ```
+      # table = Querious::Vortex::VortexTable.new(store, "events.vortex")
+      # ```
       def initialize(
         @store : IOStore::ObjectStore,
         @path : String,
@@ -394,14 +550,18 @@ module Querious
         @schema = @metadata.schema
       end
 
+      # Returns `Boundedness::Bounded`, as a `.vortex` file contains a finite number of rows.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns table statistics populated with the exact row count from `#metadata`.
       def statistics : TableStatistics?
         TableStatistics.new(row_count: @metadata.num_rows)
       end
 
+      # Reports `FilterPushdown::Inexact` for predicates usable in zone-map pruning
+      # or late materialization, and `FilterPushdown::Unsupported` otherwise.
       def supports_filter_pushdown(filters : Array(LogicalExpr)) : Array(FilterPushdown)
         filters.map do |f|
           if prunable_expr?(f)
@@ -412,6 +572,8 @@ module Querious
         end
       end
 
+      # Builds a `VortexScanExec` physical plan with optional `projection`, pushed
+      # `filters`, and `fetch` row limit.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -431,6 +593,11 @@ module Querious
       end
 
       # Convenience random-access row slice directly from the backing `.vortex` file.
+      #
+      # ```
+      # batch = table.read_slice(1000_i64, 50_i64, projection: [0, 2])
+      # batch.release
+      # ```
       def read_slice(
         start_row : Int64,
         row_count : Int64,
@@ -444,6 +611,11 @@ module Querious
       end
 
       # Convenience random-access point lookup directly from the backing `.vortex` file.
+      #
+      # ```
+      # batch = table.take_rows([5_i64, 42_i64, 999_i64])
+      # batch.release
+      # ```
       def take_rows(
         row_indices : Array(Int64),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -472,26 +644,46 @@ module Querious
       end
     end
 
-    # Physical scan operator for `.vortex` files with zone-map chunk pruning and
-    # column projection pushdown.
+    # Physical scan operator for `.vortex` files with zone-map chunk pruning,
+    # two-phase late materialization, parallel range sharding, and column
+    # projection pushdown.
+    #
+    # ```
+    # exec = Querious::Vortex::VortexScanExec.new(store, "events.vortex", meta, meta.schema, projection: [0, 1])
+    # stream = exec.execute(0, context)
+    # ```
     class VortexScanExec < ExecutionPlan
+      # Backing `IOStore::ObjectStore` storing the `.vortex` file.
       getter store : IOStore::ObjectStore
+      # Relative path of the `.vortex` file on `#store`.
       getter path : String
+      # Parsed Vortex `FileMetadata` for the file being scanned.
       getter metadata : FileMetadata
+      # Full unprojected Arrow schema of the `.vortex` file.
       getter full_schema : Arrow::Schema
+      # Output Arrow schema produced by this scan after `#projection`.
       getter schema : Arrow::Schema
+      # Optional projected column indices read from the file.
       getter projection : Array(Int32)?
+      # Logical filter expressions used for zone-map pruning and late materialization.
       getter filters : Array(LogicalExpr)
+      # Optional hard maximum number of rows emitted by this scan.
       getter fetch : Int64?
+      # Optional advisory row-limit hint used to bound late-materialization windows.
       getter soft_limit_hint : Int64?
+      # Number of file chunks skipped by zone-map statistics pruning.
       getter pruned_chunks : Int32
+      # Number of parallel output partitions scheduled by this scan.
       getter partitions : Int32
+      # Returns `true` when dictionary-encoded columns are preserved in output batches.
       getter? preserve_dictionary : Bool
 
       @active_chunk_indices : Array(Int32)
       @scan_ranges : Array({Int64, Int64})?
       @shared_scan_ctx : Arrow::Vortex::Reader::ScanIOContext? = nil
 
+      # Creates a `VortexScanExec` scanning `path` on `store`, performing zone-map
+      # chunk pruning for `filters` unless `active_chunk_indices` are precomputed.
       def initialize(
         @store : IOStore::ObjectStore,
         @path : String,
@@ -542,14 +734,18 @@ module Querious
         end
       end
 
+      # Returns `Boundedness::Bounded`, as a `.vortex` file is finite.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns `Partitioning::Unknown` with `#partitions` output partitions.
       def output_partitioning : Partitioning
         Partitioning::Unknown.new(@partitions)
       end
 
+      # Returns a copy of this scan configured with an advisory `limit` hint for
+      # late-materialization batch sizing.
       def with_soft_limit_hint(limit : Int64) : ExecutionPlan
         return self if limit <= 0_i64 || @soft_limit_hint == limit
         VortexScanExec.new(
@@ -569,6 +765,7 @@ module Querious
         )
       end
 
+      # Returns a copy of this scan with dictionary preservation toggled to `enabled`.
       def with_preserve_dictionary(enabled : Bool = true) : ExecutionPlan
         return self if @preserve_dictionary == enabled
         VortexScanExec.new(
@@ -588,6 +785,8 @@ module Querious
         )
       end
 
+      # Re-shards the scan into up to `target_partitions` balanced row-range
+      # partitions when beneficial for parallel decoding.
       def with_target_partitions(target_partitions : Int32) : ExecutionPlan
         return self unless @partitions == 1 && @fetch.nil? && target_partitions > 1
 
@@ -706,10 +905,13 @@ module Querious
         [] of {Int64, Int64}
       end
 
+      # Returns an empty array because `VortexScanExec` is a leaf scan operator.
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Returns the estimated number of rows scanned across surviving ranges,
+      # capped by `#fetch` when set.
       def estimated_row_count : Int64?
         total = effective_scan_ranges.sum { |(rs, re)| re - rs }
         if f = @fetch
@@ -719,6 +921,8 @@ module Querious
         end
       end
 
+      # Executes `partition` (in `0...#partitions`) and returns a pull-based
+      # `RecordBatchStream` decoding that partition's row ranges.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         if partition < 0 || partition >= @partitions
           raise ArgumentError.new("VortexScanExec partition #{partition} out of range 0...#{@partitions}")
@@ -1282,6 +1486,7 @@ module Querious
         end
       end
 
+      # Writes a human-readable summary of this Vortex scan operator to `io` at `indent`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         parts = ["VortexScanExec: #{@path.inspect} chunks=#{@active_chunk_indices.size}/#{@metadata.num_chunks}"]
         parts << "partitions=#{@partitions}" if @partitions > 1
@@ -1300,6 +1505,11 @@ module Querious
   class Session
     # Registers a `.vortex` file (`vortex.dev`) as a queryable SQL table with
     # projection pushdown, zone-map predicate pruning, and limit pushdown.
+    #
+    # ```
+    # session = Querious::Session.new
+    # session.register_vortex("events", "file:///data/events.vortex")
+    # ```
     def register_vortex(name : String, uri : String, preserve_dictionary : Bool = false) : Vortex::VortexTable
       store, path = @object_stores.resolve(uri)
       tbl = Vortex::VortexTable.new(store, path, memory_pool: memory_pool, preserve_dictionary: preserve_dictionary)
@@ -1309,6 +1519,10 @@ module Querious
 
     # Streams the results of `plan` into a `.vortex` file at `uri`, returning
     # the total number of rows written.
+    #
+    # ```
+    # rows = session.write_vortex(session.sql("SELECT * FROM events"), "file:///data/out.vortex")
+    # ```
     def write_vortex(
       plan : LogicalPlan | LogicalPlanBuilder,
       uri : String,

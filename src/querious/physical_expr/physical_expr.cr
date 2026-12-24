@@ -10,8 +10,25 @@ require "querious-common"
 
 module Querious
   # Index-bound compiled expression evaluated directly against `RecordBatch`es.
+  #
+  # Logical expressions (`LogicalExpr`) are compiled into `PhysicalExpr` trees via
+  # `PhysicalExprCompiler.compile` once an input `Arrow::Schema` is known.
+  #
+  # ```
+  # schema = Arrow::Schema.new([Arrow::Field.new("x", Arrow::DataType.int64)])
+  # phys = Querious::PhysicalExprCompiler.compile(
+  #   Querious::Expr.col("x") + Querious::Expr.lit(1_i64),
+  #   schema,
+  # )
+  # batch = Arrow::RecordBatch.new(schema, [Arrow::Int64Array.from_values([10_i64, 20_i64])] of Arrow::ColumnArray)
+  # res = phys.evaluate(batch, Arrow::MemoryPool.default).as(Arrow::Int64Array)
+  # [res[0], res[1]] # => [11_i64, 21_i64]
+  # ```
   abstract class PhysicalExpr
+    # Returns the Arrow `DataType` of the array produced by `#evaluate`.
     abstract def data_type : Arrow::DataType
+
+    # Returns `true` if the evaluated result may contain SQL `NULL` values.
     abstract def nullable? : Bool
 
     # Evaluates this expression over `batch`, returning a `ColumnArray` of length
@@ -34,12 +51,26 @@ module Querious
     abstract def to_s(io : IO) : Nil
   end
 
+  # Index-bound column reference reading column `@index` from a `RecordBatch`.
+  #
+  # ```
+  # col = Querious::PhysicalColumn.new("price", 0, Arrow::DataType.float64, false)
+  # col.to_s # => "price@0"
+  # ```
   class PhysicalColumn < PhysicalExpr
+    # Column name in the bound schema.
     getter name : String
+
+    # Zero-based column ordinal within the input `RecordBatch`.
     getter index : Int32
+
+    # Arrow `DataType` of the referenced column.
     getter data_type : Arrow::DataType
+
+    # Whether the referenced column may contain nulls.
     getter? nullable : Bool
 
+    # Creates a physical column expression bound to column `index`.
     def initialize(@name : String, @index : Int32, @data_type : Arrow::DataType, @nullable : Bool)
     end
 
@@ -57,16 +88,27 @@ module Querious
     end
   end
 
+  # Constant literal expression emitting a `ConstantArray` (or `NullColumnArray`)
+  # matching the row count of the evaluated `RecordBatch`.
+  #
+  # ```
+  # lit = Querious::PhysicalLiteral.new(Querious::ScalarValue.from(42_i64))
+  # lit.data_type # => Arrow::DataType.int64
+  # ```
   class PhysicalLiteral < PhysicalExpr
+    # Scalar literal value produced for every row.
     getter value : ScalarValue
 
+    # Creates a physical literal expression holding `value`.
     def initialize(@value : ScalarValue)
     end
 
+    # Returns `@value.data_type`.
     def data_type : Arrow::DataType
       @value.data_type
     end
 
+    # Returns `true` if the literal value is `NULL`.
     def nullable? : Bool
       @value.null?
     end
@@ -83,16 +125,21 @@ module Querious
     end
   end
 
+  # Physical boolean negation (`NOT expr`) preserving SQL three-valued NULL semantics.
   class PhysicalNot < PhysicalExpr
+    # Inner boolean expression to negate.
     getter expr : PhysicalExpr
 
+    # Creates a physical `NOT` expression wrapping `expr`.
     def initialize(@expr : PhysicalExpr)
     end
 
+    # Returns `Arrow::DataType.boolean`.
     def data_type : Arrow::DataType
       Arrow::DataType.boolean
     end
 
+    # Returns whether the inner expression may produce nulls.
     def nullable? : Bool
       @expr.nullable?
     end
@@ -119,14 +166,34 @@ module Querious
     end
   end
 
+  # Physical type-conversion expression (`CAST(expr AS data_type)` or `TRY_CAST`).
+  #
+  # When `strict` is `true` (standard `CAST`), invalid conversions raise `CastError`.
+  # When `strict` is `false` (`TRY_CAST`), unparseable or overflowing rows become `NULL`.
+  #
+  # ```
+  # cast = Querious::PhysicalCast.new(
+  #   Querious::PhysicalColumn.new("raw", 0, Arrow::DataType.utf8_view, true),
+  #   Arrow::DataType.int64,
+  #   strict: false,
+  # )
+  # cast.nullable? # => true
+  # ```
   class PhysicalCast < PhysicalExpr
+    # Source expression whose output array will be converted.
     getter expr : PhysicalExpr
+
+    # Target Arrow `DataType` produced by this cast.
     getter data_type : Arrow::DataType
+
+    # Whether invalid values raise `CastError` (`true`) or evaluate to `NULL` (`false`).
     getter? strict : Bool
 
+    # Creates a cast expression converting `expr` into `data_type`.
     def initialize(@expr : PhysicalExpr, @data_type : Arrow::DataType, @strict : Bool = true)
     end
 
+    # Returns `true` if non-strict (`TRY_CAST`) or if the source expression is nullable.
     def nullable? : Bool
       @strict ? @expr.nullable? : true
     end
@@ -599,6 +666,8 @@ module Querious
       end
     end
 
+    # Parses a lowercased boolean literal string (`"true"`, `"t"`, `"1"`, `"yes"`,
+    # `"false"`, `"f"`, `"0"`, `"no"`, etc.), returning `nil` if unrecognized.
     def self.parse_bool_str(s : String) : Bool?
       case s
       when "true", "t", "1", "yes", "y", "on"  then true
@@ -607,6 +676,8 @@ module Querious
       end
     end
 
+    # Parses an epoch integer or ISO-8601 / RFC-3339 / SQL timestamp string into
+    # integer ticks in `unit`, returning `nil` if parsing fails.
     def self.parse_timestamp_str(s : String, unit : Arrow::TimeUnit = Arrow::TimeUnit::Nanosecond) : Int64?
       if epoch = s.to_i64?
         return epoch
@@ -637,6 +708,8 @@ module Querious
       end
     end
 
+    # Parses a day count or date/timestamp string into days since the Unix epoch
+    # (`Date32`), returning `nil` if parsing fails.
     def self.parse_date32_str(s : String) : Int32?
       if days = s.to_i32?
         return days
@@ -663,10 +736,13 @@ module Querious
       (t.to_unix // 86_400_i64).to_i32
     end
 
+    # Formats a `Date32` day offset since the Unix epoch as `"YYYY-MM-DD"`.
     def self.format_date32(days : Int32) : String
       Time.unix(days.to_i64 * 86_400_i64).to_s("%Y-%m-%d")
     end
 
+    # Parses an interval string such as `"1 year 2 days 3 hours"` into an
+    # `Arrow::IntervalMonthDayNano`, returning `nil` on invalid syntax.
     def self.parse_interval_str(s : String) : Arrow::IntervalMonthDayNano?
       parts = s.strip.split(/\s+/)
       return nil if parts.empty? || parts.size.odd?
@@ -699,6 +775,8 @@ module Querious
       Arrow::IntervalMonthDayNano.new(months, days, nanos)
     end
 
+    # Returns the number of ticks per second for `unit` (`1`, `1_000`, `1_000_000`,
+    # or `1_000_000_000`).
     def self.time_unit_tps(unit : Arrow::TimeUnit) : Int64
       case unit
       when .second?      then 1_i64
@@ -708,6 +786,8 @@ module Querious
       end
     end
 
+    # Rescales a timestamp/duration tick value `val` from `src_unit` to `dst_unit`,
+    # returning `nil` if scaling up would overflow `Int64`.
     def self.rescale_time_unit(val : Int64, src_unit : Arrow::TimeUnit, dst_unit : Arrow::TimeUnit) : Int64?
       return val if src_unit == dst_unit
       src_tps = time_unit_tps(src_unit)
@@ -722,6 +802,8 @@ module Querious
       end
     end
 
+    # Rescales an unscaled `Decimal128` value from `src_scale` to `dst_scale`,
+    # returning `nil` if the magnitude reaches or exceeds `max_mag`.
     def self.rescale_decimal128(val : Int128, src_scale : Int32, dst_scale : Int32, max_mag : UInt128) : Int128?
       neg = val < 0
       mag = neg ? (0_u128 &- val.to_u128!) : val.to_u128!
@@ -739,6 +821,8 @@ module Querious
       neg ? (0_u128 &- mag).to_i128! : mag.to_i128!
     end
 
+    # Casts a UTF-8 `ScalarValue` to `target` at compile time, raising `CastError`
+    # when `strict` is `true` and parsing fails, or returning a typed `NULL` otherwise.
     def self.cast_utf8_scalar(sv : ScalarValue, target : Arrow::DataType, strict : Bool) : ScalarValue
       return ScalarValue.null(target) if sv.null?
       s = sv.value.as(String).strip
@@ -999,6 +1083,7 @@ module Querious
       end
     end
 
+    # Formats a raw epoch timestamp tick value `raw` in `unit` as `"YYYY-MM-DD HH:MM:SS[.fff]"`.
     def self.format_timestamp(raw : Int64, unit : Arrow::TimeUnit) : String
       tps = time_unit_tps(unit)
       secs = raw // tps
@@ -1022,6 +1107,7 @@ module Querious
     end
   end
 
+  # :nodoc:
   # Precomputed 16-byte Arrow `StringView` match signature for single-`UInt64`
   # `(length, prefix4)` fast rejection and 2-`UInt64` inline equality.
   struct ViewEqTarget
@@ -1050,6 +1136,7 @@ module Querious
     end
   end
 
+  # :nodoc:
   # Zero-allocation membership matcher for `Utf8ViewArray` / `BinaryViewArray`
   # against a constant `IN (...)` literal list using packed `(length, prefix4)`
   # headers and inline 16-byte view comparison.
@@ -1202,16 +1289,36 @@ module Querious
     end
   end
 
+  # Physical binary expression (`+`, `-`, `*`, `/`, `=`, `!=`, `<`, `<=`, `>`, `>=`,
+  # `AND`, `OR`) with vectorized scalar fast paths and fused filter evaluation.
+  #
+  # ```
+  # col = Querious::PhysicalColumn.new("age", 0, Arrow::DataType.int64, false)
+  # lit = Querious::PhysicalLiteral.new(Querious::ScalarValue.from(18_i64))
+  # pred = Querious::PhysicalBinary.new(col, Querious::BinaryOp::Gte, lit, Arrow::DataType.boolean, false)
+  # pred.to_s # => "(age@0 >= 18)"
+  # ```
   class PhysicalBinary < PhysicalExpr
+    # Left-hand operand expression.
     getter left : PhysicalExpr
+
+    # Binary operator to apply.
     getter op : BinaryOp
+
+    # Right-hand operand expression.
     getter right : PhysicalExpr
+
+    # Resulting Arrow `DataType` of the binary operation.
     getter data_type : Arrow::DataType
+
+    # Whether evaluation may produce SQL `NULL` values.
     getter? nullable : Bool
 
     @right_view_target : ViewEqTarget? = nil
     @left_view_target : ViewEqTarget? = nil
 
+    # Creates a binary expression and precomputes string/binary view equality
+    # signatures when comparing against a constant literal.
     def initialize(
       @left : PhysicalExpr,
       @op : BinaryOp,
@@ -1656,6 +1763,8 @@ module Querious
       end
     end
 
+    # Shifts a calendar date `(year, month, day)` by `delta_months`, clamping the
+    # day to the last valid day of the destination month.
     def self.shift_calendar_months(year : Int32, month : Int32, day : Int32, delta_months : Int32) : {Int32, Int32, Int32}
       total = (year - 1) * 12 + (month - 1) + delta_months
       new_year = total // 12 + 1
@@ -1664,6 +1773,8 @@ module Querious
       {new_year, new_month, Math.min(day, max_day)}
     end
 
+    # Adds (or subtracts when `subtract` is `true`) an `Arrow::IntervalMonthDayNano`
+    # to a `Date32` epoch-day count.
     def self.shift_date32(days : Int32, iv : Arrow::IntervalMonthDayNano, subtract : Bool) : Int32
       months = subtract ? -iv.months : iv.months
       extra_days = (subtract ? -iv.days : iv.days).to_i64 +
@@ -1677,6 +1788,8 @@ module Querious
       ((shifted.to_unix // 86_400_i64) + extra_days).to_i32
     end
 
+    # Adds (or subtracts when `subtract` is `true`) an `Arrow::IntervalMonthDayNano`
+    # to a timestamp tick value `ts` in `unit`.
     def self.shift_timestamp(ts : Int64, unit : Arrow::TimeUnit, iv : Arrow::IntervalMonthDayNano, subtract : Bool) : Int64
       months = subtract ? -iv.months : iv.months
       days = (subtract ? -iv.days : iv.days).to_i64
@@ -3055,12 +3168,26 @@ module Querious
     end
   end
 
+  # Physical scalar user-defined function invocation wrapping a `ScalarUDF` and
+  # its compiled argument expressions.
+  #
+  # ```
+  # udf_expr = Querious::PhysicalScalarUdf.new(udf, [col_expr], Arrow::DataType.int64, true)
+  # ```
   class PhysicalScalarUdf < PhysicalExpr
+    # Scalar UDF implementation invoked on evaluated argument columns.
     getter udf : ScalarUDF
+
+    # Compiled physical argument expressions passed to `@udf`.
     getter args : Array(PhysicalExpr)
+
+    # Output Arrow `DataType` returned by this function call.
     getter data_type : Arrow::DataType
+
+    # Whether the function output may contain SQL `NULL` values.
     getter? nullable : Bool
 
+    # Creates a physical scalar UDF invocation expression.
     def initialize(
       @udf : ScalarUDF,
       @args : Array(PhysicalExpr),
@@ -3249,17 +3376,24 @@ module Querious
     end
   end
 
+  # Physical `IS NULL` / `IS NOT NULL` predicate (never evaluates to `NULL`).
   class PhysicalIsNull < PhysicalExpr
+    # Expression tested for nullness.
     getter expr : PhysicalExpr
+
+    # `false` for `IS NULL`, `true` for `IS NOT NULL`.
     getter? negated : Bool
 
+    # Creates an `IS [NOT] NULL` expression over `expr`.
     def initialize(@expr : PhysicalExpr, @negated : Bool = false)
     end
 
+    # Returns `Arrow::DataType.boolean`.
     def data_type : Arrow::DataType
       Arrow::DataType.boolean
     end
 
+    # Always returns `false` because `IS [NOT] NULL` never yields SQL `NULL`.
     def nullable? : Bool
       false
     end
@@ -3291,12 +3425,31 @@ module Querious
     end
   end
 
+  # Physical `CASE WHEN cond THEN val ... [ELSE default] END` expression with
+  # short-circuiting per-branch sub-batch evaluation.
+  #
+  # ```
+  # case_expr = Querious::PhysicalCase.new(
+  #   [{cond_expr, then_expr}],
+  #   else_expr,
+  #   Arrow::DataType.int64,
+  #   true,
+  # )
+  # ```
   class PhysicalCase < PhysicalExpr
+    # Ordered `{condition, result}` pairs evaluated sequentially for unmatched rows.
     getter branches : Array({PhysicalExpr, PhysicalExpr})
+
+    # Optional `ELSE` fallback expression for rows matching no `WHEN` branch.
     getter else_expr : PhysicalExpr?
+
+    # Unified Arrow `DataType` produced by all branches and the `ELSE` clause.
     getter data_type : Arrow::DataType
+
+    # Whether the `CASE` expression can return `NULL`.
     getter? nullable : Bool
 
+    # Creates a physical `CASE` expression from compiled `branches` and optional `else_expr`.
     def initialize(
       @branches : Array({PhysicalExpr, PhysicalExpr}),
       @else_expr : PhysicalExpr?,
@@ -3653,7 +3806,16 @@ module Querious
   # Physical `[NOT] LIKE` / `[NOT] ILIKE` expression with cached pattern compilation
   # and zero-allocation SIMD-friendly byte-slice fast paths for common LIKE/ILIKE patterns
   # (`%literal%`, `literal%`, `%literal`, `literal`, `%`).
+  #
+  # ```
+  # col = Querious::PhysicalColumn.new("name", 0, Arrow::DataType.utf8_view, true)
+  # pat = Querious::PhysicalLiteral.new(Querious::ScalarValue.from("prod_%"))
+  # like = Querious::PhysicalLike.new(col, pat, case_insensitive: true)
+  # like.to_s # => "(name@0 ILIKE \"prod_%\")"
+  # ```
   class PhysicalLike < PhysicalExpr
+    # Classification of a constant `LIKE`/`ILIKE` pattern into a specialized
+    # byte-matching fast path or `RegexFallback`.
     enum FastKind
       RegexFallback
       MatchAll
@@ -3667,10 +3829,19 @@ module Querious
       ContainsAsciiCI
     end
 
+    # Input string expression matched against `@pattern`.
     getter expr : PhysicalExpr
+
+    # Pattern expression (constant literal or per-row string column).
     getter pattern : PhysicalExpr
+
+    # `true` for `ILIKE` (case-insensitive), `false` for `LIKE`.
     getter? case_insensitive : Bool
+
+    # `true` for `NOT LIKE` / `NOT ILIKE`.
     getter? negated : Bool
+
+    # Optional escape character for wildcards (`%` and `_`), defaulting to `'\\'`.
     getter escape : Char?
 
     @const_pattern : String? = nil
@@ -3678,6 +3849,8 @@ module Querious
     @fast_kind : FastKind = FastKind::RegexFallback
     @fast_needle : Bytes = Bytes.empty
 
+    # Creates a physical `LIKE`/`ILIKE` expression, preclassifying constant
+    # patterns for fast byte-slice matching or compiling a fallback `Regex`.
     def initialize(
       @expr : PhysicalExpr,
       @pattern : PhysicalExpr,
@@ -3695,10 +3868,12 @@ module Querious
       end
     end
 
+    # Returns `Arrow::DataType.boolean`.
     def data_type : Arrow::DataType
       Arrow::DataType.boolean
     end
 
+    # Returns `true` if either the input expression or pattern is nullable.
     def nullable? : Bool
       @expr.nullable? || @pattern.nullable?
     end
@@ -3954,6 +4129,8 @@ module Querious
       end
     end
 
+    # Returns `true` if every byte in `bytes` is 7-bit ASCII and not an uppercase
+    # letter (`'A'..'Z'`).
     def self.ascii_no_upper?(bytes : Bytes) : Bool
       ptr = bytes.to_unsafe
       n = bytes.size
@@ -3966,6 +4143,8 @@ module Querious
       true
     end
 
+    # Returns `true` if all `len` bytes starting at `ptr` are 7-bit ASCII (`< 0x80`),
+    # scanning 8 bytes at a time via SWAR bitmasks.
     @[AlwaysInline]
     def self.bytes_all_ascii?(ptr : Pointer(UInt8), len : Int32) : Bool
       i = 0
@@ -4422,6 +4601,9 @@ module Querious
       false
     end
 
+    # Classifies a SQL `LIKE`/`ILIKE` `pattern` into a `{FastKind, needle_bytes}`
+    # pair for direct byte matching, or `{FastKind::RegexFallback, Bytes.empty}`
+    # when general wildcard matching is required.
     def self.classify_fast_pattern(
       pattern : String,
       case_insensitive : Bool,
@@ -4498,6 +4680,8 @@ module Querious
       io << '(' << @expr << (@negated ? " NOT " : " ") << op << ' ' << @pattern << ')'
     end
 
+    # Translates a SQL `LIKE`/`ILIKE` `pattern` with optional `escape` character
+    # into an anchored `Regex`.
     def self.compile_like_regex(pattern : String, case_insensitive : Bool, escape : Char? = '\\') : Regex
       sb = String::Builder.new
       sb << "\\A"
@@ -4527,10 +4711,26 @@ module Querious
   end
 
   # Physical `expr [NOT] IN (e1, e2, ...)` expression preserving SQL three-valued NULL semantics.
+  #
+  # Prebuilds hash/view lookup sets when all list elements are `PhysicalLiteral`s
+  # for constant-time membership testing and fused filter evaluation.
+  #
+  # ```
+  # col = Querious::PhysicalColumn.new("status", 0, Arrow::DataType.int64, false)
+  # list = [1_i64, 2_i64].map { |v| Querious::PhysicalLiteral.new(Querious::ScalarValue.from(v)).as(Querious::PhysicalExpr) }
+  # expr = Querious::PhysicalInList.new(col, list)
+  # ```
   class PhysicalInList < PhysicalExpr
+    # Left-hand expression tested for membership in `@list`.
     getter expr : PhysicalExpr
+
+    # Candidate expressions inside the `IN (...)` list.
     getter list : Array(PhysicalExpr)
+
+    # `true` for `NOT IN`, `false` for `IN`.
     getter? negated : Bool
+
+    # Whether the predicate can produce SQL `NULL` values.
     getter? nullable : Bool
 
     @const_set_i64 : Set(Int64)? = nil
@@ -4539,6 +4739,8 @@ module Querious
     @const_set_bool : Set(Bool)? = nil
     @const_has_null : Bool = false
 
+    # Creates an `IN` / `NOT IN` physical expression and precomputes constant
+    # membership tables when all items in `list` are literals.
     def initialize(
       @expr : PhysicalExpr,
       @list : Array(PhysicalExpr),
@@ -4608,6 +4810,7 @@ module Querious
       end
     end
 
+    # Returns `Arrow::DataType.boolean`.
     def data_type : Arrow::DataType
       Arrow::DataType.boolean
     end
@@ -5163,12 +5366,22 @@ module Querious
   # Physical extended binary expression (`%`, `||`, `&`, `|`, `^`, `<<`, `>>`,
   # `IS DISTINCT FROM`, `IS NOT DISTINCT FROM`).
   class PhysicalExtendedBinary < PhysicalExpr
+    # Left-hand operand expression.
     getter left : PhysicalExpr
+
+    # Extended binary operator to apply.
     getter op : ExtendedBinaryOp
+
+    # Right-hand operand expression.
     getter right : PhysicalExpr
+
+    # Resulting Arrow `DataType`.
     getter data_type : Arrow::DataType
+
+    # Whether evaluation may produce SQL `NULL` values.
     getter? nullable : Bool
 
+    # Creates an extended binary physical expression.
     def initialize(
       @left : PhysicalExpr,
       @op : ExtendedBinaryOp,
@@ -5342,17 +5555,25 @@ module Querious
 
   # Physical `IS [NOT] TRUE` / `IS [NOT] FALSE` (never returns NULL).
   class PhysicalIsBool < PhysicalExpr
+    # Boolean expression being tested.
     getter expr : PhysicalExpr
+
+    # Expected boolean truth value (`true` for `IS TRUE`, `false` for `IS FALSE`).
     getter? expected : Bool
+
+    # `true` for `IS NOT TRUE` / `IS NOT FALSE`.
     getter? negated : Bool
 
+    # Creates an `IS [NOT] TRUE/FALSE` expression over `expr`.
     def initialize(@expr : PhysicalExpr, @expected : Bool, @negated : Bool = false)
     end
 
+    # Returns `Arrow::DataType.boolean`.
     def data_type : Arrow::DataType
       Arrow::DataType.boolean
     end
 
+    # Always returns `false` because `IS [NOT] TRUE/FALSE` never yields SQL `NULL`.
     def nullable? : Bool
       false
     end
@@ -5397,12 +5618,17 @@ module Querious
 
   # Physical `ARRAY[e1, e2, ...]` constructor building a `ListArray`.
   class PhysicalArrayLiteral < PhysicalExpr
+    # Compiled element expressions concatenated row-wise into each output list.
     getter elements : Array(PhysicalExpr)
+
+    # Target `Arrow::DataType.list(...)` output type.
     getter data_type : Arrow::DataType
 
+    # Creates a physical array literal expression producing `data_type`.
     def initialize(@elements : Array(PhysicalExpr), @data_type : Arrow::DataType)
     end
 
+    # Always returns `false` (individual list elements may be null, but the array itself is not).
     def nullable? : Bool
       false
     end
@@ -5478,13 +5704,20 @@ module Querious
 
   # Physical 1-based subscript `expr[index]` on `ListArray` or `MapArray`.
   class PhysicalSubscript < PhysicalExpr
+    # Source `ListArray` or `MapArray` expression.
     getter expr : PhysicalExpr
+
+    # One-based integer index (for lists) or key expression (for maps).
     getter index : PhysicalExpr
+
+    # Element or map-value Arrow `DataType`.
     getter data_type : Arrow::DataType
 
+    # Creates a physical subscript expression.
     def initialize(@expr : PhysicalExpr, @index : PhysicalExpr, @data_type : Arrow::DataType)
     end
 
+    # Always returns `true` because out-of-bounds indices or missing keys yield `NULL`.
     def nullable? : Bool
       true
     end
@@ -5601,11 +5834,19 @@ module Querious
 
   # Physical struct field extraction `s.field` on a `StructArray`.
   class PhysicalGetField < PhysicalExpr
+    # Source `StructArray` expression.
     getter expr : PhysicalExpr
+
+    # Name of the extracted struct field.
     getter field_name : String
+
+    # Zero-based child ordinal of the extracted field inside the `StructArray`.
     getter field_index : Int32
+
+    # Arrow `DataType` of the extracted field.
     getter data_type : Arrow::DataType
 
+    # Creates a physical struct field extraction expression.
     def initialize(
       @expr : PhysicalExpr,
       @field_name : String,
@@ -5614,6 +5855,7 @@ module Querious
     )
     end
 
+    # Always returns `true` to account for struct-level or child-level nulls.
     def nullable? : Bool
       true
     end
@@ -5647,9 +5889,26 @@ module Querious
 
   # Compiles a `LogicalExpr` into an index-bound `PhysicalExpr` against `schema`,
   # inserting automatic numeric coercions and folding literal casts at compile time.
+  #
+  # ```
+  # schema = Arrow::Schema.new([Arrow::Field.new("a", Arrow::DataType.int32)])
+  # phys = Querious::PhysicalExprCompiler.compile(
+  #   Querious::Expr.col("a") > Querious::Expr.lit(10_i64),
+  #   schema,
+  # )
+  # phys.data_type # => Arrow::DataType.boolean
+  # ```
   module PhysicalExprCompiler
     extend self
 
+    # Compiles `expr` against `schema`, resolving column names to zero-based
+    # indices, folding constant casts/null checks, and inserting type coercions.
+    #
+    # ```
+    # schema = Arrow::Schema.new([Arrow::Field.new("score", Arrow::DataType.float64)])
+    # phys = Querious::PhysicalExprCompiler.compile(Querious::Expr.col("score"), schema)
+    # phys.as(Querious::PhysicalColumn).index # => 0
+    # ```
     def compile(expr : LogicalExpr, schema : Arrow::Schema) : PhysicalExpr
       case expr
       when AliasExpr

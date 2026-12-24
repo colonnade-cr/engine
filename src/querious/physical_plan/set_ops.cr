@@ -7,13 +7,28 @@ module Querious
   module Physical
     # Concatenates rows from `left` and `right` (`UNION ALL` when `all: true`,
     # deduplicated `UNION` when `all: false`).
+    #
+    # ```
+    # union = Querious::Physical::UnionExec.new(left_plan, right_plan, schema, all: true)
+    # batches = union.execute(0, ctx).collect_batches
+    # ```
     class UnionExec < ExecutionPlan
+      # Returns the left input execution plan.
       getter left : ExecutionPlan
+
+      # Returns the right input execution plan.
       getter right : ExecutionPlan
+
+      # Returns `true` for `UNION ALL` (preserving duplicates), or `false` for `UNION` (deduplicating rows).
       getter? all : Bool
+
+      # Returns the coerced output Arrow schema.
       getter schema : Arrow::Schema
+
+      # Returns `true` if dictionary encoding should be preserved during `UNION ALL` coercion.
       getter? preserve_dictionary : Bool
 
+      # Creates a new `UnionExec` combining rows from `left` and `right` coerced to `schema`.
       def initialize(
         @left : ExecutionPlan,
         @right : ExecutionPlan,
@@ -23,22 +38,27 @@ module Querious
       )
       end
 
+      # Returns `Boundedness::Unbounded` if either input is unbounded, otherwise `Boundedness::Bounded`.
       def boundedness : Boundedness
         (@left.boundedness.unbounded? || @right.boundedness.unbounded?) ? Boundedness::Unbounded : Boundedness::Bounded
       end
 
+      # Requires a single partition for both left and right inputs.
       def required_input_distribution : Array(Distribution)
         [Distribution::SinglePartition.new, Distribution::SinglePartition.new] of Distribution
       end
 
+      # Returns the left and right child plans.
       def children : Array(ExecutionPlan)
         [@left, @right] of ExecutionPlan
       end
 
+      # Returns a copy of this operator with `children` (`[left, right]`) replaced.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         UnionExec.new(children[0], children[1], @schema, @all, @preserve_dictionary)
       end
 
+      # Propagates dictionary preservation to both inputs when `#all?` is `true`.
       def with_preserve_dictionary(enabled : Bool = true) : ExecutionPlan
         return self unless @all
         new_left = @left.with_preserve_dictionary(enabled)
@@ -49,6 +69,8 @@ module Querious
         UnionExec.new(new_left, new_right, @schema, @all, enabled)
       end
 
+      # Executes the union on `partition`, streaming `#left` then `#right` and
+      # deduplicating rows when `#all?` is `false`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         UnionStream.new(
           @left.execute(partition, context),
@@ -61,6 +83,7 @@ module Querious
         )
       end
 
+      # Writes a human-readable representation of this operator and its children to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, @all ? "UnionExec(ALL)" : "UnionExec(DISTINCT)")
         @left.describe(io, indent + 1)
@@ -142,13 +165,28 @@ module Querious
     end
 
     # Hash-based `INTERSECT` / `INTERSECT ALL` execution operator.
+    #
+    # ```
+    # intersect = Querious::Physical::IntersectExec.new(left_plan, right_plan, schema, all: false)
+    # batches = intersect.execute(0, ctx).collect_batches
+    # ```
     class IntersectExec < ExecutionPlan
+      # Returns the left (probe-side) input execution plan.
       getter left : ExecutionPlan
+
+      # Returns the right (build-side) input execution plan.
       getter right : ExecutionPlan
+
+      # Returns `true` for multiset `INTERSECT ALL`, or `false` for deduplicated `INTERSECT`.
       getter? all : Bool
+
+      # Returns the coerced output Arrow schema.
       getter schema : Arrow::Schema
+
+      # Returns whether dictionary preservation was requested on this operator.
       getter? preserve_dictionary : Bool
 
+      # Creates a new `IntersectExec` emitting rows present in both `left` and `right`.
       def initialize(
         @left : ExecutionPlan,
         @right : ExecutionPlan,
@@ -158,22 +196,28 @@ module Querious
       )
       end
 
+      # Returns `Boundedness::Bounded` because `#right` must be fully materialized before probing.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Requires a single partition for both left and right inputs.
       def required_input_distribution : Array(Distribution)
         [Distribution::SinglePartition.new, Distribution::SinglePartition.new] of Distribution
       end
 
+      # Returns the left and right child plans.
       def children : Array(ExecutionPlan)
         [@left, @right] of ExecutionPlan
       end
 
+      # Returns a copy of this operator with `children` (`[left, right]`) replaced.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         IntersectExec.new(children[0], children[1], @schema, @all)
       end
 
+      # Executes the hash intersection on `partition`, building a hash table over
+      # `#right` and probing batches from `#left`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         IntersectStream.new(
           @left.execute(partition, context),
@@ -185,6 +229,7 @@ module Querious
         )
       end
 
+      # Writes a human-readable representation of this operator and its children to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, @all ? "IntersectExec(ALL)" : "IntersectExec(DISTINCT)")
         @left.describe(io, indent + 1)
@@ -337,13 +382,28 @@ module Querious
     end
 
     # Hash-based `EXCEPT` / `EXCEPT ALL` execution operator.
+    #
+    # ```
+    # except = Querious::Physical::ExceptExec.new(left_plan, right_plan, schema, all: false)
+    # batches = except.execute(0, ctx).collect_batches
+    # ```
     class ExceptExec < ExecutionPlan
+      # Returns the left (probe-side) input execution plan.
       getter left : ExecutionPlan
+
+      # Returns the right (exclusion-side) input execution plan.
       getter right : ExecutionPlan
+
+      # Returns `true` for multiset `EXCEPT ALL`, or `false` for deduplicated `EXCEPT`.
       getter? all : Bool
+
+      # Returns the coerced output Arrow schema.
       getter schema : Arrow::Schema
+
+      # Returns whether dictionary preservation was requested on this operator.
       getter? preserve_dictionary : Bool
 
+      # Creates a new `ExceptExec` emitting rows in `left` that are not matched in `right`.
       def initialize(
         @left : ExecutionPlan,
         @right : ExecutionPlan,
@@ -353,22 +413,28 @@ module Querious
       )
       end
 
+      # Returns `Boundedness::Bounded` because `#right` must be fully materialized before probing.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Requires a single partition for both left and right inputs.
       def required_input_distribution : Array(Distribution)
         [Distribution::SinglePartition.new, Distribution::SinglePartition.new] of Distribution
       end
 
+      # Returns the left and right child plans.
       def children : Array(ExecutionPlan)
         [@left, @right] of ExecutionPlan
       end
 
+      # Returns a copy of this operator with `children` (`[left, right]`) replaced.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         ExceptExec.new(children[0], children[1], @schema, @all)
       end
 
+      # Executes the hash set difference on `partition`, materializing `#right`
+      # and emitting unmatched rows from `#left`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         ExceptStream.new(
           @left.execute(partition, context),
@@ -380,6 +446,7 @@ module Querious
         )
       end
 
+      # Writes a human-readable representation of this operator and its children to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, @all ? "ExceptExec(ALL)" : "ExceptExec(DISTINCT)")
         @left.describe(io, indent + 1)
@@ -530,8 +597,31 @@ module Querious
       end
     end
 
-    # Factory facade for physical set operations.
+    # Factory facade for physical set operations (`UNION`, `INTERSECT`, `EXCEPT`).
+    #
+    # ```
+    # plan = Querious::Physical::SetOpExec.create(
+    #   left_plan,
+    #   right_plan,
+    #   Querious::SqlParser::SetOpKind::Union,
+    #   output_schema,
+    #   all: true,
+    # )
+    # ```
     module SetOpExec
+      # Instantiates the appropriate physical set operation (`UnionExec`,
+      # `IntersectExec`, or `ExceptExec`) for `kind`.
+      #
+      # Raises `UnsupportedError` for an unrecognized `SqlParser::SetOpKind`.
+      #
+      # ```
+      # plan = Querious::Physical::SetOpExec.create(
+      #   left_plan,
+      #   right_plan,
+      #   Querious::SqlParser::SetOpKind::Except,
+      #   output_schema,
+      # )
+      # ```
       def self.create(
         left : ExecutionPlan,
         right : ExecutionPlan,
@@ -618,36 +708,53 @@ module Querious
 
     # Cartesian product (`CROSS JOIN`) physical operator.
     # Materializes the right side and streams the left side.
+    #
+    # ```
+    # cross = Querious::Physical::CrossJoinExec.new(left_plan, right_plan, joined_schema)
+    # batches = cross.execute(0, ctx).collect_batches
+    # ```
     class CrossJoinExec < ExecutionPlan
+      # Returns the left (streamed) input execution plan.
       getter left : ExecutionPlan
+
+      # Returns the right (materialized) input execution plan.
       getter right : ExecutionPlan
+
+      # Returns the concatenated output Arrow schema (`[left..., right...]`).
       getter schema : Arrow::Schema
 
+      # Creates a new `CrossJoinExec` emitting the Cartesian product of `left` and `right`.
       def initialize(@left : ExecutionPlan, @right : ExecutionPlan, @schema : Arrow::Schema)
       end
 
+      # Returns the boundedness inherited from `#left`.
       def boundedness : Boundedness
         @left.boundedness
       end
 
+      # Returns the product of the left and right estimated row counts, or `nil` if either is unknown.
       def estimated_row_count : Int64?
         l = @left.estimated_row_count
         r = @right.estimated_row_count
         (l && r) ? (l &* r) : nil
       end
 
+      # Allows arbitrary partitioning on `#left` and requires a single partition on `#right`.
       def required_input_distribution : Array(Distribution)
         [Distribution::Unspecified.new, Distribution::SinglePartition.new] of Distribution
       end
 
+      # Returns the left and right child plans.
       def children : Array(ExecutionPlan)
         [@left, @right] of ExecutionPlan
       end
 
+      # Returns a copy of this cross join with `children` (`[left, right]`) replaced.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         CrossJoinExec.new(children[0], children[1], @schema)
       end
 
+      # Executes the cross join on `partition` of `#left`, paired with partition `0` of `#right`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         CrossJoinStream.new(
           @left.execute(partition, context),
@@ -658,6 +765,7 @@ module Querious
         )
       end
 
+      # Writes a human-readable representation of this operator and its children to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "CrossJoinExec")
         @left.describe(io, indent + 1)
@@ -775,6 +883,12 @@ module Querious
     # Materializes a shared CTE once per query execution (`TaskContext`) and
     # replays retained batches to every consumer referencing the same `cte_id`,
     # freeing all cached batches deterministically when the last consumer closes.
+    #
+    # ```
+    # cte = Querious::Physical::SharedCteExec.new("active_users", cte_plan, cte_id: 1_u64, consumer_count: 2)
+    # first_batches = cte.execute(0, ctx).collect_batches
+    # second_batches = cte.execute(0, ctx).collect_batches
+    # ```
     class SharedCteExec < ExecutionPlan
       private class CacheEntry
         getter batches : Array(Arrow::RecordBatch)
@@ -792,38 +906,55 @@ module Querious
       @@cache_mutex = Sync::RWLock.new
       @@cache = {} of {UInt64, UInt64} => CacheEntry
 
+      # Returns the logical CTE name for display and diagnostics.
       getter name : String
+
+      # Returns the underlying CTE execution plan.
       getter input : ExecutionPlan
+
+      # Returns the unique identifier used to share cached results across consumers in a `TaskContext`.
       getter cte_id : UInt64
+
+      # Returns the total number of expected consumers before the cached batches are released.
       getter consumer_count : Int32
 
+      # Creates a new `SharedCteExec` wrapping `input` under `name` and `cte_id`
+      # for `consumer_count` consumers.
       def initialize(@name : String, @input : ExecutionPlan, @cte_id : UInt64, @consumer_count : Int32 = 2)
       end
 
+      # Returns the output Arrow schema, identical to `#input`'s schema.
       def schema : Arrow::Schema
         @input.schema
       end
 
+      # Returns the boundedness inherited from `#input`.
       def boundedness : Boundedness
         @input.boundedness
       end
 
+      # Returns the estimated row count propagated from `#input`.
       def estimated_row_count : Int64?
         @input.estimated_row_count
       end
 
+      # Requires a single input partition before materializing the CTE cache.
       def required_input_distribution : Array(Distribution)
         [Distribution::SinglePartition.new] of Distribution
       end
 
+      # Returns the single child plan (`[input]`).
       def children : Array(ExecutionPlan)
         [@input] of ExecutionPlan
       end
 
+      # Returns a copy of this operator with its child plan replaced.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         SharedCteExec.new(@name, children[0], @cte_id, @consumer_count)
       end
 
+      # Executes the shared CTE, materializing `#input` on the first consumer in
+      # `context` and replaying retained batches to subsequent consumers.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         cache_key = {context.object_id, @cte_id}
         batches = @@cache_mutex.read do
@@ -869,11 +1000,13 @@ module Querious
         SharedCteStream.new(@input.schema, batches, cache_key, @consumer_count > 1, context.cancellation)
       end
 
+      # Writes a human-readable representation of this operator and its input to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "SharedCteExec: #{@name} (id=#{@cte_id}, refs=#{@consumer_count})")
         @input.describe(io, indent + 1)
       end
 
+      # :nodoc:
       protected def self.release_consumer(cache_key : {UInt64, UInt64}) : Nil
         @@cache_mutex.write do
           if entry = @@cache[cache_key]?

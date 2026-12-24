@@ -17,9 +17,13 @@ module Querious
   # puts df.show(10)
   # ```
   class DataFrame
+    # Owning `Session` used to optimize and execute this DataFrame.
     getter session : Session
+
+    # Underlying `LogicalPlanBuilder` accumulating lazy transformations.
     getter builder : LogicalPlanBuilder
 
+    # Creates a `DataFrame` bound to `session` and wrapping `builder`.
     def initialize(@session : Session, @builder : LogicalPlanBuilder)
     end
 
@@ -189,6 +193,11 @@ module Querious
 
     # Executes the DataFrame and collects all resulting `Arrow::RecordBatch`es.
     # Callers must release each returned batch when finished.
+    #
+    # ```
+    # batches = session.dataframe("sales").filter(Querious.col("amount") > 0.0).collect
+    # batches.each(&.release)
+    # ```
     def collect : Array(Arrow::RecordBatch)
       @session.collect(@builder)
     end

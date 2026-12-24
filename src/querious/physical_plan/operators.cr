@@ -37,12 +37,33 @@ module Querious
   module Physical
     # Pipelined streaming filter using late materialization (`SelectionVector`).
     # Forwards `Watermark` and `CheckpointBarrier` messages untouched.
+    #
+    # ```
+    # pred = Querious::PhysicalExprCompiler.compile(
+    #   Querious.col("amount") > 100_i64,
+    #   source.schema,
+    # )
+    # filter = Querious::Physical::FilterExec.new(source, pred, fetch: 50_i64)
+    # batches = filter.execute(0, ctx).collect_batches
+    # ```
     class FilterExec < ExecutionPlan
+      # Returns the upstream execution plan being filtered.
       getter input : ExecutionPlan
+
+      # Returns the boolean predicate expression evaluated per batch.
       getter predicate : PhysicalExpr
+
+      # Returns the selectivity threshold below which filtered batches are physically compacted.
       getter compact_threshold : Float64
+
+      # Returns the optional fused row limit (`LIMIT`), stopping early once reached.
       getter fetch : Int64?
 
+      # Creates a new `FilterExec` operator filtering rows from `input` using `predicate`.
+      #
+      # Batches with selectivity below `compact_threshold` are compacted to reclaim
+      # memory; when `fetch` is provided, evaluation stops as soon as `fetch` matching
+      # rows have been emitted.
       def initialize(
         @input : ExecutionPlan,
         @predicate : PhysicalExpr,
@@ -51,18 +72,23 @@ module Querious
       )
       end
 
+      # Returns the output Arrow schema, identical to `#input`'s schema.
       def schema : Arrow::Schema
         @input.schema
       end
 
+      # Returns the boundedness inherited from `#input`.
       def boundedness : Boundedness
         @input.boundedness
       end
 
+      # Returns the output partitioning preserved from `#input`.
       def output_partitioning : Partitioning
         @input.output_partitioning
       end
 
+      # Estimates post-filter table statistics by scaling `#input`'s row count and
+      # byte size by the estimated predicate selectivity.
       def statistics : TableStatistics?
         in_stats = @input.statistics
         return nil unless in_stats
@@ -74,6 +100,8 @@ module Querious
         TableStatistics.new(est_rows, est_bytes, in_stats.column_statistics)
       end
 
+      # Returns the estimated output row count using `#statistics`, falling back to
+      # half of `#input`'s estimated row count.
       def estimated_row_count : Int64?
         if st = statistics
           return st.row_count if st.row_count
@@ -159,20 +187,26 @@ module Querious
         end
       end
 
+      # Returns a copy of this filter operator with its child plan replaced.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         FilterExec.new(children[0], @predicate, @compact_threshold, @fetch)
       end
 
+      # Propagates dictionary preservation to `#input` when `#predicate` is safe
+      # to evaluate on dictionary-encoded inputs.
       def with_preserve_dictionary(enabled : Bool = true) : ExecutionPlan
         return self unless Querious.expr_safe_for_dictionary?(@predicate)
         new_input = @input.with_preserve_dictionary(enabled)
         new_input.same?(@input) ? self : FilterExec.new(new_input, @predicate, @compact_threshold, @fetch)
       end
 
+      # Returns the single child plan (`[input]`).
       def children : Array(ExecutionPlan)
         [@input] of ExecutionPlan
       end
 
+      # Executes the filter stream on `partition`, attaching selection vectors
+      # or compacting batches below `#compact_threshold`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         FilterStream.new(
           @input.execute(partition, context),
@@ -183,6 +217,7 @@ module Querious
         )
       end
 
+      # Writes a human-readable representation of this operator and its input to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         suffix = @fetch ? " fetch=#{@fetch}" : ""
         write_line(io, indent, "FilterExec: #{@predicate}#{suffix}")
@@ -309,12 +344,31 @@ module Querious
     # Pipelined streaming projection.
     # Pure-column projections take a zero-copy fast path (`batch.project`) that
     # preserves any active `SelectionVector`.
+    #
+    # ```
+    # exprs = [
+    #   Querious::PhysicalColumn.new("id", 0, Arrow::DataType.int64).as(Querious::PhysicalExpr),
+    # ]
+    # out_schema = Arrow::Schema.new([Arrow::Field.new("id", Arrow::DataType.int64)])
+    # proj = Querious::Physical::ProjectionExec.new(source, exprs, out_schema)
+    # batches = proj.execute(0, ctx).collect_batches
+    # ```
     class ProjectionExec < ExecutionPlan
+      # Returns the upstream execution plan.
       getter input : ExecutionPlan
+
+      # Returns the list of projection expressions evaluated to form output columns.
       getter exprs : Array(PhysicalExpr)
+
+      # Returns the projected output Arrow schema.
       getter schema : Arrow::Schema
+
+      # Returns the source column indices when every expression in `#exprs` is a
+      # `PhysicalColumn` (enabling zero-copy projection), or `nil` otherwise.
       getter pure_column_indices : Array(Int32)?
 
+      # Creates a new `ProjectionExec` evaluating `exprs` against `input` to
+      # produce batches matching `schema`.
       def initialize(
         @input : ExecutionPlan,
         @exprs : Array(PhysicalExpr),
@@ -327,36 +381,45 @@ module Querious
         end
       end
 
+      # Returns the boundedness inherited from `#input`.
       def boundedness : Boundedness
         @input.boundedness
       end
 
+      # Returns the output partitioning preserved from `#input`.
       def output_partitioning : Partitioning
         @input.output_partitioning
       end
 
+      # Returns the table statistics propagated from `#input`.
       def statistics : TableStatistics?
         @input.statistics
       end
 
+      # Returns the estimated row count propagated from `#input`.
       def estimated_row_count : Int64?
         @input.estimated_row_count
       end
 
+      # Returns a copy of this projection operator with its child plan replaced.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         ProjectionExec.new(children[0], @exprs, @schema)
       end
 
+      # Propagates dictionary preservation to `#input` when this projection is a
+      # pure-column projection.
       def with_preserve_dictionary(enabled : Bool = true) : ExecutionPlan
         return self unless @pure_column_indices
         new_input = @input.with_preserve_dictionary(enabled)
         new_input.same?(@input) ? self : ProjectionExec.new(new_input, @exprs, @schema)
       end
 
+      # Returns the single child plan (`[input]`).
       def children : Array(ExecutionPlan)
         [@input] of ExecutionPlan
       end
 
+      # Executes the projection stream on `partition`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         ProjectionStream.new(
           @input.execute(partition, context),
@@ -367,6 +430,7 @@ module Querious
         )
       end
 
+      # Writes a human-readable representation of this operator and its input to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         pairs = @exprs.zip(@schema.fields).map { |e, f| "#{e} AS #{f.name}" }
         write_line(io, indent, "ProjectionExec: #{pairs.join(", ")}")
@@ -438,22 +502,37 @@ module Querious
     # Streaming `LIMIT` / `OFFSET` operator.
     # Uses zero-copy `RecordBatch#slice` and immediately closes its upstream
     # stream as soon as `fetch` rows have been emitted (bounding unbounded streams!).
+    #
+    # ```
+    # limit = Querious::Physical::LimitExec.new(source, skip: 10_i64, fetch: 25_i64)
+    # batches = limit.execute(0, ctx).collect_batches
+    # ```
     class LimitExec < ExecutionPlan
+      # Returns the upstream execution plan.
       getter input : ExecutionPlan
+
+      # Returns the number of initial rows to skip (`OFFSET`).
       getter skip : Int64
+
+      # Returns the maximum number of rows to emit (`LIMIT`), or `nil` if unbounded.
       getter fetch : Int64?
 
+      # Creates a new `LimitExec` skipping `skip` rows and emitting at most `fetch` rows.
       def initialize(@input : ExecutionPlan, @skip : Int64 = 0_i64, @fetch : Int64? = nil)
       end
 
+      # Returns the output Arrow schema, identical to `#input`'s schema.
       def schema : Arrow::Schema
         @input.schema
       end
 
+      # Returns `Boundedness::Bounded` when `#fetch` is set; otherwise inherits
+      # boundedness from `#input`.
       def boundedness : Boundedness
         @fetch ? Boundedness::Bounded : @input.boundedness
       end
 
+      # Returns the estimated output row count accounting for `#skip` and `#fetch`.
       def estimated_row_count : Int64?
         in_est = @input.estimated_row_count
         if f = @fetch
@@ -465,22 +544,27 @@ module Querious
         end
       end
 
+      # Requires a single input partition to enforce a global offset and limit.
       def required_input_distribution : Array(Distribution)
         [Distribution::SinglePartition.new] of Distribution
       end
 
+      # Returns a copy of this limit operator with its child plan replaced.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         LimitExec.new(children[0], @skip, @fetch)
       end
 
+      # Returns the single child plan (`[input]`).
       def children : Array(ExecutionPlan)
         [@input] of ExecutionPlan
       end
 
+      # Executes the streaming limit/offset on `partition`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         LimitStream.new(@input.execute(partition, context), @skip, @fetch)
       end
 
+      # Writes a human-readable representation of this operator and its input to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         parts = ["LimitExec:"]
         parts << "skip=#{@skip}" if @skip > 0
@@ -573,12 +657,31 @@ module Querious
     # Inspects `column_index` (`Int64` or `Timestamp`) on each incoming batch,
     # tracks the monotonic maximum timestamp observed, and emits
     # `Watermark(max_ts - max_out_of_orderness_ns)` whenever the frontier advances.
+    #
+    # ```
+    # wm = Querious::Physical::WatermarkExec.new(
+    #   stream_source,
+    #   "event_ts",
+    #   0,
+    #   max_out_of_orderness_ns: 5_000_000_000_i64, # 5 seconds
+    # )
+    # stream = wm.execute(0, ctx)
+    # ```
     class WatermarkExec < ExecutionPlan
+      # Returns the upstream execution plan.
       getter input : ExecutionPlan
+
+      # Returns the name of the event-time column used to compute watermarks.
       getter column_name : String
+
+      # Returns the zero-based index of the event-time column in `#schema`.
       getter column_index : Int32
+
+      # Returns the allowed out-of-orderness lag in nanoseconds subtracted from observed timestamps.
       getter max_out_of_orderness_ns : Int64
 
+      # Creates a new `WatermarkExec` tracking event time on `column_name` at
+      # `column_index` with an allowed lateness of `max_out_of_orderness_ns` nanoseconds.
       def initialize(
         @input : ExecutionPlan,
         @column_name : String,
@@ -587,30 +690,37 @@ module Querious
       )
       end
 
+      # Returns the output Arrow schema, identical to `#input`'s schema.
       def schema : Arrow::Schema
         @input.schema
       end
 
+      # Returns the boundedness inherited from `#input`.
       def boundedness : Boundedness
         @input.boundedness
       end
 
+      # Returns the output partitioning preserved from `#input`.
       def output_partitioning : Partitioning
         @input.output_partitioning
       end
 
+      # Returns a copy of this watermark operator with its child plan replaced.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         WatermarkExec.new(children[0], @column_name, @column_index, @max_out_of_orderness_ns)
       end
 
+      # Returns the single child plan (`[input]`).
       def children : Array(ExecutionPlan)
         [@input] of ExecutionPlan
       end
 
+      # Executes the watermark generator stream on `partition`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         WatermarkStream.new(@input.execute(partition, context), @column_index, @max_out_of_orderness_ns)
       end
 
+      # Writes a human-readable representation of this operator and its input to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "WatermarkExec: col=#{@column_name}@#{@column_index} lateness_ns=#{@max_out_of_orderness_ns}")
         @input.describe(io, indent + 1)
@@ -674,11 +784,27 @@ module Querious
     # flushes partial buffers when `max_latency` elapses on an idle stream).
     # Always flushes buffered data BEFORE emitting any `Watermark`,
     # `CheckpointBarrier`, or `EndOfStream` so control markers never overtake data.
+    #
+    # ```
+    # coalesce = Querious::Physical::CoalesceBatchesExec.new(
+    #   source,
+    #   target_batch_size: 4_096,
+    #   max_latency: 15.milliseconds,
+    # )
+    # batches = coalesce.execute(0, ctx).collect_batches
+    # ```
     class CoalesceBatchesExec < ExecutionPlan
+      # Returns the upstream execution plan.
       getter input : ExecutionPlan
+
+      # Returns the target row count threshold before emitting a coalesced batch.
       getter target_batch_size : Int32
+
+      # Returns the optional wall-clock flush interval for partial batches, or `nil` for synchronous coalescing.
       getter max_latency : Time::Span?
 
+      # Creates a new `CoalesceBatchesExec` combining small upstream batches from
+      # `input` up to `target_batch_size` rows or `max_latency`.
       def initialize(
         @input : ExecutionPlan,
         @target_batch_size : Int32 = 8_192,
@@ -686,26 +812,33 @@ module Querious
       )
       end
 
+      # Returns the output Arrow schema, identical to `#input`'s schema.
       def schema : Arrow::Schema
         @input.schema
       end
 
+      # Returns the boundedness inherited from `#input`.
       def boundedness : Boundedness
         @input.boundedness
       end
 
+      # Returns the output partitioning preserved from `#input`.
       def output_partitioning : Partitioning
         @input.output_partitioning
       end
 
+      # Returns a copy of this coalescer with its child plan replaced.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         CoalesceBatchesExec.new(children[0], @target_batch_size, @max_latency)
       end
 
+      # Returns the single child plan (`[input]`).
       def children : Array(ExecutionPlan)
         [@input] of ExecutionPlan
       end
 
+      # Executes the batch coalescer on `partition`, using an asynchronous timer-driven
+      # stream when `#max_latency` is configured or a synchronous pull stream otherwise.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         upstream = @input.execute(partition, context)
         if latency = @max_latency
@@ -715,6 +848,7 @@ module Querious
         end
       end
 
+      # Writes a human-readable representation of this operator and its input to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         parts = ["CoalesceBatchesExec: target=#{@target_batch_size}"]
         if lat = @max_latency

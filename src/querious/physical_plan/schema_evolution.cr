@@ -16,9 +16,22 @@ module Querious
   # - All-null column synthesis for newly added nullable columns across every
   #   `Arrow::DataType` variant (primitives, temporal, `Utf8View`,
   #   `BinaryView`, `Decimal128`, `List`, `Struct`, `Map`, `Dictionary`, `Null`)
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # if Querious::SchemaEvolution.needs_alignment?(batch.schema, target_schema)
+  #   aligned = Querious::SchemaEvolution.align_batch(batch, target_schema, pool)
+  #   aligned.release
+  # end
+  # ```
   module SchemaEvolution
+    # Compatibility alias for `Arrow::NullColumnArray` used when synthesizing null columns.
     alias NullColumnArray = Arrow::NullColumnArray
+
+    # Compatibility alias for `Arrow::BinaryViewArray` used when synthesizing nullable binary columns.
     alias BinaryViewNullArray = Arrow::BinaryViewArray
+
+    # Compatibility alias for `Arrow::Decimal128Array` used when synthesizing nullable decimal columns.
     alias Decimal128NullArray = Arrow::Decimal128Array
 
     # Returns `false` if `source` and `target` have the exact same column count,
@@ -284,25 +297,38 @@ module Querious
 
   module Physical
     # Physical execution operator that aligns every `RecordBatch` emitted by its
-    # child `ExecutionPlan` to `@target_schema` via `SchemaEvolution.align_batch`.
+    # child `ExecutionPlan` to `#target_schema` via `SchemaEvolution.align_batch`.
     #
     # Forwards `Watermark`, `CheckpointBarrier`, and `EndOfStream` untouched and
     # deterministically releases each source batch after alignment.
+    #
+    # ```
+    # exec = Querious::Physical::SchemaEvolutionExec.new(child_plan, target_schema)
+    # batches = exec.execute(0, Querious::TaskContext.new).collect_batches
+    # batches.each(&.release)
+    # ```
     class SchemaEvolutionExec < ExecutionPlan
+      # Upstream physical plan whose batches are aligned to `#target_schema`.
       getter input : ExecutionPlan
+
+      # Target `Arrow::Schema` to which every emitted batch is reconciled.
       getter target_schema : Arrow::Schema
 
+      # Creates a `SchemaEvolutionExec` aligning `input` batches to `target_schema`.
       def initialize(@input : ExecutionPlan, @target_schema : Arrow::Schema)
       end
 
+      # Returns `#target_schema`.
       def schema : Arrow::Schema
         @target_schema
       end
 
+      # Mirrors `#input`'s `Boundedness`.
       def boundedness : Boundedness
         @input.boundedness
       end
 
+      # Preserves `#input`'s `Partitioning`.
       def output_partitioning : Partitioning
         @input.output_partitioning
       end
@@ -311,10 +337,12 @@ module Querious
         @input.statistics
       end
 
+      # Returns `[#input]`.
       def children : Array(ExecutionPlan)
         [@input] of ExecutionPlan
       end
 
+      # Rebuilds this operator with a single replacement child in `children`.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         unless children.size == 1
           raise ArgumentError.new("SchemaEvolutionExec expects 1 child, got #{children.size}")
@@ -322,6 +350,7 @@ module Querious
         SchemaEvolutionExec.new(children[0], @target_schema)
       end
 
+      # Executes `partition` of `#input` and wraps its stream with schema alignment.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         SchemaEvolutionStream.new(
           @input.execute(partition, context),
@@ -330,6 +359,7 @@ module Querious
         )
       end
 
+      # Writes `"SchemaEvolutionExec: <target_schema>"` and recursively describes `#input`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "SchemaEvolutionExec: #{@target_schema}")
         @input.describe(io, indent + 1)

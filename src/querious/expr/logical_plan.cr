@@ -32,6 +32,7 @@ module Querious
       String.build { |io| describe(io, 0) }
     end
 
+    # :nodoc:
     protected def write_line(io : IO, indent : Int32, text : String) : Nil
       indent.times { io << "  " }
       io << text << '\n'
@@ -43,13 +44,25 @@ module Querious
     # Scans a `TableProvider` with optional column projection, pushed-down
     # filter predicates, and row limit (`fetch`).
     class TableScan < LogicalPlan
+      # Logical name of the scanned table.
       getter table_name : String
+
+      # Backing `TableProvider` supplying data and statistics.
       getter provider : TableProvider
+
+      # Optional zero-based column indices projected from `#provider`'s schema.
       getter projection : Array(Int32)?
+
+      # Filter predicates pushed down to the table provider.
       getter filters : Array(LogicalExpr)
+
+      # Optional maximum row count hint pushed down to the scan.
       getter fetch : Int64?
+
+      # Output `Arrow::Schema` after applying `#projection`.
       getter projected_schema : Arrow::Schema
 
+      # Creates a `TableScan` plan node for `table_name` backed by `provider`.
       def initialize(
         @table_name : String,
         @provider : TableProvider,
@@ -81,14 +94,17 @@ module Querious
         self
       end
 
+      # Returns a copy of this scan with `projection` applied.
       def with_projection(projection : Array(Int32)?) : TableScan
         TableScan.new(@table_name, @provider, projection, @filters, @fetch)
       end
 
+      # Returns a copy of this scan with pushed-down `filters` replaced.
       def with_filters(filters : Array(LogicalExpr)) : TableScan
         TableScan.new(@table_name, @provider, @projection, filters, @fetch)
       end
 
+      # Returns a copy of this scan with `fetch` merged via `Math.min` against any existing limit.
       def with_fetch(fetch : Int64?) : TableScan
         merged = if existing = @fetch
                    fetch ? Math.min(existing, fetch) : existing
@@ -117,9 +133,13 @@ module Querious
 
     # Filters rows from `#input` satisfying the boolean `#predicate`.
     class Filter < LogicalPlan
+      # Child plan supplying rows to filter.
       getter input : LogicalPlan
+
+      # Boolean predicate expression evaluated per row.
       getter predicate : LogicalExpr
 
+      # Creates a `Filter` node, validating that `predicate` evaluates to boolean or null.
       def initialize(@input : LogicalPlan, @predicate : LogicalExpr)
         dt = @predicate.data_type(@input.schema)
         unless dt.boolean? || dt.kind.null?
@@ -127,9 +147,11 @@ module Querious
         end
       end
 
+      # :nodoc:
       protected def initialize(@input : LogicalPlan, @predicate : LogicalExpr, *, validated : Bool)
       end
 
+      # Returns a copy of this filter with `new_input`, skipping redundant predicate type validation.
       def with_input_preserving_schema(new_input : LogicalPlan) : Filter
         Filter.new(new_input, @predicate, validated: true)
       end
@@ -158,10 +180,14 @@ module Querious
 
     # Evaluates `#exprs` over `#input` to produce a new output schema.
     class Projection < LogicalPlan
+      # Child plan supplying input rows.
       getter input : LogicalPlan
+
+      # Projected expressions defining the output columns.
       getter exprs : Array(LogicalExpr)
       getter schema : Arrow::Schema
 
+      # Creates a `Projection` node computing `exprs` over `input`.
       def initialize(@input : LogicalPlan, @exprs : Array(LogicalExpr))
         in_schema = @input.schema
         fields = @exprs.map do |expr|
@@ -174,9 +200,11 @@ module Querious
         @schema = Arrow::Schema.new(fields)
       end
 
+      # :nodoc:
       protected def initialize(@input : LogicalPlan, @exprs : Array(LogicalExpr), @schema : Arrow::Schema)
       end
 
+      # Returns a copy of this projection with `new_input`, reusing the already-computed `#schema`.
       def with_input_preserving_schema(new_input : LogicalPlan) : Projection
         Projection.new(new_input, @exprs, @schema)
       end
@@ -201,10 +229,16 @@ module Querious
 
     # Skips `#skip` rows and emits at most `#fetch` rows from `#input`.
     class Limit < LogicalPlan
+      # Child plan supplying rows.
       getter input : LogicalPlan
+
+      # Number of initial rows to skip (`OFFSET`).
       getter skip : Int64
+
+      # Optional maximum number of rows to emit (`LIMIT`).
       getter fetch : Int64?
 
+      # Creates a `Limit` node skipping `skip` rows and taking at most `fetch` rows.
       def initialize(@input : LogicalPlan, @skip : Int64 = 0_i64, @fetch : Int64? = nil)
         raise ArgumentError.new("Limit skip cannot be negative: #{@skip}") if @skip < 0
         if f = @fetch
@@ -240,10 +274,16 @@ module Querious
 
     # Assigns event-time watermarks from `#column` with bounded out-of-orderness.
     class WatermarkAssign < LogicalPlan
+      # Child streaming plan.
       getter input : LogicalPlan
+
+      # Event-time column name (`Timestamp` or `Int64`).
       getter column : String
+
+      # Maximum allowed out-of-order lateness in nanoseconds.
       getter max_out_of_orderness_ns : Int64
 
+      # Creates a `WatermarkAssign` node tracking event-time watermarks on `column`.
       def initialize(
         @input : LogicalPlan,
         @column : String,
@@ -280,8 +320,11 @@ module Querious
     # Leaf relation emitting zero rows (or a single empty row when `produce_one_row?` is true).
     class EmptyRelation < LogicalPlan
       getter schema : Arrow::Schema
+
+      # When `true`, emits one dummy row (e.g., for `SELECT 1 + 2` without a `FROM` clause).
       getter? produce_one_row : Bool
 
+      # Creates an `EmptyRelation` with `schema` and optional single-row mode.
       def initialize(@schema : Arrow::Schema, @produce_one_row : Bool = false)
       end
 
@@ -304,8 +347,10 @@ module Querious
 
     # Deduplicates identical rows (`SELECT DISTINCT ...`).
     class Distinct < LogicalPlan
+      # Child plan whose rows are deduplicated.
       getter input : LogicalPlan
 
+      # Creates a `Distinct` node over `input`.
       def initialize(@input : LogicalPlan)
       end
 
@@ -333,12 +378,20 @@ module Querious
 
     # Relational set operation: `UNION [ALL]`, `INTERSECT [ALL]`, `EXCEPT [ALL]`.
     class SetOp < LogicalPlan
+      # Left-hand input relation.
       getter left : LogicalPlan
+
+      # Right-hand input relation.
       getter right : LogicalPlan
+
+      # Set operator kind (`Union`, `Intersect`, or `Except`).
       getter kind : SqlParser::SetOpKind
+
+      # When `true`, preserves duplicates (`UNION ALL`, `INTERSECT ALL`, `EXCEPT ALL`).
       getter? all : Bool
       getter schema : Arrow::Schema
 
+      # Creates a `SetOp` combining `left` and `right` using `kind` and `all` semantics.
       def initialize(
         @left : LogicalPlan,
         @right : LogicalPlan,
@@ -385,12 +438,20 @@ module Querious
 
     # Cartesian product join (`CROSS JOIN`).
     class CrossJoin < LogicalPlan
+      # Left-hand input relation.
       getter left : LogicalPlan
+
+      # Right-hand input relation.
       getter right : LogicalPlan
+
+      # Suffix appended to right-side column names that collide with left-side columns.
       getter right_suffix : String
       getter schema : Arrow::Schema
+
+      # Disambiguated output column names corresponding to `#right`'s columns.
       getter right_output_names : Array(String)
 
+      # Creates a `CrossJoin` between `left` and `right`.
       def initialize(
         @left : LogicalPlan,
         @right : LogicalPlan,
@@ -412,6 +473,7 @@ module Querious
         @schema = Arrow::Schema.new(fields)
       end
 
+      # :nodoc:
       protected def initialize(
         @left : LogicalPlan,
         @right : LogicalPlan,
@@ -421,6 +483,7 @@ module Querious
       )
       end
 
+      # Returns a copy of this cross join with `new_left` and `new_right`, reusing `#schema`.
       def with_inputs_preserving_schema(new_left : LogicalPlan, new_right : LogicalPlan) : CrossJoin
         CrossJoin.new(new_left, new_right, @right_suffix, @schema, @right_output_names)
       end
@@ -450,11 +513,17 @@ module Querious
 
     # Explodes a `List<T>` column into 0..N rows (`UNNEST(col)`).
     class Unnest < LogicalPlan
+      # Child plan containing the list column.
       getter input : LogicalPlan
+
+      # Name of the `List<T>` input column to unnest.
       getter column_name : String
+
+      # Output column name for the unnested element values.
       getter output_name : String
       getter schema : Arrow::Schema
 
+      # Creates an `Unnest` node exploding `column_name` into element rows named `output_name`.
       def initialize(
         @input : LogicalPlan,
         @column_name : String,
@@ -499,11 +568,19 @@ module Querious
     # Materializes and shares a CTE result across multiple references in a query
     # so multi-referenced CTEs are computed only once.
     class SharedCte < LogicalPlan
+      # Name of the common table expression.
       getter name : String
+
+      # Logical plan computing the CTE relation.
       getter input : LogicalPlan
+
+      # Unique identifier shared across all references to this CTE within a query.
       getter cte_id : UInt64
+
+      # Number of downstream consumers referencing this CTE.
       getter consumer_count : Int32
 
+      # Creates a `SharedCte` plan node wrapping `input` under `name` and `cte_id`.
       def initialize(@name : String, @input : LogicalPlan, @cte_id : UInt64, @consumer_count : Int32 = 2)
       end
 

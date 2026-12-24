@@ -27,12 +27,20 @@ require "./sql_param_cache"
 
 module Querious
   # Translates an optimized `LogicalPlan` into an executable `ExecutionPlan`.
+  #
+  # ```
+  # planner = Querious::PhysicalPlanner.new
+  # phys_plan = planner.create_physical_plan(opt_plan, runtime_env, config)
+  # ```
   class PhysicalPlanner
+    # Selection-vector density threshold below which `FilterExec` compacts batches.
     getter compact_threshold : Float64
 
+    # Creates a `PhysicalPlanner` with the given filter compaction threshold.
     def initialize(@compact_threshold : Float64 = 0.25)
     end
 
+    # Lowers a `LogicalPlan` tree into a physical `ExecutionPlan` tree.
     def create_physical_plan(
       plan : LogicalPlan,
       runtime_env : RuntimeEnv? = nil,
@@ -327,16 +335,34 @@ module Querious
   # batches.each(&.release)
   # ```
   class Session
+    # Runtime environment providing memory pool, disk manager, state store, and parallelism limits.
     getter runtime_env : RuntimeEnv
+
+    # Logical query optimizer applied before physical planning.
     getter optimizer : LogicalOptimizer
+
+    # Physical planner translating logical plans to physical operators.
     getter planner : PhysicalPlanner
+
+    # Physical optimizer applying distribution, coalescing, and CBO rules.
     getter physical_optimizer : PhysicalOptimizer
+
+    # Registry resolving URI schemes (`file://`, `mem://`, `s3://`, etc.) to `ObjectStore`s.
     getter object_stores : IOStore::ObjectStoreRegistry
+
+    # Default catalog name used for unqualified 1-part and 2-part table references.
     getter default_catalog_name : String
+
+    # Default schema name used for unqualified 1-part table references.
     getter default_schema_name : String
 
+    # Handler signature for custom `CREATE EXTERNAL TABLE ... STORED AS <format>` loaders.
     alias ExternalFormatHandler = Proc(Session, String, String, Arrow::Schema?, Hash(String, String), TableProvider)
+
+    # Handler signature for custom `COPY (...) TO '<uri>' (FORMAT <format>)` writers.
     alias CopyWriterHandler = Proc(Session, LogicalPlan, String, Hash(String, String), Int64)
+
+    # Resolver callback for unmatched dotted compound identifiers (e.g. OpenTelemetry attributes).
     alias CompoundIdentResolver = Proc(Array(String), Arrow::Schema, LogicalExpr?)
 
     # Optional hook invoked by the SQL planner when a compound identifier (`a.b` / `a.b.c`)
@@ -412,6 +438,8 @@ module Querious
       @external_formats["JSONL"] = ndjson_handler
     end
 
+    # Registers the built-in virtual `information_schema` schema on `#default_catalog`
+    # if it is not already registered.
     def ensure_information_schema! : Nil
       cat = default_catalog
       unless cat.schema?("information_schema")
@@ -447,14 +475,18 @@ module Querious
       end
     end
 
+    # Returns the cumulative number of tier-2 parameterized SQL plan cache hits.
     def param_plan_cache_hits : Int64
       @param_plan_cache_hits.get
     end
 
+    # Returns the number of templates currently held in the tier-2 parameterized SQL plan cache.
     def param_plan_cache_size : Int32
       @sql_plan_cache_mutex.read { @param_plan_cache.size }
     end
 
+    # Replaces the active `SessionConfig`, invalidating cached SQL plans and
+    # ensuring `information_schema` is registered when enabled.
     def config=(value : SessionConfig) : SessionConfig
       @mutex.write { @config = value }
       clear_sql_plan_cache
@@ -462,10 +494,12 @@ module Querious
       value
     end
 
+    # Returns the `CatalogProvider` registered under `#default_catalog_name`.
     def default_catalog : CatalogProvider
       @mutex.read { @catalogs[@default_catalog_name] }
     end
 
+    # Lists all registered catalog names.
     def catalog_names : Array(String)
       @mutex.read { @catalogs.keys }
     end
@@ -515,6 +549,7 @@ module Querious
       removed
     end
 
+    # Returns `true` if `ref` resolves to a registered `TableProvider`.
     def table_exists?(ref : TableReference) : Bool
       cat_name = ref.catalog || @default_catalog_name
       sch_name = ref.schema || @default_schema_name
@@ -523,6 +558,7 @@ module Querious
       !sch.table?(ref.table).nil?
     end
 
+    # Resolves `ref` to its registered `TableProvider`, raising `SchemaError` if missing.
     def resolve_table(ref : TableReference) : TableProvider
       cat_name = ref.catalog || @default_catalog_name
       sch_name = ref.schema || @default_schema_name
@@ -621,6 +657,7 @@ module Querious
       rows
     end
 
+    # Streams `plan` results to a QIPC binary file at `uri` and returns the number of rows written.
     def write_ipc(plan : LogicalPlan | LogicalPlanBuilder, uri : String) : Int64
       store, path = @object_stores.resolve(uri)
       rows = 0_i64
@@ -630,6 +667,7 @@ module Querious
       rows
     end
 
+    # Streams `plan` results to an NDJSON (JSON Lines) file at `uri` and returns the row count written.
     def write_ndjson(plan : LogicalPlan | LogicalPlanBuilder, uri : String) : Int64
       store, path = @object_stores.resolve(uri)
       rows = 0_i64
@@ -690,6 +728,14 @@ module Querious
     end
 
     # Registers a block-backed vectorized scalar UDF with return type `returns`.
+    #
+    # ```
+    # session.register_udf("inc", Arrow::DataType.int64) do |args, pool|
+    #   src = args[0].as(Arrow::Int64Array)
+    #   vals = Array(Int64?).new(src.length) { |i| src.null?(i) ? nil : src.raw_value(i) + 1 }
+    #   Arrow::Int64Array.from_nullable(vals, pool: pool)
+    # end
+    # ```
     def register_udf(
       name : String,
       returns : Arrow::DataType,
@@ -702,10 +748,12 @@ module Querious
       udf
     end
 
+    # Looks up a registered `ScalarUDF` by case-insensitive `name`, or returns `nil`.
     def udf?(name : String) : ScalarUDF?
       @mutex.read { @udfs[name.downcase]? }
     end
 
+    # Returns the sorted list of registered scalar UDF names.
     def udf_names : Array(String)
       @mutex.read { @udfs.keys.sort }
     end
@@ -716,6 +764,7 @@ module Querious
       clear_sql_plan_cache
     end
 
+    # Registers a block-backed `AggregateUDF` returning `returns` using `factory` to build accumulators.
     def register_udaf(
       name : String,
       returns : Arrow::DataType,
@@ -726,10 +775,12 @@ module Querious
       udaf
     end
 
+    # Looks up a registered `AggregateUDF` by case-insensitive `name`, or returns `nil`.
     def udaf?(name : String) : AggregateUDF?
       @mutex.read { @udafs[name.downcase]? }
     end
 
+    # Returns the sorted list of registered aggregate UDF names.
     def udaf_names : Array(String)
       @mutex.read { @udafs.keys.sort }
     end
@@ -740,6 +791,7 @@ module Querious
       clear_sql_plan_cache
     end
 
+    # Registers a block-backed `WindowUDF` returning `returns` with partition `evaluator`.
     def register_udwf(
       name : String,
       returns : Arrow::DataType,
@@ -750,10 +802,12 @@ module Querious
       udwf
     end
 
+    # Looks up a registered `WindowUDF` by case-insensitive `name`, or returns `nil`.
     def udwf?(name : String) : WindowUDF?
       @mutex.read { @udwfs[name.downcase]? }
     end
 
+    # Returns the sorted list of registered window UDF names.
     def udwf_names : Array(String)
       @mutex.read { @udwfs.keys.sort }
     end
@@ -764,6 +818,7 @@ module Querious
       clear_sql_plan_cache
     end
 
+    # Registers a block-backed `TableFunction` under `name`.
     def register_udtf(
       name : String,
       &block : Array(ScalarValue), Arrow::MemoryPool -> TableProvider
@@ -773,10 +828,12 @@ module Querious
       udtf
     end
 
+    # Looks up a registered `TableFunction` by case-insensitive `name`, or returns `nil`.
     def udtf?(name : String) : TableFunction?
       @mutex.read { @udtfs[name.downcase]? }
     end
 
+    # Returns the sorted list of registered table function names.
     def udtf_names : Array(String)
       @mutex.read { @udtfs.keys.sort }
     end
@@ -794,6 +851,12 @@ module Querious
     end
 
     # Parses and plans a SQL query string into a `LogicalPlanBuilder`.
+    #
+    # ```
+    # plan = session.sql("SELECT region, COUNT(*) AS cnt FROM sales GROUP BY region")
+    # batches = session.collect(plan)
+    # batches.each(&.release)
+    # ```
     def sql(query : String, dialect : SqlParser::SqlDialect = self.dialect) : LogicalPlanBuilder
       stmt = SqlParser::Parser.parse(query, dialect)
       plan = SQL::SqlToRel.new(self).plan_statement(stmt)
@@ -882,6 +945,7 @@ module Querious
       execute_optimized_stream(opt_plan, cancellation)
     end
 
+    # Builds, optimizes, and lowers `builder` into a physical `ExecutionPlan`.
     def create_physical_plan(builder : LogicalPlanBuilder) : ExecutionPlan
       create_physical_plan(builder.build)
     end
@@ -928,6 +992,13 @@ module Querious
     end
 
     # Optimizes and executes `plan`, returning a pull-based `RecordBatchStream`.
+    #
+    # ```
+    # stream = session.execute_stream(session.sql("SELECT id FROM events"))
+    # stream.each_batch do |batch|
+    #   batch.release
+    # end
+    # ```
     def execute_stream(
       plan : LogicalPlan,
       cancellation : CancellationToken = CancellationToken.new,
@@ -966,6 +1037,7 @@ module Querious
       end
     end
 
+    # Builds, optimizes, and executes `builder`, returning a pull-based `RecordBatchStream`.
     def execute_stream(
       builder : LogicalPlanBuilder,
       cancellation : CancellationToken = CancellationToken.new,

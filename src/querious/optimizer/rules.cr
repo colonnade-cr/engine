@@ -1,7 +1,9 @@
 require "./optimizer"
 
 module Querious
+  # Built-in logical query optimization rules used by `LogicalOptimizer.default`.
   module OptimizerRules
+    # :nodoc:
     protected def self.rewrite_children(node : LogicalPlan, &) : LogicalPlan
       case node
       when Plan::TableScan, Plan::EmptyRelation, Plan::Values
@@ -100,6 +102,10 @@ module Querious
     # 1. Constant folding & boolean simplification + empty-relation pruning.
     struct ConstantFolding
       include OptimizerRule
+
+      # Creates a `ConstantFolding` rule instance.
+      def initialize
+      end
 
       def name : String
         "constant_folding"
@@ -348,6 +354,10 @@ module Querious
     # advance watermarks accurately.
     struct FilterPushdown
       include OptimizerRule
+
+      # Creates a `FilterPushdown` rule instance.
+      def initialize
+      end
 
       def name : String
         "filter_pushdown"
@@ -758,6 +768,10 @@ module Querious
     struct ProjectionPushdown
       include OptimizerRule
 
+      # Creates a `ProjectionPushdown` rule instance.
+      def initialize
+      end
+
       # Lightweight column name set: avoids Hash/SipHash allocations for typical
       # queries with <= 16 columns, promoting transparently to Set(String) above 16.
       private struct ColSet
@@ -1069,6 +1083,10 @@ module Querious
     struct LimitPushdown
       include OptimizerRule
 
+      # Creates a `LimitPushdown` rule instance.
+      def initialize
+      end
+
       def name : String
         "limit_pushdown"
       end
@@ -1133,6 +1151,10 @@ module Querious
     #    identities, comparison negation pushdown, and numeric range canonicalization.
     struct SimplifyExpressions
       include OptimizerRule
+
+      # Creates a `SimplifyExpressions` rule instance.
+      def initialize
+      end
 
       def name : String
         "simplify_expressions"
@@ -1354,6 +1376,10 @@ module Querious
     struct CommonSubexprEliminate
       include OptimizerRule
 
+      # Creates a `CommonSubexprEliminate` rule instance.
+      def initialize
+      end
+
       def name : String
         "common_subexpr_eliminate"
       end
@@ -1500,6 +1526,10 @@ module Querious
     struct EliminateCrossJoin
       include OptimizerRule
 
+      # Creates an `EliminateCrossJoin` rule instance.
+      def initialize
+      end
+
       def name : String
         "eliminate_cross_join"
       end
@@ -1559,6 +1589,10 @@ module Querious
     #    when an enclosing `Filter` rejects NULLs from the nullable side(s).
     struct EliminateOuterJoin
       include OptimizerRule
+
+      # Creates an `EliminateOuterJoin` rule instance.
+      def initialize
+      end
 
       def name : String
         "eliminate_outer_join"
@@ -1667,6 +1701,10 @@ module Querious
     struct EliminateDuplicatedExpr
       include OptimizerRule
 
+      # Creates an `EliminateDuplicatedExpr` rule instance.
+      def initialize
+      end
+
       def name : String
         "eliminate_duplicated_expr"
       end
@@ -1714,6 +1752,10 @@ module Querious
     #     losslessly, enabling index/predicate pushdown and avoiding per-row casts.
     struct UnwrapCastInComparison
       include OptimizerRule
+
+      # Creates an `UnwrapCastInComparison` rule instance.
+      def initialize
+      end
 
       def name : String
         "unwrap_cast_in_comparison"

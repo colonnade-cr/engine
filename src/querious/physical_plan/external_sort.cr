@@ -13,13 +13,40 @@ module Querious
     # At `EndOfStream`, performs a k-way merge across all spilled sorted runs
     # plus any final in-memory run, emitting dense batches of `output_batch_size`
     # rows and cleaning up all spill files on completion or early close.
+    #
+    # ```
+    # disk = Querious::DiskManager.new
+    # key = Querious::PhysicalColumn.new("ts", 0, Arrow::DataType.int64, false)
+    # sort_expr = Querious::Physical::PhysicalSortExpr.new(key, asc: true)
+    # plan = Querious::Physical::ExternalSortExec.new(
+    #   input_plan,
+    #   [sort_expr],
+    #   disk,
+    #   memory_budget_bytes: 32_i64 * 1024 * 1024,
+    # )
+    # stream = plan.execute(0, Querious::TaskContext.new)
+    # ```
     class ExternalSortExec < ExecutionPlan
+      # Upstream physical plan providing the bounded input stream to sort.
       getter input : ExecutionPlan
+
+      # Ordered list of sort key expressions, directions, and null placements.
       getter exprs : Array(PhysicalSortExpr)
+
+      # Disk manager responsible for writing, reading, and deleting spill files.
       getter disk_manager : DiskManager
+
+      # Maximum estimated buffered byte size in memory before spilling a sorted run.
       getter memory_budget_bytes : Int64
+
+      # Target maximum number of rows per output `Arrow::RecordBatch`.
       getter output_batch_size : Int32
 
+      # Creates a spillable external merge sort operator over `input`.
+      #
+      # Buffered runs are sorted and spilled through `disk_manager` whenever
+      # their estimated size reaches `memory_budget_bytes`. During k-way merge,
+      # output batches contain up to `output_batch_size` rows.
       def initialize(
         @input : ExecutionPlan,
         @exprs : Array(PhysicalSortExpr),
@@ -29,30 +56,46 @@ module Querious
       )
       end
 
+      # Returns the output schema, which matches the upstream `input` schema.
       def schema : Arrow::Schema
         @input.schema
       end
 
+      # Returns the stream boundedness inherited from `input`.
       def boundedness : Boundedness
         @input.boundedness
       end
 
+      # Requires a single input partition so rows can be globally ordered.
       def required_input_distribution : Array(Distribution)
         [Distribution::SinglePartition.new] of Distribution
       end
 
+      # Returns the guaranteed output sort ordering (`exprs`).
       def output_ordering : Array(PhysicalSortExpr)?
         @exprs
       end
 
+      # Returns the single-element child array containing `input`.
       def children : Array(ExecutionPlan)
         [@input] of ExecutionPlan
       end
 
+      # Rebuilds this operator with a replacement input plan while preserving
+      # sort expressions, disk manager, memory budget, and batch size.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         ExternalSortExec.new(children[0], @exprs, @disk_manager, @memory_budget_bytes, @output_batch_size)
       end
 
+      # Executes the external merge sort for `partition` using `context`.
+      #
+      # Raises `UnsupportedError` if `input` is unbounded.
+      #
+      # ```
+      # stream = sort_exec.execute(0, context)
+      # batches = stream.collect_batches
+      # batches.each(&.release)
+      # ```
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         if @input.boundedness.unbounded?
           raise UnsupportedError.new("ExternalSortExec cannot run over an unbounded stream")
@@ -68,6 +111,7 @@ module Querious
         )
       end
 
+      # Writes a human-readable plan description to `io` at the given `indent` depth.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "ExternalSortExec: #{@exprs.map(&.to_s).join(", ")} budget=#{@memory_budget_bytes}B")
         @input.describe(io, indent + 1)

@@ -2,22 +2,43 @@ require "querious-common"
 
 module Querious
   # User-Defined Aggregate Function (UDAF) contract.
+  #
+  # Implement this module (or wrap a factory block with `BlockAggregateUDF`) to
+  # register custom vectorized aggregate functions with the query engine.
+  #
+  # ```
+  # udaf = Querious::BlockAggregateUDF.new(
+  #   "custom_count",
+  #   Arrow::DataType.int64,
+  #   nullable: false,
+  #   supports_partial: true,
+  # ) { |_arg_types, pool| Querious::CountGroupsAccumulator.new(false, pool) }
+  # ```
   module AggregateUDF
+    # Returns the SQL function name used to invoke this aggregate UDF.
     abstract def name : String
+
+    # Infers the output Arrow `DataType` given the input `arg_types`.
     abstract def return_type(arg_types : Array(Arrow::DataType)) : Arrow::DataType
 
+    # Returns whether the aggregate result can contain nulls given argument nullabilities.
     def nullable?(arg_nullables : Array(Bool)) : Bool
       true
     end
 
+    # Returns `true` if the accumulator supports two-phase Partial -> Final merging
+    # via `GroupsAccumulator#state` and `GroupsAccumulator#merge_batch`.
     def supports_partial_merge? : Bool
       false
     end
 
+    # Returns the Arrow `DataType`s of the intermediate state columns emitted by
+    # `GroupsAccumulator#state` during partial aggregation.
     def state_types(arg_types : Array(Arrow::DataType)) : Array(Arrow::DataType)
       [return_type(arg_types)]
     end
 
+    # Instantiates a fresh `GroupsAccumulator` for evaluating this aggregate UDF.
     abstract def create_accumulator(
       arg_types : Array(Arrow::DataType),
       pool : Arrow::MemoryPool,
@@ -25,15 +46,26 @@ module Querious
   end
 
   # Ergonomic factory-block wrapper for creating custom `AggregateUDF`s.
+  #
+  # ```
+  # udaf = Querious::BlockAggregateUDF.new(
+  #   "sum_i64",
+  #   Arrow::DataType.int64,
+  #   supports_partial: true,
+  # ) { |_types, pool| Querious::SumGroupsAccumulator(Int64, Int64).new(pool) }
+  # ```
   class BlockAggregateUDF
     include AggregateUDF
 
+    # Name of this aggregate function.
     getter name : String
     @return_type : Arrow::DataType
     @nullable : Bool
     @supports_partial : Bool
     @factory : Proc(Array(Arrow::DataType), Arrow::MemoryPool, GroupsAccumulator)
 
+    # Creates a block-backed aggregate UDF returning `return_type` and delegating
+    # accumulator creation to `&factory`.
     def initialize(
       @name : String,
       @return_type : Arrow::DataType,
@@ -44,18 +76,22 @@ module Querious
       @factory = factory
     end
 
+    # Returns the fixed output `Arrow::DataType` configured on initialization.
     def return_type(arg_types : Array(Arrow::DataType)) : Arrow::DataType
       @return_type
     end
 
+    # Returns the configured nullability flag.
     def nullable?(arg_nullables : Array(Bool)) : Bool
       @nullable
     end
 
+    # Returns whether this UDF supports two-phase partial merging.
     def supports_partial_merge? : Bool
       @supports_partial
     end
 
+    # Invokes the factory block to construct a new `GroupsAccumulator`.
     def create_accumulator(
       arg_types : Array(Arrow::DataType),
       pool : Arrow::MemoryPool,
@@ -70,9 +106,11 @@ module Querious
     @pool : Arrow::MemoryPool
     @vals = [] of Bool?
 
+    # Creates a boolean extremum accumulator for the given `mode`.
     def initialize(@mode : ExtremumGroupsAccumulator::Mode, @pool : Arrow::MemoryPool = Arrow::MemoryPool.default)
     end
 
+    # Returns `Arrow::DataType.boolean`.
     def output_type : Arrow::DataType
       Arrow::DataType.boolean
     end
@@ -146,6 +184,7 @@ module Querious
     @pool : Arrow::MemoryPool
     @vals = [] of Int128?
 
+    # Creates a decimal extremum accumulator preserving `data_type` precision and scale.
     def initialize(
       @mode : ExtremumGroupsAccumulator::Mode,
       @data_type : Arrow::DataType,
@@ -153,6 +192,7 @@ module Querious
     )
     end
 
+    # Returns the `Decimal128` output `Arrow::DataType`.
     def output_type : Arrow::DataType
       @data_type
     end
@@ -237,9 +277,11 @@ module Querious
     @pool : Arrow::MemoryPool
     @vals = [] of Bytes?
 
+    # Creates a binary extremum accumulator comparing byte slices lexicographically.
     def initialize(@mode : ExtremumGroupsAccumulator::Mode, @pool : Arrow::MemoryPool = Arrow::MemoryPool.default)
     end
 
+    # Returns `Arrow::DataType.binary_view`.
     def output_type : Arrow::DataType
       Arrow::DataType.binary_view
     end
@@ -335,10 +377,13 @@ module Querious
     @sums = [] of Int128
     @seen = [] of Bool
 
+    # Creates a decimal sum accumulator widening precision to 38 while preserving
+    # `src_type`'s decimal scale.
     def initialize(src_type : Arrow::DataType, @pool : Arrow::MemoryPool = Arrow::MemoryPool.default)
       @data_type = Arrow::DataType.decimal128(38, src_type.decimal_scale)
     end
 
+    # Returns the widened `Decimal128(38, scale)` output type.
     def output_type : Arrow::DataType
       @data_type
     end
@@ -415,9 +460,12 @@ module Querious
     @pool : Arrow::MemoryPool
     @vals = [] of Bool?
 
+    # Creates a logical boolean accumulator. Pass `is_and: true` for `BOOL_AND`
+    # or `is_and: false` for `BOOL_OR`.
     def initialize(@is_and : Bool, @pool : Arrow::MemoryPool = Arrow::MemoryPool.default)
     end
 
+    # Returns `Arrow::DataType.boolean`.
     def output_type : Arrow::DataType
       Arrow::DataType.boolean
     end
@@ -482,7 +530,19 @@ module Querious
   end
 
   # `BIT_AND`, `BIT_OR`, `BIT_XOR` accumulator for integer columns (mergeable).
+  #
+  # ```
+  # acc = Querious::BitwiseGroupsAccumulator(Int32).new(
+  #   Querious::BitwiseGroupsAccumulator::Mode::Or,
+  # )
+  # vals = Arrow::Int32Array.from_values([0b0101, 0b0011])
+  # gids = [0_i32, 0_i32]
+  # acc.update_batch(vals, gids.to_unsafe, 2, 1)
+  # res = acc.evaluate(1, Arrow::MemoryPool.default).as(Arrow::Int32Array)
+  # res[0] # => 0b0111
+  # ```
   class BitwiseGroupsAccumulator(T) < GroupsAccumulator
+    # Bitwise aggregation operator applied across non-null integers in each group.
     enum Mode : UInt8
       And
       Or
@@ -496,6 +556,7 @@ module Querious
     @seen : Arrow::AlignedBuffer? = nil
     @cap : Int32 = 0
 
+    # Creates a bitwise accumulator for integer element type `T` and `mode`.
     def initialize(
       @mode : Mode,
       @data_type : Arrow::DataType = Arrow::PrimitiveArray(T).default_data_type,
@@ -503,6 +564,7 @@ module Querious
     )
     end
 
+    # Returns the integer `Arrow::DataType` of accumulated bitwise results.
     def output_type : Arrow::DataType
       @data_type
     end
@@ -599,7 +661,20 @@ module Querious
 
   # Parallel online Pébay `CORR(y, x)`, `COVAR_POP(y, x)`, `COVAR_SAMP(y, x)` accumulator.
   # Mergeable via 6 state columns: `[count, mean_x, mean_y, c_xy, m2_x, m2_y]`.
+  #
+  # ```
+  # acc = Querious::CovarCorrGroupsAccumulator.new(
+  #   Querious::CovarCorrGroupsAccumulator::Mode::Corr,
+  # )
+  # y = Arrow::Float64Array.from_values([2.0, 4.0, 6.0])
+  # x = Arrow::Float64Array.from_values([1.0, 2.0, 3.0])
+  # gids = [0_i32, 0_i32, 0_i32]
+  # acc.update_batch_pair(y, x, gids.to_unsafe, 3, 1)
+  # res = acc.evaluate(1, Arrow::MemoryPool.default).as(Arrow::Float64Array)
+  # res[0] # => 1.0
+  # ```
   class CovarCorrGroupsAccumulator < GroupsAccumulator
+    # Two-variable statistical measure computed by this accumulator.
     enum Mode : UInt8
       Corr
       CovarPop
@@ -615,9 +690,11 @@ module Querious
     @m2_x = [] of Float64
     @m2_y = [] of Float64
 
+    # Creates a correlation or covariance accumulator for the specified `mode`.
     def initialize(@mode : Mode, @pool : Arrow::MemoryPool = Arrow::MemoryPool.default)
     end
 
+    # Returns `Arrow::DataType.float64`.
     def output_type : Arrow::DataType
       Arrow::DataType.float64
     end
@@ -659,6 +736,8 @@ module Querious
       end
     end
 
+    # Accumulates selected `(y_col[row_indices[k]], x_col[row_indices[k]])` pairs
+    # into `group_ids[k]` for `k` in `0...count`, skipping nulls and NaNs.
     def update_batch_pair_indexed(
       y_col : Arrow::ColumnArray,
       x_col : Arrow::ColumnArray,
@@ -830,9 +909,11 @@ module Querious
     @pool : Arrow::MemoryPool
     @groups = [] of Array(Float64)
 
+    # Creates an exact discrete percentile accumulator for `quantile` in `0.0..1.0`.
     def initialize(@quantile : Float64 = 0.5, @pool : Arrow::MemoryPool = Arrow::MemoryPool.default)
     end
 
+    # Returns `Arrow::DataType.float64`.
     def output_type : Arrow::DataType
       Arrow::DataType.float64
     end
@@ -960,6 +1041,8 @@ module Querious
     @uint_sets = [] of Set(UInt64)
     @flt_sets = [] of Set(Float64)
 
+    # Creates a distinct numeric sum (`is_avg: false`) or average (`is_avg: true`)
+    # accumulator emitting values of `out_type`.
     def initialize(
       @is_avg : Bool,
       @out_type : Arrow::DataType,
@@ -967,6 +1050,7 @@ module Querious
     )
     end
 
+    # Returns the output `Arrow::DataType` (`Int64`, `UInt64`, or `Float64`).
     def output_type : Arrow::DataType
       @out_type
     end

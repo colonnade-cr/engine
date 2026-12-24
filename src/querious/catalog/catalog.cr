@@ -75,12 +75,19 @@ module Querious
   end
 
   # Thread-safe in-memory `CatalogProvider` initialized with a single default schema.
+  #
+  # ```
+  # catalog = Querious::MemoryCatalogProvider.new(default_schema: "analytics")
+  # catalog.schema_names # => ["analytics"]
+  # ```
   class MemoryCatalogProvider
     include CatalogProvider
 
     @mutex = Sync::RWLock.new
     @schemas = {} of String => SchemaProvider
 
+    # Creates an in-memory catalog containing an empty `MemorySchemaProvider`
+    # registered under `default_schema`.
     def initialize(default_schema : String = "public")
       @schemas[default_schema] = MemorySchemaProvider.new
     end

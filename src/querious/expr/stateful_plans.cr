@@ -7,12 +7,24 @@ module Querious
   #   `right[right_time_col] + lower_ns <= left[left_time_col] <= right[right_time_col] + upper_ns`
   #
   # Drives safe watermark-based state expiration on both sides of the join.
+  #
+  # ```
+  # bound = Querious::IntervalBound.between("order_ts", "pay_ts", -5.minutes, 5.minutes)
+  # ```
   struct IntervalBound
+    # Event-time column name on the left join input.
     getter left_time_col : String
+
+    # Event-time column name on the right join input.
     getter right_time_col : String
+
+    # Inclusive lower offset in nanoseconds (`left_ts >= right_ts + lower_ns`).
     getter lower_ns : Int64
+
+    # Inclusive upper offset in nanoseconds (`left_ts <= right_ts + upper_ns`).
     getter upper_ns : Int64
 
+    # Creates an `IntervalBound` with nanosecond offsets `[lower_ns, upper_ns]`.
     def initialize(
       @left_time_col : String,
       @right_time_col : String,
@@ -22,6 +34,7 @@ module Querious
       raise ArgumentError.new("IntervalBound lower_ns (#{@lower_ns}) must be <= upper_ns (#{@upper_ns})") if @lower_ns > @upper_ns
     end
 
+    # Creates an `IntervalBound` from `Time::Span` `lower` and `upper` offsets.
     def self.between(
       left_time_col : String,
       right_time_col : String,
@@ -31,6 +44,7 @@ module Querious
       new(left_time_col, right_time_col, lower.total_nanoseconds.to_i64, upper.total_nanoseconds.to_i64)
     end
 
+    # Formats a human-readable description of the interval bound to `io`.
     def to_s(io : IO) : Nil
       io << "INTERVAL(" << @left_time_col << " - " << @right_time_col << " IN [" << @lower_ns << "ns, " << @upper_ns << "ns])"
     end
@@ -39,13 +53,23 @@ module Querious
   module Plan
     # Bounded, event-time windowed, or incremental changelog grouped aggregation.
     class Aggregate < LogicalPlan
+      # Child plan supplying rows to aggregate.
       getter input : LogicalPlan
+
+      # Grouping key expressions (`GROUP BY`).
       getter group_exprs : Array(LogicalExpr)
+
+      # Aggregate expressions (each an `AggregateExpr`, optionally wrapped in `AliasExpr`).
       getter aggr_exprs : Array(LogicalExpr)
+
+      # Optional streaming event-time window (`TumbleWindow` or `HopWindow`).
       getter window : WindowSpec?
+
+      # Streaming emission policy (`Final`, `OnWatermark`, or `Changes`).
       getter emit_mode : EmitMode
       getter schema : Arrow::Schema
 
+      # Creates an `Aggregate` plan node over `input` with `group_exprs` and `aggr_exprs`.
       def initialize(
         @input : LogicalPlan,
         @group_exprs : Array(LogicalExpr),
@@ -81,6 +105,7 @@ module Querious
         @schema = Arrow::Schema.new(fields)
       end
 
+      # :nodoc:
       protected def initialize(
         @input : LogicalPlan,
         @group_exprs : Array(LogicalExpr),
@@ -91,6 +116,7 @@ module Querious
       )
       end
 
+      # Returns a copy of this aggregate with `new_input`, reusing the already-computed `#schema`.
       def with_input_preserving_schema(new_input : LogicalPlan) : Aggregate
         Aggregate.new(new_input, @group_exprs, @aggr_exprs, @window, @emit_mode, @schema)
       end
@@ -122,17 +148,32 @@ module Querious
 
     # Equi-join or non-equi join (bounded, stream-dimension lookup, or stream-stream interval join).
     class Join < LogicalPlan
+      # Left-hand input relation.
       getter left : LogicalPlan
+
+      # Right-hand input relation.
       getter right : LogicalPlan
+
+      # Equi-join key pairs `{left_column, right_column}`.
       getter on : Array({String, String})
+
+      # Join semantics (`Inner`, `Left`, `Right`, `Full`, `LeftSemi`, `LeftAnti`).
       getter join_type : JoinType
+
+      # Optional streaming event-time interval constraint for `SymmetricHashJoinExec`.
       getter interval : IntervalBound?
+
+      # Suffix appended to right-side column names that collide with left-side columns.
       getter right_suffix : String
+
+      # Optional non-equi residual join predicate evaluated against combined rows.
       getter filter : LogicalExpr?
       getter schema : Arrow::Schema
-      # Maps each right output column index to its source column index in `right.schema`.
+
+      # Maps each right output column index to its disambiguated output name.
       getter right_output_names : Array(String)
 
+      # Creates a `Join` plan node combining `left` and `right` on `on` and/or `filter`.
       def initialize(
         @left : LogicalPlan,
         @right : LogicalPlan,
@@ -194,6 +235,7 @@ module Querious
         @schema = Arrow::Schema.new(fields)
       end
 
+      # :nodoc:
       protected def initialize(
         @left : LogicalPlan,
         @right : LogicalPlan,
@@ -207,6 +249,7 @@ module Querious
       )
       end
 
+      # Returns a copy of this join with `new_left` and `new_right`, reusing `#schema`.
       def with_inputs_preserving_schema(new_left : LogicalPlan, new_right : LogicalPlan) : Join
         Join.new(new_left, new_right, @on, @join_type, @interval, @right_suffix, @schema, @right_output_names, @filter)
       end

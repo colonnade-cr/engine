@@ -3,14 +3,22 @@ require "../physical_plan/sources"
 
 module Querious
   # Bounded in-memory `TableProvider` backed by a list of `RecordBatch`es.
+  #
+  # ```
+  # table = Querious::MemoryTable.new(schema, [batch])
+  # session.register_table("orders", table)
+  # ```
   class MemoryTable
     include TableProvider
 
     getter schema : Arrow::Schema
+
+    # Backing Arrow record batches stored in memory.
     getter batches : Array(Arrow::RecordBatch)
 
     @cached_stats : TableStatistics? = nil
 
+    # Creates an in-memory table with `schema`, initial `batches`, and optional precomputed `stats`.
     def initialize(
       @schema : Arrow::Schema,
       @batches : Array(Arrow::RecordBatch),
@@ -27,6 +35,7 @@ module Querious
       @cached_stats ||= compute_statistics
     end
 
+    # Builds a `Physical::MemorySourceExec` scanning the in-memory batches.
     def scan(
       projection : Array(Int32)?,
       filters : Array(LogicalExpr),
@@ -35,6 +44,7 @@ module Querious
       Physical::MemorySourceExec.new(@schema, @batches.dup, projection, fetch, table_statistics: statistics)
     end
 
+    # Appends `new_batches` to this table (aligning schemas as needed) and returns inserted row count.
     def insert_batches(
       new_batches : Array(Arrow::RecordBatch),
       pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -54,6 +64,7 @@ module Querious
       inserted
     end
 
+    # Releases all retained `RecordBatch`es and clears the table.
     def release : Nil
       @batches.each(&.release)
       @batches.clear
@@ -171,12 +182,20 @@ module Querious
   end
 
   # Unbounded streaming `TableProvider` backed by a live `Channel(StreamMessage)`.
+  #
+  # ```
+  # ch = Channel(Querious::StreamMessage).new(16)
+  # session.register_table("events", Querious::ChannelTable.new(schema, ch))
+  # ```
   class ChannelTable
     include TableProvider
 
     getter schema : Arrow::Schema
+
+    # Channel supplying live `StreamMessage` items to physical stream scans.
     getter channel : Channel(StreamMessage)
 
+    # Creates an unbounded channel-backed table for `schema` and `channel`.
     def initialize(@schema : Arrow::Schema, @channel : Channel(StreamMessage))
     end
 
@@ -184,6 +203,7 @@ module Querious
       Boundedness::Unbounded
     end
 
+    # Builds a `Physical::ChannelSourceExec` consuming from `channel`.
     def scan(
       projection : Array(Int32)?,
       filters : Array(LogicalExpr),

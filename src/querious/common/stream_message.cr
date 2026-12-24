@@ -3,6 +3,7 @@ require "querious-common"
 
 module Querious
   {% unless @type.has_constant?("ExecutionError") %}
+    # Raised when a runtime failure occurs while executing a physical query plan.
     class ExecutionError < Error
     end
   {% end %}
@@ -16,31 +17,46 @@ module Querious
   # Event-time progress marker (nanoseconds since epoch).
   # Promises that no future `RecordBatch` on this stream will contain an
   # event-time strictly less than `timestamp` (subject to operator lateness policy).
+  #
+  # ```
+  # wm = Querious::Watermark.new(1_700_000_000_000_000_000_i64)
+  # wm > Querious::Watermark::MIN # => true
+  # ```
   struct Watermark
+    # Minimum possible watermark (`Int64::MIN`).
     MIN = new(Int64::MIN)
+
+    # Maximum sentinel watermark (`Int64::MAX`), indicating event-time completion.
     MAX = new(Int64::MAX)
 
+    # Event-time watermark timestamp in nanoseconds since the Unix epoch.
     getter timestamp : Int64
 
+    # Creates a `Watermark` at `timestamp` nanoseconds since epoch.
     def initialize(@timestamp : Int64)
     end
 
+    # Returns `true` if this watermark equals `Watermark::MAX`.
     def max? : Bool
       @timestamp == Int64::MAX
     end
 
+    # Compares this watermark's timestamp with `other`.
     def <=>(other : Watermark) : Int32
       @timestamp <=> other.timestamp
     end
 
+    # Returns `true` if this watermark is strictly later than `other`.
     def >(other : Watermark) : Bool
       @timestamp > other.timestamp
     end
 
+    # Returns `true` if this watermark is at or after `other`.
     def >=(other : Watermark) : Bool
       @timestamp >= other.timestamp
     end
 
+    # Formats a readable representation of the watermark to `io`.
     def to_s(io : IO) : Nil
       if max?
         io << "Watermark(MAX)"
@@ -52,12 +68,20 @@ module Querious
 
   # Chandy-Lamport style barrier flowing through streaming operator DAGs
   # to align consistent state snapshots across partitions.
+  #
+  # ```
+  # barrier = Querious::CheckpointBarrier.new(42_u64)
+  # barrier.epoch # => 42_u64
+  # ```
   struct CheckpointBarrier
+    # Monotonically increasing checkpoint epoch identifier.
     getter epoch : UInt64
 
+    # Creates a `CheckpointBarrier` for checkpoint `epoch`.
     def initialize(@epoch : UInt64)
     end
 
+    # Formats a readable representation of the barrier to `io`.
     def to_s(io : IO) : Nil
       io << "CheckpointBarrier(" << @epoch << ')'
     end
@@ -65,6 +89,11 @@ module Querious
 
   # Terminal sentinel indicating a stream has cleanly finished.
   struct EndOfStream
+    # Creates an `EndOfStream` sentinel message.
+    def initialize
+    end
+
+    # Writes `"EndOfStream"` to `io`.
     def to_s(io : IO) : Nil
       io << "EndOfStream"
     end
@@ -73,8 +102,10 @@ module Querious
   # Wraps an exception raised inside a background producer fiber so it propagates
   # cleanly to downstream stream consumers.
   struct StreamError
+    # The underlying exception raised by the upstream producer.
     getter exception : Exception
 
+    # Wraps `exception` in a `StreamError` message.
     def initialize(@exception : Exception)
     end
   end

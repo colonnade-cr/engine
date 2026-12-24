@@ -4,10 +4,20 @@ require "../physical_plan/sort"
 
 module Querious
   # User-Defined Window Function (UDWF) contract.
+  #
+  # ```
+  # session.register_udwf("part_size", Arrow::DataType.int64) do |_args, partition_rows, pool|
+  #   Arrow::Int64Array.from_values(Array(Int64).new(partition_rows.size, partition_rows.size.to_i64), pool: pool)
+  # end
+  # ```
   module WindowUDF
+    # Returns the SQL function name used to invoke this UDWF.
     abstract def name : String
+
+    # Returns the output `Arrow::DataType` given the argument types `arg_types`.
     abstract def return_type(arg_types : Array(Arrow::DataType)) : Arrow::DataType
 
+    # Returns `true` if evaluating this window function may produce `NULL` values.
     def nullable?(arg_nullables : Array(Bool)) : Bool
       true
     end
@@ -23,14 +33,17 @@ module Querious
     ) : Arrow::ColumnArray
   end
 
+  # Ergonomic block-backed `WindowUDF` implementation.
   class BlockWindowUDF
     include WindowUDF
 
+    # SQL function name for this UDWF.
     getter name : String
     @return_type : Arrow::DataType
     @nullable : Bool
     @fn : Proc(Array(Arrow::ColumnArray), Array(Int32), Arrow::MemoryPool, Arrow::ColumnArray)
 
+    # Creates a block-backed `WindowUDF` returning `return_type`.
     def initialize(
       @name : String,
       @return_type : Arrow::DataType,
@@ -57,6 +70,7 @@ module Querious
     end
   end
 
+  # Built-in and user-defined SQL analytical window functions.
   enum WindowFunc : UInt8
     RowNumber
     Rank
@@ -77,6 +91,7 @@ module Querious
     NthValue
     Udf
 
+    # Returns the canonical uppercase SQL function name (e.g. `"ROW_NUMBER"`, `"LAG"`).
     def sql_name : String
       case self
       when .row_number?   then "ROW_NUMBER"
@@ -103,14 +118,34 @@ module Querious
   end
 
   # Logical SQL window function expression (`fn(...) OVER (PARTITION BY ... ORDER BY ... [ROWS|RANGE ...])`).
+  #
+  # ```
+  # rn = Querious::WindowExpr.new(
+  #   Querious::WindowFunc::RowNumber,
+  #   partition_by: [Querious.col("dept").as(Querious::LogicalExpr)],
+  #   order_by: [Querious::SortExpr.new(Querious.col("salary"), asc: false)],
+  # ).alias("rn")
+  # ```
   class WindowExpr < LogicalExpr
+    # Window function kind (`RowNumber`, `Rank`, `Lag`, `Sum`, `Udf`, etc.).
     getter func : WindowFunc
+
+    # Positional argument expressions passed to the window function.
     getter args : Array(LogicalExpr)
+
+    # `PARTITION BY` grouping expressions.
     getter partition_by : Array(LogicalExpr)
+
+    # `ORDER BY` sort expressions defining partition ordering.
     getter order_by : Array(SortExpr)
+
+    # Optional `ROWS` / `RANGE` window frame bounds.
     getter frame : SqlParser::SqlWindowFrame?
+
+    # Custom `WindowUDF` when `#func` is `WindowFunc::Udf`.
     getter udwf : WindowUDF?
 
+    # Creates a `WindowExpr` for `func` with optional arguments, partitioning, ordering, and frame.
     def initialize(
       @func : WindowFunc,
       @args : Array(LogicalExpr) = [] of LogicalExpr,
@@ -210,10 +245,14 @@ module Querious
     # Appends one or more computed `WindowExpr` columns to its input schema
     # (DataFusion `LogicalPlan::Window` model).
     class Window < LogicalPlan
+      # Child plan supplying input rows.
       getter input : LogicalPlan
+
+      # Window expressions (each a `WindowExpr`, optionally aliased) appended to `#input`'s schema.
       getter window_exprs : Array(LogicalExpr)
       getter schema : Arrow::Schema
 
+      # Creates a `Window` plan node appending `window_exprs` to `input`.
       def initialize(@input : LogicalPlan, @window_exprs : Array(LogicalExpr))
         in_schema = @input.schema
         fields = in_schema.fields.dup
@@ -223,9 +262,11 @@ module Querious
         @schema = Arrow::Schema.new(fields)
       end
 
+      # :nodoc:
       protected def initialize(@input : LogicalPlan, @window_exprs : Array(LogicalExpr), @schema : Arrow::Schema)
       end
 
+      # Returns a copy of this window node with `new_input`, reusing `#schema`.
       def with_input_preserving_schema(new_input : LogicalPlan) : Window
         Window.new(new_input, @window_exprs, @schema)
       end

@@ -5,13 +5,25 @@ module Querious
   module Physical
     # Emits zero rows (or 1 empty-column row when `produce_one_row` is true),
     # followed by `Watermark::MAX` and `EndOfStream`.
+    #
+    # ```
+    # schema = Arrow::Schema.new([Arrow::Field.new("x", Arrow::DataType.int64)])
+    # exec = Querious::Physical::EmptyExec.new(schema)
+    # batches = exec.execute(0, Querious::TaskContext.new).collect_batches
+    # batches.empty? # => true
+    # ```
     class EmptyExec < ExecutionPlan
+      # Output schema declared by this empty source.
       getter schema : Arrow::Schema
+
+      # Returns `true` when this operator yields a single 0-column row instead of 0 rows.
       getter? produce_one_row : Bool
 
+      # Creates an `EmptyExec` with `schema` and optional single-row placeholder emission.
       def initialize(@schema : Arrow::Schema, @produce_one_row : Bool = false)
       end
 
+      # Always returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
@@ -20,10 +32,13 @@ module Querious
         @produce_one_row ? 1_i64 : 0_i64
       end
 
+      # Leaf operator: returns an empty array.
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Returns a stream yielding zero rows (or one empty-column row) followed by
+      # `Watermark::MAX` and `EndOfStream`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         if @produce_one_row
           SingleRowStream.new(@schema)
@@ -32,6 +47,7 @@ module Querious
         end
       end
 
+      # Writes `"EmptyExec"` (or `"EmptyExec(produce_one_row=true)"`) to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, @produce_one_row ? "EmptyExec(produce_one_row=true)" : "EmptyExec")
       end
@@ -87,12 +103,22 @@ module Querious
     end
 
     # Emits a single 0-column row (used for `SELECT` without `FROM`).
+    #
+    # ```
+    # exec = Querious::Physical::SingleRowExec.new
+    # batches = exec.execute(0, Querious::TaskContext.new).collect_batches
+    # batches.first.row_count # => 1
+    # batches.each(&.release)
+    # ```
     class SingleRowExec < ExecutionPlan
+      # Output schema (defaults to an empty 0-column `Arrow::Schema`).
       getter schema : Arrow::Schema
 
+      # Creates a `SingleRowExec` with `schema`.
       def initialize(@schema : Arrow::Schema = Arrow::Schema.new([] of Arrow::Field))
       end
 
+      # Always returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
@@ -101,14 +127,17 @@ module Querious
         1_i64
       end
 
+      # Leaf operator: returns an empty array.
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Returns a stream emitting a single 1-row batch, `Watermark::MAX`, and `EndOfStream`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         SingleRowStream.new(@schema)
       end
 
+      # Writes `"SingleRowExec"` to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "SingleRowExec")
       end
@@ -143,16 +172,34 @@ module Querious
     # Streams in-memory `RecordBatch`es with zero-copy projection, optional
     # fetch limit, and optional multi-partition sharding (`partitions > 1`),
     # terminating each partition with `Watermark::MAX` and `EndOfStream`.
+    #
+    # ```
+    # exec = Querious::Physical::MemorySourceExec.new(schema, batches, projection: [0])
+    # out = exec.execute(0, Querious::TaskContext.new).collect_batches
+    # out.each(&.release)
+    # ```
     class MemorySourceExec < ExecutionPlan
+      # Projected output `Arrow::Schema` emitted by this source.
       getter schema : Arrow::Schema
+
+      # Underlying in-memory `Arrow::RecordBatch`es scanned by this operator.
       getter batches : Array(Arrow::RecordBatch)
+
+      # Optional zero-copy column index projection applied to each batch.
       getter projection : Array(Int32)?
+
+      # Optional maximum row count emitted before terminating the stream.
       getter fetch : Int64?
+
+      # Effective number of output partitions across which `#batches` are sharded.
       getter partitions : Int32
 
       @full_schema : Arrow::Schema
       @table_statistics : TableStatistics?
 
+      # Creates a `MemorySourceExec` scanning `batches` conforming to `full_schema`,
+      # with optional column `projection`, row `fetch` limit, `partitions` count,
+      # and precomputed `table_statistics`.
       def initialize(
         full_schema : Arrow::Schema,
         @batches : Array(Arrow::RecordBatch),
@@ -176,6 +223,7 @@ module Querious
                       end
       end
 
+      # Always returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
@@ -216,14 +264,18 @@ module Querious
         end
       end
 
+      # Returns `Partitioning::Unknown` with `#partitions` output partitions.
       def output_partitioning : Partitioning
         Partitioning::Unknown.new(@partitions)
       end
 
+      # Leaf operator: returns an empty array.
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Streams the batches assigned to `partition` (strided across `#partitions`),
+      # applying `#projection`, `#fetch`, and scan-byte accounting via `context`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         if partition < 0 || partition >= @partitions
           raise ArgumentError.new("MemorySourceExec partition #{partition} out of range 0...#{@partitions}")
@@ -242,6 +294,7 @@ module Querious
         MemoryStream.new(@schema, shard, @projection, @fetch, context)
       end
 
+      # Writes a summary of batch count, partition count, projection, and fetch to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         parts = ["MemorySourceExec: batches=#{@batches.size}"]
         parts << "partitions=#{@partitions}" if @partitions > 1
@@ -325,12 +378,27 @@ module Querious
 
     # Unbounded streaming source reading live `StreamMessage`s from a Crystal
     # `Channel(StreamMessage)` with zero-copy projection pushdown.
+    #
+    # ```
+    # ch = Channel(Querious::StreamMessage).new(4)
+    # exec = Querious::Physical::ChannelSourceExec.new(schema, ch, fetch: 100_i64)
+    # exec.boundedness.bounded? # => true
+    # ```
     class ChannelSourceExec < ExecutionPlan
+      # Projected output `Arrow::Schema` emitted by this source.
       getter schema : Arrow::Schema
+
+      # Live Crystal `Channel` supplying incoming `StreamMessage` values.
       getter channel : Channel(StreamMessage)
+
+      # Optional zero-copy column index projection applied to incoming batches.
       getter projection : Array(Int32)?
+
+      # Optional row limit; when set, bounds this source (`Boundedness::Bounded`).
       getter fetch : Int64?
 
+      # Creates a `ChannelSourceExec` reading from `channel` with `full_schema`
+      # and optional `projection` and `fetch` pushdown.
       def initialize(
         full_schema : Arrow::Schema,
         @channel : Channel(StreamMessage),
@@ -344,19 +412,24 @@ module Querious
                   end
       end
 
+      # Returns `Boundedness::Bounded` when `#fetch` is set, otherwise `Boundedness::Unbounded`.
       def boundedness : Boundedness
         @fetch ? Boundedness::Bounded : Boundedness::Unbounded
       end
 
+      # Leaf operator: returns an empty array.
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Returns a `RecordBatchStream` draining `#channel` for partition `0`.
+      # Raises `ArgumentError` if `partition != 0`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         raise ArgumentError.new("ChannelSourceExec only has 1 partition, got #{partition}") unless partition == 0
         ChannelInputStream.new(@schema, @channel, @projection, @fetch, context)
       end
 
+      # Writes a summary of boundedness mode, projection, and fetch to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         parts = ["ChannelSourceExec: mode=#{boundedness}"]
         if proj = @projection

@@ -4,9 +4,17 @@ require "querious-common"
 module Querious
   # Fast binary columnar codec for spilling `RecordBatch`es to temporary disk
   # files and streaming them back directly into a `MemoryPool`.
+  #
+  # ```
+  # io = IO::Memory.new
+  # Querious::ColumnarSpillCodec.write_batch(io, batch, pool)
+  # io.rewind
+  # restored = Querious::ColumnarSpillCodec.read_batch(io, batch.schema, pool)
+  # ```
   module ColumnarSpillCodec
     extend self
 
+    # 4-byte little-endian frame magic header (`"QSPL"`) written before each spilled batch.
     MAGIC = 0x5153_504C_u32 # "QSPL"
 
     # Accurate memory-size estimator for a `RecordBatch`, accounting for
@@ -21,6 +29,8 @@ module Querious
       total
     end
 
+    # Estimates the in-memory footprint in bytes of `col` over `rows` elements,
+    # including validity bitmaps, string outline buffers, and nested child arrays.
     def estimate_column_bytes(col : Arrow::ColumnArray, rows : Int32) : Int64
       return 0_i64 if rows <= 0
       bytes = 0_i64
@@ -64,6 +74,8 @@ module Querious
       bytes
     end
 
+    # Serializes `raw_batch` (compacting any selection vector first) to `io`
+    # and returns the number of bytes written.
     def write_batch(io : IO, raw_batch : Arrow::RecordBatch, pool : Arrow::MemoryPool) : Int64
       batch = raw_batch.filtered? ? Arrow::Kernels.compact(raw_batch, pool) : raw_batch.retain
       start_pos = io.pos
@@ -79,6 +91,8 @@ module Querious
       end
     end
 
+    # Reads the next spilled `Arrow::RecordBatch` frame matching `schema` from `io`
+    # into `pool`, or returns `nil` at EOF.
     def read_batch(
       io : IO,
       schema : Arrow::Schema,
@@ -536,11 +550,18 @@ module Querious
     end
   end
 
+  # Descriptor for a temporary spill file created by `DiskManager#spill_batches`.
   struct SpillFile
+    # Filesystem path to the spilled `.qbin` file.
     getter path : String
+
+    # Total serialized bytes written to the spill file.
     getter bytes_written : Int64
+
+    # Total number of rows contained across all batches in the spill file.
     getter row_count : Int64
 
+    # Creates a `SpillFile` handle referencing `path`, `bytes_written`, and `row_count`.
     def initialize(@path : String, @bytes_written : Int64, @row_count : Int64)
     end
   end
@@ -548,6 +569,17 @@ module Querious
   # Streaming incremental spill reader that reads one `RecordBatch` at a time
   # from a `SpillFile` on the `DiskManager`'s isolated I/O context without ever
   # loading the full spill file into RAM simultaneously.
+  #
+  # ```
+  # reader = disk_manager.open_spill_reader(spill, schema, pool)
+  # begin
+  #   while batch = reader.next_batch
+  #     batch.release
+  #   end
+  # ensure
+  #   reader.close
+  # end
+  # ```
   class SpillReader
     @disk : DiskManager
     @spill : SpillFile
@@ -557,6 +589,7 @@ module Querious
     @closed = false
     @eof = false
 
+    # Creates a streaming `SpillReader` reading `spill` through `disk` into `pool`.
     def initialize(@disk : DiskManager, @spill : SpillFile, @schema : Arrow::Schema, @pool : Arrow::MemoryPool)
     end
 
@@ -576,6 +609,7 @@ module Querious
       batch
     end
 
+    # Closes the underlying spill file handle if still open.
     def close : Nil
       return if @closed
       @closed = true
@@ -596,8 +630,23 @@ module Querious
   # Manages temporary spill files on disk, executing blocking file I/O across
   # a pool of dedicated `Fiber::ExecutionContext::Isolated` workers so parallel
   # compute workers never stall or serialize on disk writes and reads.
+  #
+  # ```
+  # dm = Querious::DiskManager.new
+  # begin
+  #   spill = dm.spill_batches([batch], pool)
+  #   restored = dm.read_spill(spill, batch.schema, pool)
+  #   restored.each(&.release)
+  #   dm.delete_spill(spill)
+  # ensure
+  #   dm.cleanup
+  # end
+  # ```
   class DiskManager
+    # Directory on disk where temporary spill files are stored.
     getter base_dir : String
+
+    # Configured number of isolated disk I/O worker contexts.
     getter io_workers : Int32
 
     @io_jobs : Channel(Proc(Nil))
@@ -608,6 +657,8 @@ module Querious
     @spill_files_created = Atomic(Int64).new(0_i64)
     @active_spill_files = Atomic(Int64).new(0_i64)
 
+    # Creates a `DiskManager` rooted at `base_dir` (or a unique temp directory)
+    # with `io_workers` dedicated I/O worker contexts.
     def initialize(base_dir : String? = nil, @io_workers : Int32 = 4)
       raise ArgumentError.new("io_workers must be >= 1") if @io_workers < 1
       @base_dir = base_dir || File.join(Dir.tempdir, "querious-spill-#{Process.pid}-#{Random.rand(1_000_000)}")
@@ -628,14 +679,17 @@ module Querious
       end
     end
 
+    # Returns the cumulative number of bytes written to spill files.
     def spilled_bytes : Int64
       @spilled_bytes.get
     end
 
+    # Returns the total number of spill files created over this manager's lifetime.
     def spill_files_created : Int64
       @spill_files_created.get
     end
 
+    # Returns the number of spill files currently on disk awaiting deletion.
     def active_spill_files : Int64
       @active_spill_files.get
     end
@@ -680,6 +734,7 @@ module Querious
       SpillReader.new(self, spill, schema, pool)
     end
 
+    # :nodoc:
     protected def run_on_io_internal(&block : -> T) : T forall T
       run_on_io(&block)
     end
@@ -706,6 +761,7 @@ module Querious
       end
     end
 
+    # Deletes a single `spill` file from disk on the isolated I/O context.
     def delete_spill(spill : SpillFile) : Nil
       run_on_io do
         if File.exists?(spill.path)
@@ -716,6 +772,7 @@ module Querious
       end
     end
 
+    # Removes the spill directory and shuts down all isolated I/O worker contexts.
     def cleanup : Nil
       return if @closed.swap(true)
       run_on_io do

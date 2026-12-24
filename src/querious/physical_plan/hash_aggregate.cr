@@ -7,28 +7,80 @@ require "../expr/aggregate_expr"
 
 module Querious
   module Physical
+    # Execution phase for `HashAggregateExec`.
+    #
+    # ```
+    # mode = Querious::Physical::AggregateMode::Partial
+    # mode.partial? # => true
+    # ```
     enum AggregateMode : UInt8
+      # Single-stage aggregation consuming raw rows and emitting final values.
       Single
+
+      # First stage of two-phase aggregation emitting intermediate accumulator states.
       Partial
+
+      # Second stage of two-phase aggregation merging partial states into final values.
       Final
     end
 
     # Compiled aggregate specification inside `HashAggregateExec`.
+    #
+    # Encapsulates the aggregate function kind, argument expression(s), optional
+    # `FILTER (WHERE ...)` predicate, intra-aggregate `ORDER BY` clauses, and
+    # partial-merge state column indices.
+    #
+    # ```
+    # amount = Querious::PhysicalColumn.new("amount", 1, Arrow::DataType.float64, false)
+    # spec = Querious::Physical::PhysicalAggregateSpec.new(
+    #   Querious::AggregateFunc::Sum,
+    #   amount,
+    #   "total_amount",
+    # )
+    # spec.output_type # => Arrow::DataType.float64
+    # ```
     struct PhysicalAggregateSpec
+      # Aggregate function to evaluate (built-in or `AggregateFunc::Udf`).
       getter func : AggregateFunc
+
+      # Primary input argument expression, or `nil` for `COUNT(*)`.
       getter arg_expr : PhysicalExpr?
+
+      # Optional secondary argument expression (for bivariate aggregates like `CORR` or `COVAR_POP`).
       getter second_arg_expr : PhysicalExpr?
+
+      # Data type of `arg_expr`, if any.
       getter arg_type : Arrow::DataType?
+
+      # Data type of `second_arg_expr`, if any.
       getter second_arg_type : Arrow::DataType?
+
+      # Output column name in the aggregate result schema.
       getter output_name : String
+
+      # Resolved Arrow output data type produced by this aggregate.
       getter output_type : Arrow::DataType
+
+      # Column indices holding intermediate state arrays in `AggregateMode::Final`.
       getter state_indices : Array(Int32)
+
+      # Target quantile in `[0.0, 1.0]` for percentile aggregates.
       getter quantile : Float64
+
+      # Separator string used by `STRING_AGG`.
       getter delimiter : String
+
+      # Optional boolean `FILTER (WHERE ...)` predicate evaluated per input row.
       getter filter_expr : PhysicalExpr?
+
+      # Optional intra-aggregate ordering clauses as `{expr, asc, nulls_first}` tuples.
       getter order_by : Array({PhysicalExpr, Bool, Bool})
+
+      # User-defined aggregate function implementation when `func` is `AggregateFunc::Udf`.
       getter udaf : AggregateUDF?
 
+      # Creates a compiled aggregate specification and resolves `output_type` via
+      # `AccumulatorFactory.output_type`.
       def initialize(
         @func : AggregateFunc,
         @arg_expr : PhysicalExpr?,
@@ -48,15 +100,26 @@ module Querious
         @output_type = AccumulatorFactory.output_type(@func, @arg_type, @udaf, @second_arg_type)
       end
 
+      # Returns the intermediate state column data types emitted in `AggregateMode::Partial`
+      # and consumed in `AggregateMode::Final`.
       def state_types : Array(Arrow::DataType)
         AccumulatorFactory.state_types(@func, @arg_type, @udaf, @second_arg_type)
       end
 
+      # Returns `true` if this aggregate can run in two-phase `Partial` / `Final` mode.
+      #
+      # Aggregates with an intra-aggregate `ORDER BY` clause require full input
+      # ordering and therefore cannot be partially merged.
       def supports_partial_merge? : Bool
         return false unless @order_by.empty?
         AccumulatorFactory.supports_partial_merge?(@func, @udaf)
       end
 
+      # Instantiates a fresh vectorized `GroupsAccumulator` backed by `pool`.
+      #
+      # ```
+      # acc = spec.create_accumulator(Arrow::MemoryPool.default)
+      # ```
       def create_accumulator(pool : Arrow::MemoryPool) : GroupsAccumulator
         AccumulatorFactory.create(@func, @arg_type, pool, @quantile, @delimiter, @udaf, @second_arg_type)
       end
@@ -73,17 +136,60 @@ module Querious
     # - **Event-time Windowed (`TumbleWindow` / `HopWindow`):** maintains
     #   per-window off-GC state; when a `Watermark` passes `window_end`, emits
     #   the window's batch and immediately evicts & releases its memory.
+    #
+    # ```
+    # region = Querious::PhysicalColumn.new("region", 0, Arrow::DataType.utf8_view, false)
+    # amount = Querious::PhysicalColumn.new("amount", 1, Arrow::DataType.float64, false)
+    # spec = Querious::Physical::PhysicalAggregateSpec.new(
+    #   Querious::AggregateFunc::Sum,
+    #   amount,
+    #   "total_amount",
+    # )
+    # out_schema = Arrow::Schema.new([
+    #   Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+    #   Arrow::Field.new("total_amount", Arrow::DataType.float64, nullable: true),
+    # ])
+    # agg = Querious::Physical::HashAggregateExec.new(
+    #   input_plan,
+    #   [region] of Querious::PhysicalExpr,
+    #   [spec],
+    #   out_schema,
+    # )
+    # stream = agg.execute(0, Querious::TaskContext.new)
+    # ```
     class HashAggregateExec < ExecutionPlan
+      # Upstream physical plan producing input batches.
       getter input : ExecutionPlan
+
+      # Compiled `GROUP BY` key expressions.
       getter group_exprs : Array(PhysicalExpr)
+
+      # Compiled aggregate specifications to compute per group.
       getter aggr_specs : Array(PhysicalAggregateSpec)
+
+      # Output Arrow schema containing group keys, optional window bounds, and aggregate outputs.
       getter schema : Arrow::Schema
+
+      # Optional event-time window specification (`TumbleWindow` or `HopWindow`).
       getter window : WindowSpec?
+
+      # Execution phase (`Single`, `Partial`, or `Final`).
       getter mode : AggregateMode
+
+      # Output emission policy (`Final`, `OnWatermark`, or `Changes`).
       getter emit_mode : EmitMode
+
+      # Column index of the event-time timestamp column in `input.schema` when `window` is set.
       getter time_col_index : Int32?
+
+      # Unique operator identifier used to namespace checkpoint state keys.
       getter operator_id : String
 
+      # Creates a hash aggregate physical operator over `input`.
+      #
+      # When `window` is provided, resolves `time_col_index` from `input.schema`
+      # and defaults `emit_mode` to `EmitMode::OnWatermark`; otherwise defaults
+      # `emit_mode` to `EmitMode::Final`.
       def initialize(
         @input : ExecutionPlan,
         @group_exprs : Array(PhysicalExpr),
@@ -101,19 +207,26 @@ module Querious
                           end
       end
 
+      # Returns the stream boundedness inherited from `input`.
       def boundedness : Boundedness
         @input.boundedness
       end
 
+      # Returns the output partitioning preserved from `input`.
       def output_partitioning : Partitioning
         @input.output_partitioning
       end
 
+      # Estimates the output row count (`1` for global unwindowed aggregates,
+      # or roughly one-tenth of the input estimate for grouped aggregates).
       def estimated_row_count : Int64?
         return 1_i64 if @group_exprs.empty? && @window.nil?
         @input.estimated_row_count.try { |n| n > 0 ? Math.max(1_i64, n // 10) : 0_i64 }
       end
 
+      # Returns the required input distribution for this aggregation phase:
+      # `Unspecified` for `Partial`, `SinglePartition` for global aggregation,
+      # or `HashPartitioned` on `group_exprs` for grouped `Single`/`Final` phases.
       def required_input_distribution : Array(Distribution)
         if @mode.partial?
           [Distribution::Unspecified.new] of Distribution
@@ -124,14 +237,26 @@ module Querious
         end
       end
 
+      # Rebuilds this operator with a replacement input child while preserving
+      # grouping keys, aggregate specs, schema, window, mode, and checkpoint ID.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         HashAggregateExec.new(children[0], @group_exprs, @aggr_specs, @schema, @window, @mode, @emit_mode, @operator_id)
       end
 
+      # Returns the single-element child array containing `input`.
       def children : Array(ExecutionPlan)
         [@input] of ExecutionPlan
       end
 
+      # Executes this hash aggregate for `partition` under `context`, selecting
+      # changelog, event-time windowed, or bounded/spillable execution according
+      # to `emit_mode` and `window`.
+      #
+      # ```
+      # stream = agg_exec.execute(0, context)
+      # batches = stream.collect_batches
+      # batches.each(&.release)
+      # ```
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         upstream = @input.execute(partition, context)
         begin
@@ -185,6 +310,7 @@ module Querious
         end
       end
 
+      # Writes a human-readable plan description to `io` at the given `indent` depth.
       def describe(io : IO, indent : Int32 = 0) : Nil
         parts = ["HashAggregateExec: mode=#{@mode} emit=#{@emit_mode}"]
         if w = @window

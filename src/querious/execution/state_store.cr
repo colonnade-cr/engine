@@ -3,11 +3,27 @@ require "../common/stream_message"
 
 module Querious
   # Pluggable durable state snapshot backend for streaming checkpoints.
+  #
+  # ```
+  # store = Querious::MemoryStateStore.new
+  # store.put(1_u64, "agg_0", 0, "state".to_slice)
+  # store.commit_epoch(1_u64)
+  # store.latest_epoch # => 1_u64
+  # ```
   module StateStore
+    # Persists a serialized state snapshot `payload` for `(epoch, operator_id, partition)`.
     abstract def put(epoch : UInt64, operator_id : String, partition : Int32, payload : Bytes) : Nil
+
+    # Retrieves the snapshot bytes for `(epoch, operator_id, partition)`, or `nil` if absent.
     abstract def get(epoch : UInt64, operator_id : String, partition : Int32) : Bytes?
+
+    # Atomically marks checkpoint `epoch` as committed and recoverable.
     abstract def commit_epoch(epoch : UInt64) : Nil
+
+    # Returns the highest committed checkpoint epoch, or `nil` if none have been committed.
     abstract def latest_epoch : UInt64?
+
+    # Deletes all stored snapshots and metadata for epochs strictly less than `epoch`.
     abstract def prune_before(epoch : UInt64) : Nil
   end
 
@@ -53,12 +69,20 @@ module Querious
   end
 
   # Durable filesystem-backed `StateStore` with atomic rename commits.
+  #
+  # ```
+  # store = Querious::FileStateStore.new("/tmp/querious-checkpoints")
+  # store.put(1_u64, "hash_agg", 0, Bytes[1, 2, 3])
+  # store.commit_epoch(1_u64)
+  # ```
   class FileStateStore
     include StateStore
 
+    # Root directory storing per-epoch checkpoint subdirectories.
     getter base_dir : String
     @mutex = Sync::RWLock.new
 
+    # Creates a `FileStateStore` rooted at `base_dir`, creating the directory if needed.
     def initialize(@base_dir : String)
       Dir.mkdir_p(@base_dir)
     end
@@ -138,6 +162,7 @@ module Querious
   # single aligned `CheckpointBarrier(epoch)` followed by all buffered
   # post-barrier messages in arrival order.
   class BarrierAligner
+    # Currently aligning checkpoint epoch, or `nil` when idle.
     getter active_epoch : UInt64? = nil
 
     @input_count : Int32
@@ -145,11 +170,13 @@ module Querious
     @ended : Array(Bool)
     @buffered = Deque(StreamMessage).new
 
+    # Creates a `BarrierAligner` tracking `input_count` upstream input channels.
     def initialize(@input_count : Int32)
       @blocked = Array(Bool).new(@input_count, false)
       @ended = Array(Bool).new(@input_count, false)
     end
 
+    # Returns `true` if `channel_idx` has already delivered the active barrier and is buffering.
     def blocked?(channel_idx : Int32) : Bool
       @blocked[channel_idx]
     end

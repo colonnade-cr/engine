@@ -4,18 +4,33 @@ require "./tables"
 require "../physical_plan/execution_plan"
 
 module Querious
+  # Physical execution operators and plan nodes implementing `ExecutionPlan`.
   module Physical
     # Lightweight virtual table execution plan backed by a lazy batch producer
     # block (used by built-in `information_schema` tables with zero extra deps).
+    #
+    # ```
+    # plan = Querious::Physical::VirtualTableExec.new("virtual", schema) do |pool|
+    #   Arrow::RecordBatch.new(schema, cols)
+    # end
+    # ```
     class VirtualTableExec < ExecutionPlan
+      # Display name of the virtual table source.
       getter name : String
+
+      # Projected output Arrow schema produced by this execution plan.
       getter schema : Arrow::Schema
+
+      # Optional zero-based column indices projected from the full schema.
       getter projection : Array(Int32)?
+
+      # Optional maximum row count to emit.
       getter fetch : Int64?
 
       @full_schema : Arrow::Schema
       @producer : Proc(Arrow::MemoryPool, Arrow::RecordBatch?)
 
+      # Creates a virtual table plan whose batches are produced lazily on execution.
       def initialize(
         @name : String,
         full_schema : Arrow::Schema,
@@ -28,18 +43,22 @@ module Querious
         @producer = producer
       end
 
+      # Returns `Boundedness::Bounded` because virtual tables emit a finite batch.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns an empty array because this is a leaf execution plan.
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Executes the producer callback for `partition` using `context`'s memory pool.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         VirtualTableStream.new(@schema, @projection, @fetch, @producer, context.memory_pool)
       end
 
+      # Writes a human-readable plan description to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "VirtualTableExec: #{@name}")
       end
@@ -94,14 +113,24 @@ module Querious
 
   # Logical view backed by a parsed SQL `Query` (re-planned dynamically against
   # the owning `Session` on each scan).
+  #
+  # ```
+  # session.sql("CREATE VIEW active_users AS SELECT id, name FROM users WHERE active = true")
+  # ```
   class ViewTable
     include TableProvider
 
+    # Underlying parsed SQL query definition for the view.
     getter query : SqlParser::Query
+
+    # Optional explicit column aliases applied over the query's output schema.
     getter column_aliases : Array(String)
+
+    # Output Arrow schema resolved from the view query and column aliases.
     getter schema : Arrow::Schema
     @session : Session
 
+    # Creates a view table bound to `session`, backed by `query` and optional `column_aliases`.
     def initialize(
       @session : Session,
       @query : SqlParser::Query,
@@ -115,6 +144,7 @@ module Querious
       Boundedness::Bounded
     end
 
+    # Re-plans the view's SQL `query` against the owning session, applying `column_aliases`.
     def build_plan : LogicalPlan
       plan = SQL::SqlToRel.new(@session).plan_query(@query)
       unless @column_aliases.empty?
@@ -129,6 +159,7 @@ module Querious
       plan
     end
 
+    # Scans the view by planning the underlying query with optional `projection` and `fetch`.
     def scan(
       projection : Array(Int32)?,
       filters : Array(LogicalExpr),
@@ -148,6 +179,11 @@ module Querious
 
   # Simple NDJSON / JSON-lines `TableProvider` backed by `ObjectStore` for
   # `CREATE EXTERNAL TABLE ... STORED AS NDJSON LOCATION '...'`.
+  #
+  # ```
+  # table = Querious::NdjsonTable.new(store, "events.ndjson")
+  # session.register_table("events", table)
+  # ```
   class NdjsonTable
     include TableProvider
 
@@ -155,6 +191,8 @@ module Querious
     @store : IOStore::ObjectStore
     @path : String
 
+    # Creates an NDJSON table reading from `path` in `store`, inferring `schema`
+    # from the first non-empty JSON line when not explicitly provided.
     def initialize(@store : IOStore::ObjectStore, @path : String, schema : Arrow::Schema? = nil)
       @schema = schema || infer_schema
     end
@@ -163,6 +201,7 @@ module Querious
       Boundedness::Bounded
     end
 
+    # Builds a physical plan that lazily parses the NDJSON file into an Arrow batch.
     def scan(
       projection : Array(Int32)?,
       filters : Array(LogicalExpr),
@@ -198,6 +237,8 @@ module Querious
       Arrow::Schema.new(fields)
     end
 
+    # Reads all NDJSON lines at `path` in `store` into a single `Arrow::RecordBatch`
+    # matching `schema`, or returns `nil` if the file contains no rows.
     def self.read_batch(
       store : IOStore::ObjectStore,
       path : String,
@@ -263,11 +304,16 @@ module Querious
   # Built-in `information_schema` provider exposing virtual
   # `information_schema.tables`, `information_schema.columns`, and
   # `information_schema.schemata` directly inside `querious-engine`.
+  #
+  # ```
+  # df = session.sql("SELECT table_name, table_type FROM information_schema.tables")
+  # ```
   class EngineInformationSchemaProvider
     include SchemaProvider
 
     @tables : Hash(String, TableProvider)
 
+    # Creates an `information_schema` provider inspecting catalogs registered on `session`.
     def initialize(session : Session)
       @tables = {
         "tables"   => EngineInfoSchemaTablesTable.new(session).as(TableProvider),
@@ -285,9 +331,12 @@ module Querious
     end
   end
 
+  # Virtual `information_schema.tables` provider listing all tables and views
+  # registered in the session's default catalog.
   class EngineInfoSchemaTablesTable
     include TableProvider
 
+    # Fixed Arrow schema for `information_schema.tables`.
     SCHEMA = Arrow::Schema.new([
       Arrow::Field.new("table_catalog", Arrow::DataType.utf8_view, nullable: false),
       Arrow::Field.new("table_schema", Arrow::DataType.utf8_view, nullable: false),
@@ -297,6 +346,7 @@ module Querious
 
     @session : Session
 
+    # Creates a virtual `information_schema.tables` table bound to `session`.
     def initialize(@session : Session)
     end
 
@@ -304,6 +354,7 @@ module Querious
       SCHEMA
     end
 
+    # Builds a `Physical::VirtualTableExec` enumerating tables across all schemas.
     def scan(projection : Array(Int32)?, filters : Array(LogicalExpr), fetch : Int64?) : ExecutionPlan
       session = @session
       Physical::VirtualTableExec.new("information_schema.tables", SCHEMA, projection, fetch) do |pool|
@@ -347,9 +398,12 @@ module Querious
     end
   end
 
+  # Virtual `information_schema.columns` provider listing column metadata for
+  # all tables and views registered in the session's default catalog.
   class EngineInfoSchemaColumnsTable
     include TableProvider
 
+    # Fixed Arrow schema for `information_schema.columns`.
     SCHEMA = Arrow::Schema.new([
       Arrow::Field.new("table_catalog", Arrow::DataType.utf8_view, nullable: false),
       Arrow::Field.new("table_schema", Arrow::DataType.utf8_view, nullable: false),
@@ -362,6 +416,7 @@ module Querious
 
     @session : Session
 
+    # Creates a virtual `information_schema.columns` table bound to `session`.
     def initialize(@session : Session)
     end
 
@@ -369,6 +424,7 @@ module Querious
       SCHEMA
     end
 
+    # Builds a `Physical::VirtualTableExec` enumerating columns across all tables.
     def scan(projection : Array(Int32)?, filters : Array(LogicalExpr), fetch : Int64?) : ExecutionPlan
       session = @session
       Physical::VirtualTableExec.new("information_schema.columns", SCHEMA, projection, fetch) do |pool|
@@ -419,9 +475,12 @@ module Querious
     end
   end
 
+  # Virtual `information_schema.schemata` provider listing all schemas
+  # registered in the session's default catalog.
   class EngineInfoSchemaSchemataTable
     include TableProvider
 
+    # Fixed Arrow schema for `information_schema.schemata`.
     SCHEMA = Arrow::Schema.new([
       Arrow::Field.new("catalog_name", Arrow::DataType.utf8_view, nullable: false),
       Arrow::Field.new("schema_name", Arrow::DataType.utf8_view, nullable: false),
@@ -429,6 +488,7 @@ module Querious
 
     @session : Session
 
+    # Creates a virtual `information_schema.schemata` table bound to `session`.
     def initialize(@session : Session)
     end
 
@@ -436,6 +496,7 @@ module Querious
       SCHEMA
     end
 
+    # Builds a `Physical::VirtualTableExec` enumerating all registered schema names.
     def scan(projection : Array(Int32)?, filters : Array(LogicalExpr), fetch : Int64?) : ExecutionPlan
       session = @session
       Physical::VirtualTableExec.new("information_schema.schemata", SCHEMA, projection, fetch) do |pool|

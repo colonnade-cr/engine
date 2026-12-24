@@ -6,9 +6,19 @@ require "querious-common"
 module Querious
   # Pull-based / channel-backed stream of `StreamMessage` values produced by
   # an `ExecutionPlan` partition.
+  #
+  # ```
+  # stream = plan.execute(0, Querious::TaskContext.new)
+  # stream.each_batch do |batch|
+  #   puts "rows=#{batch.row_count}"
+  #   batch.release
+  # end
+  # ```
   abstract class RecordBatchStream
     include Arrow::BatchStream
 
+    # Returns the `Arrow::Schema` shared by every `Arrow::RecordBatch` emitted
+    # by this stream.
     abstract def schema : Arrow::Schema
 
     # Returns the next `StreamMessage` (`RecordBatch`, `Watermark`,
@@ -82,10 +92,17 @@ module Querious
   end
 
   # Adapts any pure `Arrow::BatchStream` into a `Querious::RecordBatchStream`.
+  #
+  # ```
+  # adapted = Querious::ArrowBatchStreamAdapter.new(raw_arrow_stream)
+  # batches = adapted.collect_batches
+  # batches.each(&.release)
+  # ```
   class ArrowBatchStreamAdapter < RecordBatchStream
     @inner : Arrow::BatchStream
     @closed = false
 
+    # Creates an adapter wrapping `inner`.
     def initialize(@inner : Arrow::BatchStream)
     end
 
@@ -114,29 +131,75 @@ module Querious
   end
 
   # Raised when a query scans more bytes than its configured `scan_bytes_limit`.
+  #
+  # ```
+  # begin
+  #   ctx.record_scan_bytes!(10_000_000_i64)
+  # rescue ex : Querious::ScanLimitError
+  #   puts "Exceeded #{ex.limit_bytes} bytes (scanned #{ex.scanned_bytes})"
+  # end
+  # ```
   class ScanLimitError < Error
+    # Cumulative number of bytes scanned when the limit was breached.
     getter scanned_bytes : Int64
+
+    # Configured maximum scanned-byte budget for the query.
     getter limit_bytes : Int64
 
+    # Creates a `ScanLimitError` recording `scanned_bytes`, `limit_bytes`, and
+    # an optional custom error `message`.
     def initialize(@scanned_bytes : Int64, @limit_bytes : Int64, message : String? = nil)
       super(message || "Scan byte limit exceeded: scanned #{@scanned_bytes} bytes, limit #{@limit_bytes} bytes")
     end
   end
 
   # Per-session execution configuration (timeouts, cardinality guards, spill & scan/memory budgets).
+  #
+  # ```
+  # config = Querious::SessionConfig.new(
+  #   batch_size: 8_192,
+  #   target_partitions: 4,
+  #   query_timeout: 30.seconds,
+  #   coalesce_batches: true,
+  # )
+  # config.target_partitions # => 4
+  # ```
   struct SessionConfig
+    # Optional wall-clock timeout enforced per query execution.
     getter query_timeout : Time::Span?
+
+    # Optional upper bound on distinct groups allowed in hash aggregations.
     getter max_groups : Int64?
+
+    # Optional memory budget (in bytes) before spillable operators flush to disk.
     getter spill_memory_budget : Int64?
+
+    # Default target row count per `Arrow::RecordBatch`.
     getter batch_size : Int32
+
+    # Target parallelism (number of partitions) used during physical planning.
     getter target_partitions : Int32
+
+    # Optional upper bound on scanned bytes per query before raising `ScanLimitError`.
     getter scan_bytes_limit : Int64?
+
+    # Optional per-query memory ceiling (in bytes) enforced via a query-scoped memory pool.
     getter memory_limit_bytes : Int64?
+
+    # Returns `true` when `information_schema` virtual tables are enabled.
     getter? information_schema : Bool
+
+    # Returns `true` when unquoted SQL identifiers are normalized to lowercase.
     getter? enable_ident_normalization : Bool
+
+    # Returns `true` when `CoalesceBatchesExec` should be inserted above selective operators.
     getter? coalesce_batches : Bool
+
+    # Maximum iterations permitted for `WITH RECURSIVE` CTE evaluation.
     getter max_recursive_cte_iterations : Int32
 
+    # Creates a `SessionConfig` with the specified execution limits and planner options.
+    # Raises `ArgumentError` if `target_partitions < 1` or byte limits are negative.
     def initialize(
       @query_timeout : Time::Span? = nil,
       @max_groups : Int64? = nil,
@@ -159,6 +222,8 @@ module Querious
       end
     end
 
+    # Returns all configuration values as a `querious.*` settings hash suitable
+    # for `SHOW ALL` and `information_schema.df_settings`.
     def to_settings_hash : Hash(String, String)
       {
         "querious.batch_size"                   => @batch_size.to_s,
@@ -178,17 +243,41 @@ module Querious
   # Runtime environment shared across a `Session` (off-GC memory pool,
   # Crystal `Fiber::ExecutionContext`, default batch & channel sizing,
   # optional disk spill manager and checkpoint state store).
+  #
+  # ```
+  # env = Querious::RuntimeEnv.default_parallel(target_partitions: 4)
+  # ctx = Querious::TaskContext.new(runtime_env: env)
+  # ctx.memory_pool.used_bytes # => 0
+  # ```
   class RuntimeEnv
+    # Shared off-GC `Arrow::MemoryPool` used for columnar buffer allocations.
     getter memory_pool : Arrow::MemoryPool
+
+    # Crystal `Fiber::ExecutionContext` on which operator fibers are scheduled.
     getter execution_context : Fiber::ExecutionContext
+
+    # Default bounded channel capacity for inter-operator `ChannelBatchStream`s.
     getter default_channel_capacity : Int32
+
+    # Default target row count per produced `Arrow::RecordBatch`.
     getter default_batch_size : Int32
+
+    # Default intra-query partition fan-out configured for this runtime.
     getter target_partitions : Int32
+
+    # Optional `DiskManager` used by spill-to-disk operators (e.g. external sort).
     getter disk_manager : DiskManager?
+
+    # Optional default spill memory threshold (in bytes) inherited by `TaskContext`s.
     getter spill_memory_budget : Int64?
+
+    # Optional `StateStore` backend used for streaming operator checkpoints.
     getter state_store : StateStore?
+
     @active_queries = Atomic(Int32).new(0)
 
+    # Creates a `RuntimeEnv` with the given memory pool, execution context,
+    # sizing defaults, and optional spill/checkpoint managers.
     def initialize(
       @memory_pool : Arrow::MemoryPool = Arrow::MemoryPool.new,
       @execution_context : Fiber::ExecutionContext = Fiber::ExecutionContext.default,
@@ -202,10 +291,14 @@ module Querious
       raise ArgumentError.new("target_partitions must be >= 1") if @target_partitions < 1
     end
 
+    # Returns the number of queries currently executing within this runtime.
     def active_queries : Int32
       @active_queries.get
     end
 
+    # Atomically increments the active query counter, scaling up parallel
+    # execution workers when compiled with `-Dexecution_context`, and returns
+    # the updated count.
     def increment_active_queries : Int32
       n = @active_queries.add(1) + 1
       {% if flag?(:execution_context) %}
@@ -216,6 +309,8 @@ module Querious
       n
     end
 
+    # Atomically decrements the active query counter (clamped at 0) and returns
+    # the updated count.
     def decrement_active_queries : Int32
       prev = @active_queries.sub(1)
       prev > 0 ? prev - 1 : 0
@@ -235,10 +330,9 @@ module Querious
       1
     end
 
-    # Dispatches work onto `@execution_context` when compiled with `-Dexecution_context`
-    # (or falls back to standard `spawn` otherwise) so parallel execution contexts are
-    # utilized across multi-core workloads.
     {% if flag?(:execution_context) %}
+      # Dispatches `block` onto `#execution_context` (scaling up parallel worker
+      # threads when compiled with `-Dexecution_context`) and returns the spawned `Fiber`.
       def spawn_work(&block : ->) : Fiber
         f = @execution_context.spawn(&block)
         if pctx = @execution_context.as?(Fiber::ExecutionContext::Parallel)
@@ -247,6 +341,8 @@ module Querious
         f
       end
     {% else %}
+      # Dispatches `block` onto a new `Fiber` (or `#execution_context` when
+      # compiled with `-Dexecution_context`) and returns the spawned `Fiber`.
       def spawn_work(&block : ->) : Fiber
         spawn(&block)
       end
@@ -254,6 +350,11 @@ module Querious
 
     # Builds a multi-core `RuntimeEnv` sized to `System.cpu_count`, using
     # `Fiber::ExecutionContext::Parallel` when compiled with `-Dexecution_context`.
+    #
+    # ```
+    # env = Querious::RuntimeEnv.default_parallel(target_partitions: 8)
+    # env.target_partitions # => 8
+    # ```
     def self.default_parallel(
       memory_pool : Arrow::MemoryPool = Arrow::MemoryPool.new,
       target_partitions : Int32? = nil,
@@ -282,13 +383,39 @@ module Querious
   end
 
   # Per-query execution context passed to every `ExecutionPlan#execute`.
+  #
+  # Carries the shared `RuntimeEnv`, cooperative `CancellationToken`, per-query
+  # memory/scan/group limits, optional timeout, and checkpoint restore epoch.
+  #
+  # ```
+  # ctx = Querious::TaskContext.new(
+  #   query_timeout: 10.seconds,
+  #   scan_bytes_limit: 100_000_000_i64,
+  # )
+  # stream = plan.execute(0, ctx)
+  # batches = stream.collect_batches
+  # batches.each(&.release)
+  # ```
   class TaskContext
+    # Underlying shared `RuntimeEnv` for this query.
     getter runtime_env : RuntimeEnv
+
+    # Cooperative cancellation token checked across operators and streams.
     getter cancellation : CancellationToken
+
+    # Optional maximum distinct groups allowed by hash aggregations in this query.
     getter max_groups : Int64?
+
+    # Optional query deadline duration applied to `#cancellation`.
     getter query_timeout : Time::Span?
+
+    # Optional maximum bytes permitted to be scanned before raising `ScanLimitError`.
     getter scan_bytes_limit : Int64?
+
+    # Optional per-query off-GC memory ceiling in bytes.
     getter memory_limit_bytes : Int64?
+
+    # Optional checkpoint epoch from which stateful streaming operators restore.
     getter restore_epoch : UInt64?
 
     @disk_manager : DiskManager?
@@ -297,6 +424,8 @@ module Querious
     @scanned_bytes = Atomic(Int64).new(0_i64)
     @query_memory_pool : Arrow::MemoryPool?
 
+    # Creates a `TaskContext` backed by `runtime_env` with optional per-query
+    # cancellation, resource budgets, spill manager, and checkpoint state.
     def initialize(
       @runtime_env : RuntimeEnv = RuntimeEnv.new,
       @cancellation : CancellationToken = CancellationToken.new,
@@ -327,38 +456,48 @@ module Querious
                            end
     end
 
+    # Returns the query-scoped `Arrow::MemoryPool` if `memory_limit_bytes` was
+    # configured, otherwise the shared `RuntimeEnv#memory_pool`.
     def memory_pool : Arrow::MemoryPool
       @query_memory_pool || @runtime_env.memory_pool
     end
 
+    # Returns the `Fiber::ExecutionContext` from `#runtime_env`.
     def execution_context : Fiber::ExecutionContext
       @runtime_env.execution_context
     end
 
+    # Dispatches `block` onto `#runtime_env`'s execution context.
     def spawn_work(&block : ->) : Fiber
       @runtime_env.spawn_work(&block)
     end
 
+    # Returns the default channel capacity from `#runtime_env`.
     def channel_capacity : Int32
       @runtime_env.default_channel_capacity
     end
 
+    # Returns the default batch size from `#runtime_env`.
     def batch_size : Int32
       @runtime_env.default_batch_size
     end
 
+    # Returns the per-query `DiskManager` override, or falls back to `#runtime_env`.
     def disk_manager : DiskManager?
       @disk_manager || @runtime_env.disk_manager
     end
 
+    # Returns the per-query spill memory budget override, or falls back to `#runtime_env`.
     def spill_memory_budget : Int64?
       @spill_memory_budget || @runtime_env.spill_memory_budget
     end
 
+    # Returns the per-query `StateStore` override, or falls back to `#runtime_env`.
     def state_store : StateStore?
       @state_store || @runtime_env.state_store
     end
 
+    # Returns the cumulative number of bytes scanned so far by this query.
     def scanned_bytes : Int64
       @scanned_bytes.get
     end
@@ -374,6 +513,8 @@ module Querious
       total
     end
 
+    # Checks `#memory_pool` usage against `#memory_limit_bytes`, raising
+    # `MemoryLimitError` if the budget has been exceeded.
     def check_memory_limit! : Nil
       if ml = @memory_limit_bytes
         used = memory_pool.used_bytes
@@ -383,14 +524,17 @@ module Querious
       end
     end
 
+    # Requests cooperative cancellation of this query with an optional `reason`.
     def cancel(reason : String? = nil) : Nil
       @cancellation.cancel(reason)
     end
 
+    # Returns `true` if cancellation has been requested or the query timed out.
     def cancelled? : Bool
       @cancellation.cancelled?
     end
 
+    # Raises `QueryCancelledError` if this query has been cancelled or timed out.
     @[AlwaysInline]
     def check_cancelled! : Nil
       @cancellation.check!
@@ -398,35 +542,67 @@ module Querious
   end
 
   # Physical operator contract (Crystal equivalent of DataFusion's `ExecutionPlan`).
+  #
+  # Every physical operator forms an immutable tree node declaring its output
+  # `#schema`, `#boundedness`, `#output_partitioning`, input `#required_input_distribution`,
+  # and `#execute` entry point producing a partitioned `RecordBatchStream`.
+  #
+  # ```
+  # schema = Arrow::Schema.new([Arrow::Field.new("id", Arrow::DataType.int64)])
+  # plan = Querious::Physical::EmptyExec.new(schema)
+  # puts plan.explain
+  # batches = plan.execute(0, Querious::TaskContext.new).collect_batches
+  # batches.size # => 0
+  # ```
   abstract class ExecutionPlan
+    # Returns the `Arrow::Schema` of batches produced by this operator.
     abstract def schema : Arrow::Schema
+
+    # Returns whether this operator produces a finite (`Bounded`) or continuous
+    # (`Unbounded`) stream.
     abstract def boundedness : Boundedness
+
+    # Returns this operator's direct child `ExecutionPlan` inputs.
     abstract def children : Array(ExecutionPlan)
+
+    # Executes `partition` (0-indexed in `0...output_partitions`) and returns a
+    # pull-based `RecordBatchStream` of results.
     abstract def execute(partition : Int32, context : TaskContext) : RecordBatchStream
+
+    # Writes a human-readable indented tree representation of this operator to `io`.
     abstract def describe(io : IO, indent : Int32 = 0) : Nil
 
+    # Describes how output rows are distributed across `#output_partitions`.
     def output_partitioning : Partitioning
       Partitioning::Unknown.new(1)
     end
 
+    # Returns the number of output partitions produced by this operator.
     def output_partitions : Int32
       output_partitioning.partition_count
     end
 
+    # Declares the input `Distribution` required for each child in `#children`,
+    # enforced by `PhysicalOptimizerRules::EnforceDistribution`.
     def required_input_distribution : Array(Distribution)
       Array(Distribution).new(children.size, Distribution::Unspecified.new)
     end
 
+    # Returns the guaranteed sort order of output rows, or `nil` if unordered.
     def output_ordering : Array(Physical::PhysicalSortExpr)?
       nil
     end
 
+    # Declares the sort ordering required for each child in `#children`,
+    # enforced by `PhysicalOptimizerRules::EnforceSorting`.
     def required_input_ordering : Array(Array(Physical::PhysicalSortExpr)?)
       Array(Array(Physical::PhysicalSortExpr)?).new(children.size, nil)
     end
 
     @override_statistics : TableStatistics? = nil
 
+    # Overrides the `TableStatistics` reported by `#statistics` for cost-based
+    # optimization or testing.
     def override_statistics=(stats : TableStatistics?) : TableStatistics?
       @override_statistics = stats
     end
@@ -519,11 +695,13 @@ module Querious
       Arrow::Schema.new(fields)
     end
 
+    # Returns a copy of this operator with its child plans replaced by `children`.
     def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
       return self if children.empty?
       raise UnsupportedError.new("#{self.class} does not implement with_new_children")
     end
 
+    # Formats this physical plan tree as a multi-line indented `String`.
     def explain : String
       String.build { |io| describe(io, 0) }
     end

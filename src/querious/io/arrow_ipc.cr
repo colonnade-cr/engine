@@ -5,26 +5,67 @@ require "../physical_plan/execution_plan"
 require "../physical_plan/channel_stream"
 
 module Querious
+  # Apache Arrow IPC (Feather v2 File and Streaming) integration for Querious.
+  #
+  # Re-exports core `Arrow::IPC` readers, writers, and metadata types alongside
+  # `ArrowIpcTable` and `ArrowIpcScanExec` for querying and writing Arrow IPC
+  # datasets through `Querious::Session`.
+  #
+  # ```
+  # session = Querious::Session.new
+  # session.register_arrow_ipc("events", "file:///data/events.arrow")
+  # batches = session.collect(session.sql("SELECT id, kind FROM events LIMIT 100"))
+  # batches.each(&.release)
+  # ```
   module ArrowIpc
+    # 6-byte magic header (`"ARROW1"`) identifying an Apache Arrow IPC File (Feather v2).
     FILE_MAGIC = Arrow::IPC::FILE_MAGIC
 
+    # Alias for `Arrow::IPC::Footer`, representing the parsed footer metadata of an Arrow IPC file.
     alias Footer = Arrow::IPC::Footer
+
+    # Alias for `Arrow::IPC::StreamWriter`, writing record batches in Arrow IPC streaming format.
     alias StreamWriter = Arrow::IPC::StreamWriter
+
+    # Alias for `Arrow::IPC::StreamReader`, reading record batches from an Arrow IPC stream.
     alias StreamReader = Arrow::IPC::StreamReader
+
+    # Alias for `Arrow::IPC::FileWriter`, writing record batches in Arrow IPC file (Feather v2) format.
     alias FileWriter = Arrow::IPC::FileWriter
+
+    # Alias for `Arrow::IPC::FileReader`, reading random-access record batches from an Arrow IPC file.
     alias FileReader = Arrow::IPC::FileReader
 
     # `Querious::TableProvider` reading an Apache Arrow IPC File (Feather v2) or
     # Arrow IPC Stream from any `ObjectStore` with projection and limit pushdown.
+    #
+    # ```
+    # store = ObjectStore::LocalObjectStore.new("/data")
+    # table = Querious::ArrowIpc::ArrowIpcTable.new(store, "events.arrow")
+    # table.file_format? # => true
+    # table.schema       # => Arrow::Schema
+    # ```
     class ArrowIpcTable
       include TableProvider
 
+      # Returns the backing object store containing the Arrow IPC resource.
       getter store : IOStore::ObjectStore
+
+      # Returns the object path within `#store`.
       getter path : String
+
+      # Returns the Arrow schema extracted from the file footer or stream header.
       getter schema : Arrow::Schema
+
+      # Returns `true` if the backing object uses Arrow IPC File (Feather v2) format,
+      # or `false` if it is an Arrow IPC stream.
       getter? file_format : Bool
+
+      # Returns the parsed IPC file footer when `#file_format?` is `true`, or `nil` for streams.
       getter footer : Footer?
 
+      # Opens `path` in `store`, detects whether it is an Arrow IPC File or Stream,
+      # and loads its schema (and footer for file format).
       def initialize(@store : IOStore::ObjectStore, @path : String)
         file_fmt = false
         parsed_footer : Footer? = nil
@@ -49,10 +90,13 @@ module Querious
         @schema = parsed_schema.not_nil!
       end
 
+      # Returns `Boundedness::Bounded` because Arrow IPC sources have finite length.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Builds an `ArrowIpcScanExec` physical plan applying optional `projection`
+      # and `fetch` limit pushdown.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -64,15 +108,40 @@ module Querious
 
     # Physical scan operator for Arrow IPC File & Stream sources with
     # projection and limit (`fetch`) pushdown.
+    #
+    # ```
+    # plan = Querious::ArrowIpc::ArrowIpcScanExec.new(
+    #   store,
+    #   "events.arrow",
+    #   table.schema,
+    #   projection: [0, 2],
+    #   fetch: 50_i64,
+    #   footer: table.footer,
+    # )
+    # ```
     class ArrowIpcScanExec < ExecutionPlan
+      # Returns the backing object store.
       getter store : IOStore::ObjectStore
+
+      # Returns the object path within `#store`.
       getter path : String
+
+      # Returns the unprojected Arrow schema of the underlying IPC source.
       getter full_schema : Arrow::Schema
+
+      # Returns the output Arrow schema after applying `#projection`.
       getter schema : Arrow::Schema
+
+      # Returns the projected column indices, or `nil` when reading all columns.
       getter projection : Array(Int32)?
+
+      # Returns the maximum number of rows to emit, or `nil` if unbounded.
       getter fetch : Int64?
+
+      # Returns the cached Arrow IPC file footer, or `nil` for streaming sources.
       getter footer : Footer?
 
+      # Creates a new Arrow IPC physical scan operator for `path` in `store`.
       def initialize(
         @store : IOStore::ObjectStore,
         @path : String,
@@ -88,14 +157,18 @@ module Querious
                   end
       end
 
+      # Returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns an empty array because a scan operator is a leaf node.
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Executes the scan for `partition` using `context`, streaming projected
+      # and limit-bounded `Arrow::RecordBatch`es followed by `Watermark::MAX`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         pool = context.memory_pool
         store = @store
@@ -138,6 +211,7 @@ module Querious
         end
       end
 
+      # Writes a human-readable single-line summary of this scan node to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         fmt = @footer ? "file" : "stream"
         parts = ["ArrowIpcScanExec(#{fmt}): #{@path.inspect}"]
@@ -192,6 +266,15 @@ module Querious
   end
 
   class Session
+    # Registers an Apache Arrow IPC File (Feather v2) or Stream at `uri` as a
+    # queryable SQL table named `name`.
+    #
+    # ```
+    # session = Querious::Session.new
+    # tbl = session.register_arrow_ipc("events", "file:///data/events.arrow")
+    # batches = session.collect(session.sql("SELECT * FROM events LIMIT 10"))
+    # batches.each(&.release)
+    # ```
     def register_arrow_ipc(name : String, uri : String) : ArrowIpc::ArrowIpcTable
       store, path = @object_stores.resolve(uri)
       tbl = ArrowIpc::ArrowIpcTable.new(store, path)
@@ -199,6 +282,14 @@ module Querious
       tbl
     end
 
+    # Executes `plan` and writes its output stream to `uri` in Apache Arrow IPC
+    # File format (`file_format: true`) or Streaming format (`file_format: false`),
+    # returning the total number of rows written.
+    #
+    # ```
+    # session = Querious::Session.new
+    # rows = session.write_arrow_ipc(session.sql("SELECT 1 AS id"), "mem:///out.arrow")
+    # ```
     def write_arrow_ipc(
       plan : LogicalPlan | LogicalPlanBuilder,
       uri : String,

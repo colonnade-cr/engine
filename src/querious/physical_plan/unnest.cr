@@ -7,12 +7,31 @@ module Querious
     # `list_column_index` so each input row emits `0..N` output rows (one per
     # list element; null or empty lists emit 0 rows), repeating all non-list
     # columns via `Arrow::Kernels.take`.
+    #
+    # ```
+    # # Given an input schema [id: Int64, tags: List(Utf8View)]
+    # unnest = Querious::Physical::UnnestExec.new(source, 1, "tag")
+    # unnest.schema.column_names # => ["id", "tag"]
+    # batches = unnest.execute(0, ctx).collect_batches
+    # ```
     class UnnestExec < ExecutionPlan
+      # Returns the upstream execution plan containing the list column.
       getter input : ExecutionPlan
+
+      # Returns the zero-based index of the `ListArray` column to explode.
       getter list_column_index : Int32
+
+      # Returns the output field name replacing the exploded list column.
       getter output_column_name : String
+
+      # Returns the output Arrow schema with the list column replaced by its nullable element type.
       getter schema : Arrow::Schema
 
+      # Creates a new `UnnestExec` exploding column `list_column_index` of `input`
+      # into scalar rows named `output_column_name`.
+      #
+      # Raises `IndexOutOfBoundsError` if `list_column_index` is outside `input.schema`,
+      # or `TypeError` if the referenced column does not have a `List` data type.
       def initialize(
         @input : ExecutionPlan,
         @list_column_index : Int32,
@@ -42,22 +61,31 @@ module Querious
         @schema = Arrow::Schema.new(out_fields)
       end
 
+      # Returns the boundedness inherited from `#input`.
       def boundedness : Boundedness
         @input.boundedness
       end
 
+      # Returns the output partitioning preserved from `#input`.
       def output_partitioning : Partitioning
         @input.output_partitioning
       end
 
+      # Returns the single child plan (`[input]`).
       def children : Array(ExecutionPlan)
         [@input] of ExecutionPlan
       end
 
+      # Returns a copy of this unnest operator with its child plan replaced.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         UnnestExec.new(children[0], @list_column_index, @output_column_name)
       end
 
+      # Executes the streaming `UNNEST` expansion on `partition`.
+      #
+      # ```
+      # batches = unnest.execute(0, ctx).collect_batches
+      # ```
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         UnnestStream.new(
           @input.execute(partition, context),
@@ -67,6 +95,7 @@ module Querious
         )
       end
 
+      # Writes a human-readable representation of this operator and its input to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "UnnestExec: col=@#{@list_column_index} AS #{@output_column_name}")
         @input.describe(io, indent + 1)

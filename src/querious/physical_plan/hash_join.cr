@@ -12,21 +12,57 @@ module Querious
     # then streams probe batches one-by-one without concatenating the probe side.
     # Uses zero-copy single-key probing (bypassing `RowEncoder`) and zero-copy
     # probe column retention when every probe row matches 1:1 in order.
+    #
+    # ```
+    # out_schema = Arrow::Schema.new(left_plan.schema.fields + right_plan.schema.fields)
+    # join = Querious::Physical::HashJoinExec.new(
+    #   left_plan,
+    #   right_plan,
+    #   [0],
+    #   [0],
+    #   Querious::JoinType::Inner,
+    #   out_schema,
+    # )
+    # stream = join.execute(0, Querious::TaskContext.new)
+    # ```
     class HashJoinExec < ExecutionPlan
+      # Left input physical plan.
       getter left : ExecutionPlan
+
+      # Right input physical plan.
       getter right : ExecutionPlan
+
+      # Zero-based join key column indices in `left.schema`.
       getter left_key_indices : Array(Int32)
+
+      # Zero-based join key column indices in `right.schema`.
       getter right_key_indices : Array(Int32)
+
+      # Join semantics (`Inner`, `Left`, `Right`, `Full`, `LeftSemi`, `LeftAnti`).
       getter join_type : JoinType
+
+      # Unprojected join output schema prior to applying `output_projection`.
       getter full_schema : Arrow::Schema
+
+      # Effective output schema after applying any `output_projection`.
       getter schema : Arrow::Schema
+
+      # Returns `true` when `left` is materialized as the build side and `right` is streamed as the probe side.
       getter? build_left : Bool
+
+      # Returns `true` when dictionary-encoded string/binary columns should be preserved in output batches.
       getter? preserve_dictionary : Bool
+
+      # Optional list of column indices into `full_schema` fused into join output materialization.
       getter output_projection : Array(Int32)?
 
       @build_mutex = Sync::Mutex.new
       @shared_builds = {} of UInt64 => SharedBuildCoordinator
 
+      # Creates a build-probe hash join operator between `left` and `right` on
+      # `left_key_indices` = `right_key_indices`.
+      #
+      # Raises `ArgumentError` if any index in `output_projection` is out of bounds.
       def initialize(
         @left : ExecutionPlan,
         @right : ExecutionPlan,
@@ -52,14 +88,18 @@ module Querious
         end
       end
 
+      # Returns the boundedness of the streaming probe side.
       def boundedness : Boundedness
         @build_left ? @right.boundedness : @left.boundedness
       end
 
+      # Returns the output partitioning inherited from the probe side.
       def output_partitioning : Partitioning
         @build_left ? @right.output_partitioning : @left.output_partitioning
       end
 
+      # Requires the build side to be collected into a single partition while
+      # allowing the probe side to stream with unspecified partitioning.
       def required_input_distribution : Array(Distribution)
         if @build_left
           [Distribution::SinglePartition.new, Distribution::Unspecified.new] of Distribution
@@ -68,6 +108,9 @@ module Querious
         end
       end
 
+      # Rebuilds this join operator with replacement `[left, right]` children
+      # while preserving keys, join type, schema, build side, dictionary mode,
+      # and output projection.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         HashJoinExec.new(
           children[0],
@@ -82,6 +125,8 @@ module Querious
         )
       end
 
+      # Enables or disables dictionary preservation on join outputs and safely
+      # propagates the hint to the probe child when probe join keys are non-string.
       def with_preserve_dictionary(enabled : Bool = true) : ExecutionPlan
         # Only propagate preserve_dictionary to the probe child when probe join
         # keys are non-string/non-binary/non-dictionary (so probe keys never
@@ -122,10 +167,22 @@ module Querious
         )
       end
 
+      # Returns the two-element child array `[left, right]`.
       def children : Array(ExecutionPlan)
         [@left, @right] of ExecutionPlan
       end
 
+      # Executes the hash join for probe `partition` under `context`.
+      #
+      # When the probe side has multiple partitions and the build side has a
+      # single partition, all probe partitions automatically share one coordinated
+      # build-side hash table. Raises `ArgumentError` if `partition` is out of range.
+      #
+      # ```
+      # stream = join_exec.execute(0, context)
+      # batches = stream.collect_batches
+      # batches.each(&.release)
+      # ```
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         probe_plan = @build_left ? @right : @left
         build_plan = @build_left ? @left : @right
@@ -209,6 +266,7 @@ module Querious
         end
       end
 
+      # Writes a human-readable plan description to `io` at the given `indent` depth.
       def describe(io : IO, indent : Int32 = 0) : Nil
         pairs = @left_key_indices.zip(@right_key_indices).map do |li, ri|
           "#{@left.schema[li].name}@#{li} = #{@right.schema[ri].name}@#{ri}"

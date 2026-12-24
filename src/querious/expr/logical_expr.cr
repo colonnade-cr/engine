@@ -4,9 +4,16 @@ require "querious-common"
 
 module Querious
   # Type unification rules shared by logical analysis and physical compilation.
+  #
+  # ```
+  # dt = Querious::TypeCoercion.common_type(Arrow::DataType.int32, Arrow::DataType.float64)
+  # dt == Arrow::DataType.float64 # => true
+  # ```
   module TypeCoercion
     extend self
 
+    # Computes the widest common `Arrow::DataType` that can losslessly represent
+    # values of both `a` and `b`, raising `TypeError` when incompatible.
     def common_type(a : Arrow::DataType, b : Arrow::DataType) : Arrow::DataType
       return a if a == b
       return b if a.kind.null?
@@ -88,7 +95,9 @@ module Querious
     abstract def nullable?(schema : Arrow::Schema) : Bool
     # Returns the default output column name for this expression.
     abstract def output_name : String
+    # Returns `true` if `other` is structurally identical to this expression.
     abstract def ==(other : LogicalExpr) : Bool
+    # Formats a SQL-like human-readable representation of this expression to `io`.
     abstract def to_s(io : IO) : Nil
 
     # Yields the name of every column referenced anywhere inside this expression tree.
@@ -126,6 +135,7 @@ module Querious
       acc
     end
 
+    # :nodoc:
     protected def collect_conjuncts(acc : Array(LogicalExpr)) : Nil
       if self.is_a?(BinaryExpr) && self.op.and?
         self.left.collect_conjuncts(acc)
@@ -147,78 +157,97 @@ module Querious
 
     # --- Fluent Expression DSL ---
 
+    # Builds an addition expression (`self + other`).
     def +(other : LogicalExpr | ScalarValue::RawValue) : LogicalExpr
       BinaryExpr.new(self, BinaryOp::Add, wrap_operand(other))
     end
 
+    # Builds a subtraction expression (`self - other`).
     def -(other : LogicalExpr | ScalarValue::RawValue) : LogicalExpr
       BinaryExpr.new(self, BinaryOp::Sub, wrap_operand(other))
     end
 
+    # Builds a multiplication expression (`self * other`).
     def *(other : LogicalExpr | ScalarValue::RawValue) : LogicalExpr
       BinaryExpr.new(self, BinaryOp::Mul, wrap_operand(other))
     end
 
+    # Builds a division expression (`self / other`).
     def /(other : LogicalExpr | ScalarValue::RawValue) : LogicalExpr
       BinaryExpr.new(self, BinaryOp::Div, wrap_operand(other))
     end
 
+    # Builds an equality predicate (`self = other`).
     def eq(other : LogicalExpr | ScalarValue::RawValue) : LogicalExpr
       BinaryExpr.new(self, BinaryOp::Eq, wrap_operand(other))
     end
 
+    # Builds an inequality predicate (`self != other`).
     def neq(other : LogicalExpr | ScalarValue::RawValue) : LogicalExpr
       BinaryExpr.new(self, BinaryOp::Neq, wrap_operand(other))
     end
 
+    # Builds a less-than predicate (`self < other`).
     def lt(other : LogicalExpr | ScalarValue::RawValue) : LogicalExpr
       BinaryExpr.new(self, BinaryOp::Lt, wrap_operand(other))
     end
 
+    # Builds a less-than-or-equal predicate (`self <= other`).
     def lte(other : LogicalExpr | ScalarValue::RawValue) : LogicalExpr
       BinaryExpr.new(self, BinaryOp::Lte, wrap_operand(other))
     end
 
+    # Builds a greater-than predicate (`self > other`).
     def gt(other : LogicalExpr | ScalarValue::RawValue) : LogicalExpr
       BinaryExpr.new(self, BinaryOp::Gt, wrap_operand(other))
     end
 
+    # Builds a greater-than-or-equal predicate (`self >= other`).
     def gte(other : LogicalExpr | ScalarValue::RawValue) : LogicalExpr
       BinaryExpr.new(self, BinaryOp::Gte, wrap_operand(other))
     end
 
+    # Operator alias for `#lt` (`self < other`).
     def <(other : LogicalExpr | ScalarValue::RawValue) : LogicalExpr
       lt(other)
     end
 
+    # Operator alias for `#lte` (`self <= other`).
     def <=(other : LogicalExpr | ScalarValue::RawValue) : LogicalExpr
       lte(other)
     end
 
+    # Operator alias for `#gt` (`self > other`).
     def >(other : LogicalExpr | ScalarValue::RawValue) : LogicalExpr
       gt(other)
     end
 
+    # Operator alias for `#gte` (`self >= other`).
     def >=(other : LogicalExpr | ScalarValue::RawValue) : LogicalExpr
       gte(other)
     end
 
+    # Builds a boolean conjunction (`self AND other`).
     def and(other : LogicalExpr | Bool) : LogicalExpr
       BinaryExpr.new(self, BinaryOp::And, wrap_operand(other))
     end
 
+    # Builds a boolean disjunction (`self OR other`).
     def or(other : LogicalExpr | Bool) : LogicalExpr
       BinaryExpr.new(self, BinaryOp::Or, wrap_operand(other))
     end
 
+    # Builds a boolean negation (`NOT self`).
     def not : LogicalExpr
       NotExpr.new(self)
     end
 
+    # Builds a `CAST(self AS target_type)` (or `TRY_CAST` when `strict` is `false`).
     def cast(target_type : Arrow::DataType, strict : Bool = true) : LogicalExpr
       CastExpr.new(self, target_type, strict)
     end
 
+    # Assigns an output column alias (`self AS name`).
     def alias(name : String) : LogicalExpr
       AliasExpr.new(self, name)
     end
@@ -230,9 +259,13 @@ module Querious
 
   # Reference to an input column by `name` (with optional table/alias `qualifier`).
   class ColumnExpr < LogicalExpr
+    # Unqualified column name.
     getter name : String
+
+    # Optional table or subquery alias qualifier.
     getter qualifier : String?
 
+    # Creates a column reference for `name` with optional `qualifier`.
     def initialize(@name : String, @qualifier : String? = nil)
     end
 
@@ -268,9 +301,12 @@ module Querious
     end
   end
 
+  # Constant scalar literal expression wrapping a typed `ScalarValue`.
   class LiteralExpr < LogicalExpr
+    # Wrapped typed scalar constant value.
     getter value : ScalarValue
 
+    # Creates a `LiteralExpr` holding `value`.
     def initialize(@value : ScalarValue)
     end
 
@@ -303,11 +339,18 @@ module Querious
     end
   end
 
+  # Binary arithmetic, comparison, or boolean expression (`left op right`).
   class BinaryExpr < LogicalExpr
+    # Left-hand operand expression.
     getter left : LogicalExpr
+
+    # Binary operator (`Add`, `Eq`, `And`, etc.).
     getter op : BinaryOp
+
+    # Right-hand operand expression.
     getter right : LogicalExpr
 
+    # Creates a `BinaryExpr` combining `left` and `right` with `op`.
     def initialize(@left : LogicalExpr, @op : BinaryOp, @right : LogicalExpr)
     end
 
@@ -378,9 +421,12 @@ module Querious
     end
   end
 
+  # Logical boolean negation expression (`NOT expr`).
   class NotExpr < LogicalExpr
+    # Inner boolean expression being negated.
     getter expr : LogicalExpr
 
+    # Creates a `NotExpr` negating `expr`.
     def initialize(@expr : LogicalExpr)
     end
 
@@ -417,11 +463,18 @@ module Querious
     end
   end
 
+  # Type conversion expression (`CAST(expr AS target_type)` or `TRY_CAST`).
   class CastExpr < LogicalExpr
+    # Input expression to cast.
     getter expr : LogicalExpr
+
+    # Target `Arrow::DataType` to cast into.
     getter target_type : Arrow::DataType
+
+    # When `true`, conversion failures raise an error; when `false` (`TRY_CAST`), they yield `NULL`.
     getter? strict : Bool
 
+    # Creates a `CastExpr` casting `expr` to `target_type`.
     def initialize(@expr : LogicalExpr, @target_type : Arrow::DataType, @strict : Bool = true)
     end
 
@@ -454,10 +507,15 @@ module Querious
     end
   end
 
+  # Output column naming expression (`expr AS name`).
   class AliasExpr < LogicalExpr
+    # Inner expression being aliased.
     getter expr : LogicalExpr
+
+    # Output alias name assigned to the column.
     getter name : String
 
+    # Creates an `AliasExpr` naming `expr` as `name`.
     def initialize(@expr : LogicalExpr, @name : String)
     end
 
@@ -490,6 +548,7 @@ module Querious
     end
   end
 
+  # Extended SQL binary operators (modulo, concatenation, bitwise, null-safe distinct).
   enum ExtendedBinaryOp : UInt8
     Mod
     Concat
@@ -501,6 +560,7 @@ module Querious
     IsDistinctFrom
     IsNotDistinctFrom
 
+    # Returns the SQL operator symbol string (e.g. `"%"`, `"||"`, `"IS DISTINCT FROM"`).
     def symbol : String
       case self
       when .mod?                  then "%"
@@ -516,20 +576,29 @@ module Querious
       end
     end
 
+    # Returns `true` if this operator is a bitwise integer operation (`&`, `|`, `^`, `<<`, `>>`).
     def bitwise? : Bool
       bit_and? || bit_or? || bit_xor? || shift_left? || shift_right?
     end
 
+    # Returns `true` if this operator is `IS DISTINCT FROM` or `IS NOT DISTINCT FROM`.
     def distinct? : Bool
       is_distinct_from? || is_not_distinct_from?
     end
   end
 
+  # Logical expression for `ExtendedBinaryOp` operations (`%`, `||`, bitwise, `IS [NOT] DISTINCT FROM`).
   class ExtendedBinaryExpr < LogicalExpr
+    # Left-hand operand expression.
     getter left : LogicalExpr
+
+    # Extended binary operator.
     getter op : ExtendedBinaryOp
+
+    # Right-hand operand expression.
     getter right : LogicalExpr
 
+    # Creates an `ExtendedBinaryExpr` combining `left` and `right` with `op`.
     def initialize(@left : LogicalExpr, @op : ExtendedBinaryOp, @right : LogicalExpr)
     end
 
@@ -593,10 +662,16 @@ module Querious
 
   # Logical `IS [NOT] TRUE` / `IS [NOT] FALSE` predicate (always non-null boolean).
   class IsBoolExpr < LogicalExpr
+    # Inner boolean expression tested against `#expected?`.
     getter expr : LogicalExpr
+
+    # Target boolean value (`true` for `IS TRUE`, `false` for `IS FALSE`).
     getter? expected : Bool
+
+    # Whether the predicate is negated (`IS NOT TRUE` / `IS NOT FALSE`).
     getter? negated : Bool
 
+    # Creates an `IsBoolExpr` testing whether `expr` equals `expected` (or does not when `negated`).
     def initialize(@expr : LogicalExpr, @expected : Bool, @negated : Bool = false)
     end
 
@@ -635,8 +710,10 @@ module Querious
 
   # Logical `ARRAY[e1, e2, ...]` constructor producing a `List<T>` column.
   class ArrayLiteralExpr < LogicalExpr
+    # Element expressions forming the list literal.
     getter elements : Array(LogicalExpr)
 
+    # Creates an `ArrayLiteralExpr` containing `elements`.
     def initialize(@elements : Array(LogicalExpr))
     end
 
@@ -676,9 +753,13 @@ module Querious
 
   # Logical 1-based subscript `expr[index]` on `List` or `Map` columns.
   class SubscriptExpr < LogicalExpr
+    # Target `List` or `Map` expression.
     getter expr : LogicalExpr
+
+    # Subscript index (1-based for `List`) or key expression (for `Map`).
     getter index : LogicalExpr
 
+    # Creates a `SubscriptExpr` indexing `expr` by `index`.
     def initialize(@expr : LogicalExpr, @index : LogicalExpr)
     end
 
@@ -720,9 +801,13 @@ module Querious
 
   # Logical struct field extraction `s.field` on `Struct` columns.
   class GetFieldExpr < LogicalExpr
+    # Target `Struct` expression.
     getter expr : LogicalExpr
+
+    # Name of the struct field to extract.
     getter field_name : String
 
+    # Creates a `GetFieldExpr` extracting `field_name` from `expr`.
     def initialize(@expr : LogicalExpr, @field_name : String)
     end
 

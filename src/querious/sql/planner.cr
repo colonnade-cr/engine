@@ -5,9 +5,18 @@ require "../expr/window_expr"
 require "../physical_plan/sort"
 
 module Querious
+  # SQL-to-relational planning layer translating `SqlParser` AST nodes into
+  # `Querious::LogicalPlan` trees.
   module SQL
     # Translates a parsed `SqlParser::Statement` into a `Querious::LogicalPlan`
     # using the active `Session`'s catalogs, schemas, and UDF registry.
+    #
+    # ```
+    # session = Querious::Session.new
+    # stmt = SqlParser::Parser.parse("SELECT 1 + 2 AS total")
+    # plan = Querious::SQL::SqlToRel.new(session).plan_statement(stmt)
+    # plan.schema[0].name # => "total"
+    # ```
     class SqlToRel
       private alias Span = SqlParser::Span
       private alias ParseError = SqlParser::ParseError
@@ -139,9 +148,20 @@ module Querious
       @ctes = {} of String => LogicalPlan
       @subq_counter = 0
 
+      # Creates a SQL planner bound to `session` for catalog, view, config, and
+      # UDF/UDAF/UDWF/UDTF resolution.
       def initialize(@session : Session)
       end
 
+      # Plans a top-level `SqlParser::Statement` (such as `SELECT`, `EXPLAIN`,
+      # `CREATE TABLE/VIEW`, `DROP`, `INSERT`, `COPY`, `SHOW`, `DESCRIBE`, or
+      # `SET`) into a `Querious::LogicalPlan`.
+      #
+      # ```
+      # session = Querious::Session.new
+      # stmt = SqlParser::Parser.parse("SELECT 42 AS answer")
+      # plan = Querious::SQL::SqlToRel.new(session).plan_statement(stmt)
+      # ```
       def plan_statement(stmt : Statement) : LogicalPlan
         case stmt
         when QueryStatement
@@ -670,6 +690,15 @@ module Querious
         Plan::Values.from_rows(planned_rows, column_aliases)
       end
 
+      # Plans a `SqlParser::Query` (including `WITH` / `WITH RECURSIVE` CTEs,
+      # `VALUES`, set operations, `SELECT`, `ORDER BY`, `LIMIT`, and `OFFSET`)
+      # into a `Querious::LogicalPlan`.
+      #
+      # ```
+      # session = Querious::Session.new
+      # stmt = SqlParser::Parser.parse("SELECT 1 AS n").as(SqlParser::QueryStatement)
+      # plan = Querious::SQL::SqlToRel.new(session).plan_query(stmt.query)
+      # ```
       def plan_query(query : Query) : LogicalPlan
         saved_ctes = @ctes.dup
         begin

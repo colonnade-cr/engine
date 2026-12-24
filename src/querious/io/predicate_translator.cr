@@ -7,9 +7,24 @@ module Querious
     # Canonical translator from `Querious::LogicalExpr` filter expressions to
     # unified `Arrow::Predicate` trees shared across Parquet, ORC, Vortex,
     # Delta Lake, Apache Iceberg, and DuckLake adapters.
+    #
+    # ```
+    # filter = Querious::BinaryExpr.new(
+    #   Querious::ColumnExpr.new("age"),
+    #   Querious::BinaryOp::Gte,
+    #   Querious::LiteralExpr.new(Querious::ScalarValue.int64(21_i64)),
+    # )
+    # preds = Querious::IOFormat::PredicateTranslator.to_predicates([filter], schema)
+    # ```
     module PredicateTranslator
       extend self
 
+      # Translates all prunable expressions in `filters` into `Arrow::Predicate`
+      # objects typed against `schema`, skipping expressions that cannot be pushed down.
+      #
+      # ```
+      # preds = Querious::IOFormat::PredicateTranslator.to_predicates(filters, schema)
+      # ```
       def to_predicates(
         filters : Enumerable(LogicalExpr),
         schema : Arrow::Schema,
@@ -23,6 +38,8 @@ module Querious
         out
       end
 
+      # Translates a single `LogicalExpr` into an `Arrow::Predicate` typed against
+      # `schema`, or returns `nil` if `expr` is not representable as a storage predicate.
       def to_predicate(
         expr : LogicalExpr,
         schema : Arrow::Schema,
@@ -30,6 +47,8 @@ module Querious
         expr_to_predicate(expr, schema)
       end
 
+      # Returns `true` if `expr` has a structure supported for storage-level pruning
+      # (comparisons, `IS [NOT] NULL`, `[NOT] IN` literal lists, and boolean combinations).
       def prunable_filter?(expr : LogicalExpr) : Bool
         case expr
         when NotExpr
@@ -248,7 +267,15 @@ module Querious
     # Pull-based `RecordBatchStream` adapting any `Arrow::BatchStream` with
     # cooperative cancellation, scan-byte accounting, optional bounded
     # `Watermark::MAX`, and deterministic `close`.
+    #
+    # ```
+    # stream = Querious::IOFormat::ArrowBatchStreamAdapter.new(arrow_stream, context)
+    # stream.each_batch do |batch|
+    #   batch.release
+    # end
+    # ```
     class ArrowBatchStreamAdapter < RecordBatchStream
+      # Returns the output `Arrow::Schema` of the wrapped `Arrow::BatchStream`.
       getter schema : Arrow::Schema
 
       @inner : Arrow::BatchStream
@@ -257,10 +284,15 @@ module Querious
       @closed = false
       @watermark_sent = false
 
+      # Wraps `inner` in a Querious `RecordBatchStream` using `context` for
+      # cancellation checks and scan-byte accounting. When `bounded` is `true`,
+      # emits `Watermark::MAX` before `EndOfStream`.
       def initialize(@inner : Arrow::BatchStream, @context : TaskContext, @bounded : Bool = true)
         @schema = @inner.schema
       end
 
+      # Pulls the next `StreamMessage` from the underlying stream, returning an
+      # `Arrow::RecordBatch`, `Watermark::MAX`, `EndOfStream`, or `StreamError`.
       def next_message : StreamMessage
         return EndOfStream.new if @closed
         if @context.cancellation.cancelled?
@@ -291,6 +323,7 @@ module Querious
         StreamError.new(ex)
       end
 
+      # Idempotently closes this adapter and its underlying `Arrow::BatchStream`.
       def close : Nil
         return if @closed
         @closed = true

@@ -5,9 +5,25 @@ require "./accumulator"
 module Querious
   # Stateful streaming accumulator supporting both insertions (`+1`) and
   # retractions (`-1`) for `EMIT CHANGES` continuous queries.
+  #
+  # ```
+  # acc = Querious::RetractableAccumulatorFactory.create(
+  #   Querious::AggregateFunc::Sum,
+  #   Arrow::DataType.int64,
+  # )
+  # values = Arrow::Int64Array.from_values([10_i64, 5_i64])
+  # ops = Arrow::Int8Array.from_values([1_i8, -1_i8])
+  # group_ids = [0_i32, 0_i32]
+  # acc.apply_batch(values, ops, group_ids.to_unsafe, 2, 1)
+  # acc.value_for_group(0).value # => 5_i64
+  # ```
   abstract class RetractableAccumulator
+    # Returns the Arrow `DataType` of the accumulated output values.
     abstract def output_type : Arrow::DataType
 
+    # Applies a batch of insertions (`ops[i] >= 0` or `ops.nil?`) and
+    # retractions (`ops[i] < 0`) across `row_count` rows, routing each row `i`
+    # to `group_ids[i]` within `0...total_groups`.
     abstract def apply_batch(
       values : Arrow::ColumnArray?,
       ops : Arrow::Int8Array?,
@@ -16,6 +32,7 @@ module Querious
       total_groups : Int32,
     ) : Nil
 
+    # Returns the current aggregated `ScalarValue` for group `gid`.
     abstract def value_for_group(gid : Int32) : ScalarValue
 
     # Materializes values for an explicit list of `ScalarValue`s (previous or new states).
@@ -64,21 +81,38 @@ module Querious
       end
     end
 
+    # Releases any internal buffers or state held by this accumulator.
     def release : Nil
     end
   end
 
+  # Retractable `COUNT(*)` and `COUNT(col)` streaming accumulator.
+  #
+  # Tracks signed row counts per group as insertions (`+1`) and retractions
+  # (`-1`) arrive.
+  #
+  # ```
+  # acc = Querious::RetractableCountAccumulator.new(count_all: true)
+  # ops = Arrow::Int8Array.from_values([1_i8, 1_i8, -1_i8])
+  # gids = [0_i32, 0_i32, 0_i32]
+  # acc.apply_batch(nil, ops, gids.to_unsafe, 3, 1)
+  # acc.value_for_group(0).value # => 1_i64
+  # ```
   class RetractableCountAccumulator < RetractableAccumulator
     @count_all : Bool
     @counts = [] of Int64
 
+    # Creates a retractable count accumulator. Set `count_all` to `true` for
+    # `COUNT(*)` or `false` to skip null values (`COUNT(col)`).
     def initialize(@count_all : Bool)
     end
 
+    # Returns `Arrow::DataType.int64`.
     def output_type : Arrow::DataType
       Arrow::DataType.int64
     end
 
+    # Applies insertions and retractions to per-group counts.
     def apply_batch(
       values : Arrow::ColumnArray?,
       ops : Arrow::Int8Array?,
@@ -100,19 +134,25 @@ module Querious
       end
     end
 
+    # Returns the current `Int64` count for group `gid` (defaults to `0`).
     def value_for_group(gid : Int32) : ScalarValue
       ScalarValue.from(gid < @counts.size ? @counts[gid] : 0_i64)
     end
   end
 
+  # Retractable `SUM(col)` streaming accumulator widening `Src` values into `Acc`.
+  #
+  # Returns `NULL` for groups whose active non-null count drops to zero.
   class RetractableSumAccumulator(Src, Acc) < RetractableAccumulator
     @sums = [] of Acc
     @counts = [] of Int64
 
+    # Returns the Arrow `DataType` corresponding to the accumulator type `Acc`.
     def output_type : Arrow::DataType
       Arrow::PrimitiveArray(Acc).default_data_type
     end
 
+    # Adds inserted values and subtracts retracted values per group.
     def apply_batch(
       values : Arrow::ColumnArray?,
       ops : Arrow::Int8Array?,
@@ -152,6 +192,7 @@ module Querious
       end
     end
 
+    # Returns the accumulated sum for group `gid`, or `NULL` if no active rows remain.
     def value_for_group(gid : Int32) : ScalarValue
       if gid < @counts.size && @counts[gid] > 0
         ScalarValue.from(@sums[gid])
@@ -161,14 +202,19 @@ module Querious
     end
   end
 
+  # Retractable `AVG(col)` streaming accumulator maintaining running sums and counts.
+  #
+  # Always produces `Float64`, returning `NULL` when a group has zero active rows.
   class RetractableAvgAccumulator(Src) < RetractableAccumulator
     @sums = [] of Float64
     @counts = [] of Int64
 
+    # Returns `Arrow::DataType.float64`.
     def output_type : Arrow::DataType
       Arrow::DataType.float64
     end
 
+    # Updates running sums and active row counts for inserted and retracted values.
     def apply_batch(
       values : Arrow::ColumnArray?,
       ops : Arrow::Int8Array?,
@@ -199,6 +245,7 @@ module Querious
       end
     end
 
+    # Returns the current `Float64` average for group `gid`, or `NULL` if empty.
     def value_for_group(gid : Int32) : ScalarValue
       if gid < @counts.size && @counts[gid] > 0
         ScalarValue.from(@sums[gid] / @counts[gid].to_f64)
@@ -215,13 +262,17 @@ module Querious
     @data_type : Arrow::DataType
     @multisets = [] of Hash(T, Int32)
 
+    # Creates a retractable extremum accumulator for values of type `T`.
+    # Set `is_min` to `true` for `MIN` or `false` for `MAX`.
     def initialize(@is_min : Bool, @data_type : Arrow::DataType = Arrow::PrimitiveArray(T).default_data_type)
     end
 
+    # Returns the configured Arrow `DataType` of the extremum values.
     def output_type : Arrow::DataType
       @data_type
     end
 
+    # Increments or decrements value multiplicities in each group's multiset.
     def apply_batch(
       values : Arrow::ColumnArray?,
       ops : Arrow::Int8Array?,
@@ -257,6 +308,7 @@ module Querious
       end
     end
 
+    # Returns the current minimum or maximum value in group `gid`, or `NULL` if empty.
     def value_for_group(gid : Int32) : ScalarValue
       return ScalarValue.null(@data_type) if gid >= @multisets.size
       ms = @multisets[gid]
@@ -272,9 +324,29 @@ module Querious
     end
   end
 
+  # Factory constructing `RetractableAccumulator` instances for streaming
+  # aggregates (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`).
+  #
+  # ```
+  # acc = Querious::RetractableAccumulatorFactory.create(
+  #   Querious::AggregateFunc::Avg,
+  #   Arrow::DataType.float64,
+  # )
+  # acc.output_type # => Arrow::DataType.float64
+  # ```
   module RetractableAccumulatorFactory
     extend self
 
+    # Instantiates the matching `RetractableAccumulator` for `func` and optional
+    # input column `arg_type`. Raises `TypeError` if a required argument type is
+    # missing, or `UnsupportedError` if the aggregate/type pair is not retractable.
+    #
+    # ```
+    # acc = Querious::RetractableAccumulatorFactory.create(
+    #   Querious::AggregateFunc::CountAll,
+    #   nil,
+    # )
+    # ```
     def create(func : AggregateFunc, arg_type : Arrow::DataType?) : RetractableAccumulator
       case func
       when .count_all?

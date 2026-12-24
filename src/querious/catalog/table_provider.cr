@@ -17,12 +17,29 @@ module Querious
   end
 
   # Per-column statistics for cost-based optimization (CBO).
+  #
+  # ```
+  # stats = Querious::ColumnStatistics.new(
+  #   min_value: Querious::ScalarValue.from(1_i64),
+  #   max_value: Querious::ScalarValue.from(1000_i64),
+  #   null_count: 0_i64,
+  #   distinct_count: 500_i64,
+  # )
+  # ```
   struct ColumnStatistics
+    # Minimum non-null value observed in the column, if known.
     getter min_value : ScalarValue?
+
+    # Maximum non-null value observed in the column, if known.
     getter max_value : ScalarValue?
+
+    # Number of null values in the column, if known.
     getter null_count : Int64?
+
+    # Estimated or exact number of distinct non-null values, if known.
     getter distinct_count : Int64?
 
+    # Creates a `ColumnStatistics` summary with optional min/max/null/distinct metadata.
     def initialize(
       @min_value : ScalarValue? = nil,
       @max_value : ScalarValue? = nil,
@@ -34,11 +51,21 @@ module Querious
 
   # Table-level & per-column statistics used by CBO rules (join build-side,
   # join ordering, selectivity estimation).
+  #
+  # ```
+  # stats = Querious::TableStatistics.new(row_count: 10_000_i64, total_byte_size: 320_000_i64)
+  # ```
   struct TableStatistics
+    # Estimated or exact number of rows in the table, if known.
     getter row_count : Int64?
+
+    # Estimated or exact uncompressed size in bytes, if known.
     getter total_byte_size : Int64?
+
+    # Per-column statistics keyed by column name.
     getter column_statistics : Hash(String, ColumnStatistics)
 
+    # Creates a `TableStatistics` summary for a table provider.
     def initialize(
       @row_count : Int64? = nil,
       @total_byte_size : Int64? = nil,
@@ -46,6 +73,7 @@ module Querious
     )
     end
 
+    # Returns the `ColumnStatistics` for column `name`, or `nil` if unavailable.
     def column(name : String) : ColumnStatistics?
       @column_statistics[name]?
     end
@@ -108,17 +136,30 @@ module Querious
   end
 
   # User-Defined Table Function (UDTF) contract (`SELECT * FROM my_udtf(arg1, arg2)`).
+  #
+  # ```
+  # udtf = Querious::BlockTableFunction.new("single_row") do |args, pool|
+  #   Querious::MemoryTable.new(schema, batches)
+  # end
+  # session.register_udtf(udtf)
+  # ```
   module TableFunction
+    # Returns the SQL function name under which this UDTF is invoked.
     abstract def name : String
+
+    # Invokes the table function with literal `args` and returns a `TableProvider`.
     abstract def call(args : Array(ScalarValue), pool : Arrow::MemoryPool) : TableProvider
   end
 
+  # Block-backed `TableFunction` implementation for registering ad-hoc UDTFs.
   class BlockTableFunction
     include TableFunction
 
+    # SQL name of the registered table function.
     getter name : String
     @fn : Proc(Array(ScalarValue), Arrow::MemoryPool, TableProvider)
 
+    # Creates a block-backed `TableFunction` named `name`.
     def initialize(
       @name : String,
       &block : Array(ScalarValue), Arrow::MemoryPool -> TableProvider
@@ -126,6 +167,7 @@ module Querious
       @fn = block
     end
 
+    # Evaluates the stored block with `args` and `pool` to produce a `TableProvider`.
     def call(args : Array(ScalarValue), pool : Arrow::MemoryPool) : TableProvider
       @fn.call(args, pool)
     end

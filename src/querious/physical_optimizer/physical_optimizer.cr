@@ -8,11 +8,30 @@ require "../physical_plan/values"
 require "../physical_plan/advanced_operators"
 
 module Querious
+  # Configuration parameters passed to every `PhysicalOptimizerRule` during
+  # physical plan optimization.
+  #
+  # ```
+  # config = Querious::PhysicalOptimizerConfig.new(
+  #   target_partitions: 4,
+  #   coalesce_batches: true,
+  #   batch_size: 8_192,
+  # )
+  # config.target_partitions # => 4
+  # ```
   struct PhysicalOptimizerConfig
+    # Desired parallelism (number of partitions) for sharded scans and hash shuffles.
     getter target_partitions : Int32
+
+    # Returns `true` when `PhysicalOptimizerRules::CoalesceBatches` should wrap
+    # selective operators (`FilterExec`, `HashJoinExec`) in `CoalesceBatchesExec`.
     getter? coalesce_batches : Bool
+
+    # Target row count per batch used by `CoalesceBatchesExec`.
     getter batch_size : Int32
 
+    # Creates a `PhysicalOptimizerConfig` with `target_partitions` (>= 1),
+    # optional `coalesce_batches`, and `batch_size` (>= 1).
     def initialize(
       @target_partitions : Int32 = 1,
       @coalesce_batches : Bool = false,
@@ -24,14 +43,47 @@ module Querious
   end
 
   # Extensible physical optimization rule contract.
+  #
+  # Implement `#name` and `#optimize` and register custom rules via
+  # `PhysicalOptimizer#add_rule`.
+  #
+  # ```
+  # struct MyCustomRule
+  #   include Querious::PhysicalOptimizerRule
+  #
+  #   def name : String
+  #     "my_custom_rule"
+  #   end
+  #
+  #   def optimize(plan : Querious::ExecutionPlan, config : Querious::PhysicalOptimizerConfig) : Querious::ExecutionPlan
+  #     plan
+  #   end
+  # end
+  # ```
   module PhysicalOptimizerRule
+    # Returns the unique snake_case identifier of this optimization rule.
     abstract def name : String
+
+    # Rewrites or validates `plan` according to `config` and returns the
+    # resulting `ExecutionPlan`.
     abstract def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
   end
 
+  # Ordered pipeline of `PhysicalOptimizerRule` passes applied to a physical
+  # `ExecutionPlan` prior to execution.
+  #
+  # ```
+  # optimizer = Querious::PhysicalOptimizer.default
+  # config = Querious::PhysicalOptimizerConfig.new(target_partitions: 4)
+  # optimized = optimizer.optimize(plan, config)
+  # ```
   class PhysicalOptimizer
+    # Ordered list of `PhysicalOptimizerRule`s executed sequentially by `#optimize`.
     getter rules : Array(PhysicalOptimizerRule)
 
+    # Builds a `PhysicalOptimizer` pre-populated with Querious's standard rule
+    # suite (validation, projection/limit/join pushdowns, two-phase aggregation,
+    # distribution/sorting enforcement, batch coalescing, and dictionary preservation).
     def self.default : PhysicalOptimizer
       new([
         PhysicalOptimizerRules::StreamingPlanValidator.new,
@@ -49,13 +101,17 @@ module Querious
       ] of PhysicalOptimizerRule)
     end
 
+    # Creates a `PhysicalOptimizer` running the specified `rules` in order.
     def initialize(@rules : Array(PhysicalOptimizerRule))
     end
 
+    # Appends `rule` to the end of `#rules`.
     def add_rule(rule : PhysicalOptimizerRule) : Nil
       @rules << rule
     end
 
+    # Applies every rule in `#rules` sequentially to `plan` using `config` and
+    # returns the optimized `ExecutionPlan`.
     def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
       current = plan
       @rules.each do |rule|
@@ -65,15 +121,24 @@ module Querious
     end
   end
 
+  # Built-in physical optimization rules run by `PhysicalOptimizer.default`.
   module PhysicalOptimizerRules
-    # 1. Rejects invalid blocking operators over unbounded streams at plan time.
+    # Rejects invalid blocking operators (such as `SortExec` or unwindowed
+    # non-`EMIT CHANGES` `HashAggregateExec`) over unbounded streams at plan time.
     struct StreamingPlanValidator
       include PhysicalOptimizerRule
 
+      # Creates a `StreamingPlanValidator` rule instance.
+      def initialize
+      end
+
+      # Returns `"streaming_plan_validator"`.
       def name : String
         "streaming_plan_validator"
       end
 
+      # Validates `plan` recursively, raising `UnsupportedError` on invalid
+      # blocking operators over unbounded inputs; returns `plan` unchanged.
       def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
         validate(plan)
         plan
@@ -99,15 +164,21 @@ module Querious
       end
     end
 
-    # 1a. Removes no-op identity `ProjectionExec` operators (e.g. `SELECT *`)
-    #     where output columns match input indices 0..N-1 with identical schema.
+    # Removes no-op identity `ProjectionExec` operators (e.g. `SELECT *`)
+    # where output columns match input indices `0...N` with an identical schema.
     struct EliminateIdentityProjection
       include PhysicalOptimizerRule
 
+      # Creates an `EliminateIdentityProjection` rule instance.
+      def initialize
+      end
+
+      # Returns `"eliminate_identity_projection"`.
       def name : String
         "eliminate_identity_projection"
       end
 
+      # Rewrites `plan` bottom-up, removing redundant identity projections.
       def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
         rewrite(plan)
       end
@@ -147,14 +218,21 @@ module Querious
       end
     end
 
-    # 1a2. Folds `LimitExec(skip, fetch) -> SortExec` into bounded Top-K `SortExec(fetch: skip + fetch)`.
+    # Folds `LimitExec(skip, fetch) -> SortExec` (or `ExternalSortExec` for
+    # small limits) into a bounded Top-K `SortExec(fetch: skip + fetch)`.
     struct PushLimitIntoSort
       include PhysicalOptimizerRule
 
+      # Creates a `PushLimitIntoSort` rule instance.
+      def initialize
+      end
+
+      # Returns `"push_limit_into_sort"`.
       def name : String
         "push_limit_into_sort"
       end
 
+      # Rewrites `plan` bottom-up, pushing limits into child sort operators.
       def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
         rewrite(plan)
       end
@@ -205,17 +283,23 @@ module Querious
       end
     end
 
-    # 1a2b. Propagates `LimitExec(skip == 0, fetch: k)` down into an underlying
-    #       `FilterExec` (directly or through 1:1 `ProjectionExec`s) so `FilterExec`
-    #       can stop scanning mid-batch as soon as `k` matching rows are found.
-    #       Keeps the enclosing `LimitExec` intact for multi-partition safety.
+    # Propagates `LimitExec(skip == 0, fetch: k)` down into an underlying
+    # `FilterExec` (directly or through 1:1 `ProjectionExec`s) so `FilterExec`
+    # can stop scanning mid-batch as soon as `k` matching rows are found.
+    # Keeps the enclosing `LimitExec` intact for multi-partition safety.
     struct PushLimitIntoFilter
       include PhysicalOptimizerRule
 
+      # Creates a `PushLimitIntoFilter` rule instance.
+      def initialize
+      end
+
+      # Returns `"push_limit_into_filter"`.
       def name : String
         "push_limit_into_filter"
       end
 
+      # Rewrites `plan` bottom-up, propagating zero-skip limits into child filters.
       def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
         rewrite(plan)
       end
@@ -262,15 +346,23 @@ module Querious
       end
     end
 
-    # 1a3. Builds the hash table on the smaller input of an `Inner` `HashJoinExec`
-    #      based on `estimated_row_count` (preserving output column order).
+    # Builds the hash table on the smaller input of an `Inner` `HashJoinExec`
+    # based on `TableStatistics` / `estimated_row_count` while preserving output
+    # column order.
     struct OptimizeJoinBuildSide
       include PhysicalOptimizerRule
 
+      # Creates an `OptimizeJoinBuildSide` rule instance.
+      def initialize
+      end
+
+      # Returns `"optimize_join_build_side"`.
       def name : String
         "optimize_join_build_side"
       end
 
+      # Rewrites `plan` bottom-up, flipping `Inner` hash joins to `build_left: true`
+      # whenever the left input has a lower estimated build cost than the right.
       def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
         rewrite(plan)
       end
@@ -327,17 +419,23 @@ module Querious
       end
     end
 
-    # 1a4. Pushes column projections from `ProjectionExec` and `HashAggregateExec`
-    #      directly into an underlying `HashJoinExec#output_projection` so dropped
-    #      join-key and unused payload columns are never gathered, retained, or
-    #      dict-wrapped per batch.
+    # Pushes column projections from `ProjectionExec` and `HashAggregateExec`
+    # directly into an underlying `HashJoinExec#output_projection` so dropped
+    # join-key and unused payload columns are never gathered, retained, or
+    # dictionary-wrapped per batch.
     struct PushProjectionIntoJoin
       include PhysicalOptimizerRule
 
+      # Creates a `PushProjectionIntoJoin` rule instance.
+      def initialize
+      end
+
+      # Returns `"push_projection_into_join"`.
       def name : String
         "push_projection_into_join"
       end
 
+      # Rewrites `plan` bottom-up, pruning unused columns inside `HashJoinExec`.
       def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
         rewrite(plan)
       end
@@ -552,18 +650,24 @@ module Querious
       end
     end
 
-    # 1b. Rewrites single-stage bounded `HashAggregateExec` into two-phase
-    #     `Partial -> (Repartition) -> Final` when `target_partitions > 1`
-    #     and the input has multiple partitions (or shards `MemorySourceExec`
-    #     across `target_partitions` first), shrinking shuffle volume by orders
-    #     of magnitude!
+    # Rewrites single-stage bounded `HashAggregateExec` into two-phase
+    # `Partial -> (Repartition) -> Final` when `config.target_partitions > 1`
+    # and the input has multiple partitions (sharding leaf scans across
+    # `target_partitions` first), shrinking shuffle volume by orders of magnitude.
     struct CombinePartialFinalAggregate
       include PhysicalOptimizerRule
 
+      # Creates a `CombinePartialFinalAggregate` rule instance.
+      def initialize
+      end
+
+      # Returns `"combine_partial_final_aggregate"`.
       def name : String
         "combine_partial_final_aggregate"
       end
 
+      # Rewrites `plan` bottom-up, sharding eligible leaf scans and splitting
+      # single-stage hash aggregates into partial + final stages.
       def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
         rewrite(plan, config.target_partitions)
       end
@@ -695,16 +799,23 @@ module Querious
       end
     end
 
-    # 2. Enforces operator `required_input_distribution` by inserting
-    #    `RepartitionExec` (Hash) and `CoalescePartitionsExec` (SinglePartition)
-    #    only where needed.
+    # Enforces operator `required_input_distribution` by inserting
+    # `RepartitionExec` (`Partitioning::Hash`) and `CoalescePartitionsExec`
+    # (`Distribution::SinglePartition`) only where needed.
     struct EnforceDistribution
       include PhysicalOptimizerRule
 
+      # Creates an `EnforceDistribution` rule instance.
+      def initialize
+      end
+
+      # Returns `"enforce_distribution"`.
       def name : String
         "enforce_distribution"
       end
 
+      # Inserts minimal repartition and coalesce operators across `plan` to
+      # satisfy every node's `required_input_distribution`.
       def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
         enforce(plan, config, single_partition_hint: false)
       end
@@ -799,17 +910,24 @@ module Querious
       end
     end
 
-    # 3. Enforces operator `required_input_ordering` (inserting `SortExec` where
-    #    needed, e.g. for `SortMergeJoinExec` or `BoundedWindowAggExec`) and
-    #    eliminates redundant `SortExec` operators when input ordering already
-    #    satisfies the required sort keys.
+    # Enforces operator `required_input_ordering` (inserting `SortExec` where
+    # needed, e.g. for `SortMergeJoinExec` or `BoundedWindowAggExec`) and
+    # eliminates redundant `SortExec` operators when input ordering already
+    # satisfies the required sort keys.
     struct EnforceSorting
       include PhysicalOptimizerRule
 
+      # Creates an `EnforceSorting` rule instance.
+      def initialize
+      end
+
+      # Returns `"enforce_sorting"`.
       def name : String
         "enforce_sorting"
       end
 
+      # Rewrites `plan` bottom-up to insert required `SortExec` operators and
+      # drop redundant sorts already satisfied by upstream ordering.
       def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
         rewrite(plan)
       end
@@ -862,16 +980,23 @@ module Querious
       end
     end
 
-    # 4. Shortcuts global `COUNT(*)` over a leaf source (or pure projection over
-    #    a leaf source) with exact `TableStatistics#row_count` into a single-row
-    #    `ValuesExec`, avoiding a full table scan.
+    # Shortcuts global `COUNT(*)` over a leaf source (or pure projection over
+    # a leaf source) with exact `TableStatistics#row_count` into a single-row
+    # `ValuesExec`, avoiding a full table scan.
     struct AggregateStatistics
       include PhysicalOptimizerRule
 
+      # Creates an `AggregateStatistics` rule instance.
+      def initialize
+      end
+
+      # Returns `"aggregate_statistics"`.
       def name : String
         "aggregate_statistics"
       end
 
+      # Replaces eligible ungrouped `COUNT(*)` aggregates over exact-statistics
+      # leaf scans with a constant single-row `ValuesExec`.
       def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
         rewrite(plan)
       end
@@ -923,16 +1048,23 @@ module Querious
       end
     end
 
-    # 5. Inserts `CoalesceBatchesExec` above selective operators (`FilterExec`,
-    #    `HashJoinExec`) when `config.coalesce_batches?` is enabled so downstream
-    #    vectorized operators receive fuller batches.
+    # Inserts `CoalesceBatchesExec` above selective operators (`FilterExec`,
+    # `HashJoinExec`) when `config.coalesce_batches?` is enabled so downstream
+    # vectorized operators receive fuller batches.
     struct CoalesceBatches
       include PhysicalOptimizerRule
 
+      # Creates a `CoalesceBatches` rule instance.
+      def initialize
+      end
+
+      # Returns `"coalesce_batches"`.
       def name : String
         "coalesce_batches"
       end
 
+      # Wraps `FilterExec` and `HashJoinExec` nodes in `CoalesceBatchesExec`
+      # sized to `config.batch_size` when `config.coalesce_batches?` is `true`.
       def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
         return plan unless config.coalesce_batches?
         rewrite(plan, config.batch_size)
@@ -960,20 +1092,27 @@ module Querious
       end
     end
 
-    # 6. Pushes `with_preserve_dictionary(true)` from dictionary-aware
-    #    `HashAggregateExec` nodes (1 or 2 plain `PhysicalColumn` group keys
-    #    where all aggregate expressions are dictionary-safe) down through
-    #    verified pass-through operators into leaf scans and small-build
-    #    `HashJoinExec`s so low-cardinality UTF-8 columns stay zero-copy
-    #    `DictionaryArray`s end-to-end while `HashAggregateExec` still emits
-    #    exact `Utf8ViewArray`s matching its output schema.
+    # Pushes `with_preserve_dictionary(true)` from dictionary-aware
+    # `HashAggregateExec` nodes (1 or 2 plain `PhysicalColumn` group keys
+    # where all aggregate expressions are dictionary-safe) down through
+    # verified pass-through operators into leaf scans and small-build
+    # `HashJoinExec`s so low-cardinality UTF-8 columns stay zero-copy
+    # `DictionaryArray`s end-to-end while `HashAggregateExec` still emits
+    # exact `Utf8ViewArray`s matching its output schema.
     struct PushDictionaryPreservation
       include PhysicalOptimizerRule
 
+      # Creates a `PushDictionaryPreservation` rule instance.
+      def initialize
+      end
+
+      # Returns `"push_dictionary_preservation"`.
       def name : String
         "push_dictionary_preservation"
       end
 
+      # Rewrites `plan` bottom-up, propagating dictionary preservation hints
+      # from eligible `HashAggregateExec` nodes into their inputs.
       def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
         rewrite(plan)
       end

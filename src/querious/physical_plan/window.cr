@@ -5,16 +5,47 @@ require "querious-common"
 
 module Querious
   module Physical
+    # Compiled specification for a single SQL window function evaluated by
+    # `WindowExec`.
+    #
+    # ```
+    # dept = Querious::PhysicalColumn.new("dept", 0, Arrow::DataType.utf8_view, false)
+    # salary = Querious::PhysicalColumn.new("salary", 1, Arrow::DataType.float64, false)
+    # spec = Querious::Physical::PhysicalWindowSpec.new(
+    #   func: Querious::WindowFunc::RowNumber,
+    #   args: [] of Querious::PhysicalExpr,
+    #   partition_by: [dept] of Querious::PhysicalExpr,
+    #   order_by: [Querious::Physical::PhysicalSortExpr.new(salary, asc: false)],
+    #   output_name: "rn",
+    #   output_type: Arrow::DataType.int64,
+    # )
+    # ```
     struct PhysicalWindowSpec
+      # Window function kind (ranking, navigation, aggregate-over-window, or `WindowFunc::Udf`).
       getter func : WindowFunc
+
+      # Compiled argument expressions passed to the window function.
       getter args : Array(PhysicalExpr)
+
+      # Compiled `PARTITION BY` expressions grouping rows into independent partitions.
       getter partition_by : Array(PhysicalExpr)
+
+      # Compiled `ORDER BY` sort expressions ordering rows within each partition.
       getter order_by : Array(PhysicalSortExpr)
+
+      # Output column name appended to the `WindowExec` output schema.
       getter output_name : String
+
+      # Resolved Arrow output data type for this window column.
       getter output_type : Arrow::DataType
+
+      # Optional SQL window frame clause (`ROWS` / `RANGE` bounds).
       getter frame : SqlParser::SqlWindowFrame?
+
+      # Optional user-defined window function implementation when `func` is `WindowFunc::Udf`.
       getter udwf : WindowUDF?
 
+      # Creates a compiled physical window specification.
       def initialize(
         @func : WindowFunc,
         @args : Array(PhysicalExpr),
@@ -31,11 +62,25 @@ module Querious
     # Evaluates SQL `OVER (PARTITION BY ... ORDER BY ...)` window functions,
     # supporting multiple independent window specs in a single query without
     # disturbing row alignment.
+    #
+    # ```
+    # out_schema = Arrow::Schema.new(
+    #   input_plan.schema.fields + [Arrow::Field.new("rn", Arrow::DataType.int64, nullable: false)]
+    # )
+    # window_exec = Querious::Physical::WindowExec.new(input_plan, [spec], out_schema)
+    # stream = window_exec.execute(0, Querious::TaskContext.new)
+    # ```
     class WindowExec < ExecutionPlan
+      # Upstream physical plan producing the bounded input batches.
       getter input : ExecutionPlan
+
+      # Compiled window function specifications appended to each input row.
       getter specs : Array(PhysicalWindowSpec)
+
+      # Output Arrow schema consisting of `input.schema` fields followed by each window column.
       getter schema : Arrow::Schema
 
+      # Creates a physical window operator computing `specs` over `input`.
       def initialize(
         @input : ExecutionPlan,
         @specs : Array(PhysicalWindowSpec),
@@ -43,22 +88,36 @@ module Querious
       )
       end
 
+      # Returns the stream boundedness inherited from `input`.
       def boundedness : Boundedness
         @input.boundedness
       end
 
+      # Requires a single input partition so partitions and orderings are computed globally.
       def required_input_distribution : Array(Distribution)
         [Distribution::SinglePartition.new] of Distribution
       end
 
+      # Returns the single-element child array containing `input`.
       def children : Array(ExecutionPlan)
         [@input] of ExecutionPlan
       end
 
+      # Rebuilds this window operator with a replacement child plan while
+      # preserving `specs` and `schema`.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         WindowExec.new(children[0], @specs, @schema)
       end
 
+      # Executes all window specifications over `partition` under `context`.
+      #
+      # Raises `UnsupportedError` if `input` is unbounded.
+      #
+      # ```
+      # stream = window_exec.execute(0, context)
+      # batches = stream.collect_batches
+      # batches.each(&.release)
+      # ```
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         if @input.boundedness.unbounded?
           raise UnsupportedError.new("WindowExec requires a bounded input stream")
@@ -66,6 +125,7 @@ module Querious
         WindowStream.new(@input.execute(partition, context), @specs, @schema, context.memory_pool, context.cancellation)
       end
 
+      # Writes a human-readable plan description to `io` at the given `indent` depth.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "WindowExec: #{@specs.map(&.output_name).join(", ")}")
         @input.describe(io, indent + 1)

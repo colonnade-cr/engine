@@ -3,16 +3,37 @@ require "../physical_expr/accumulator"
 
 module Querious
   # Logical aggregate expression (e.g., `SUM(price)`, `COUNT(*)`, `AVG(qty)`).
+  #
+  # ```
+  # total = Querious.col("amount").sum.alias("total_amount")
+  # rows = Querious.count_all.alias("row_count")
+  # ```
   class AggregateExpr < LogicalExpr
+    # Aggregate function kind (e.g., `Sum`, `Count`, `Avg`, `Udf`).
     getter func : AggregateFunc
+
+    # Primary input expression, or `nil` for `COUNT(*)`.
     getter expr : LogicalExpr?
+
+    # Optional secondary input expression (e.g., covariance/correlation/percentile weight).
     getter second_expr : LogicalExpr?
+
+    # Target quantile in `[0.0, 1.0]` for percentile aggregates.
     getter quantile : Float64
+
+    # Separator string used by `STRING_AGG`.
     getter delimiter : String
+
+    # Optional `FILTER (WHERE ...)` boolean predicate applied per input row.
     getter filter : LogicalExpr?
+
+    # Optional intra-aggregate `ORDER BY` terms as `{expr, asc, nulls_first}` tuples.
     getter order_by : Array({LogicalExpr, Bool, Bool}) # {expr, asc, nulls_first}
+
+    # Custom `AggregateUDF` when `#func` is `AggregateFunc::Udf`.
     getter udaf : AggregateUDF?
 
+    # Creates an `AggregateExpr` for `func` over `expr` and optional modifiers.
     def initialize(
       @func : AggregateFunc,
       @expr : LogicalExpr? = nil,
@@ -133,56 +154,81 @@ module Querious
 
   # Fluent aggregate helpers on `LogicalExpr`.
   abstract class LogicalExpr
+    # Wraps this expression in a `COUNT(expr)` aggregate.
     def count : AggregateExpr
       AggregateExpr.new(AggregateFunc::Count, self)
     end
 
+    # Wraps this expression in a `SUM(expr)` aggregate.
     def sum : AggregateExpr
       AggregateExpr.new(AggregateFunc::Sum, self)
     end
 
+    # Wraps this expression in a `MIN(expr)` aggregate.
     def min : AggregateExpr
       AggregateExpr.new(AggregateFunc::Min, self)
     end
 
+    # Wraps this expression in a `MAX(expr)` aggregate.
     def max : AggregateExpr
       AggregateExpr.new(AggregateFunc::Max, self)
     end
 
+    # Wraps this expression in an `AVG(expr)` aggregate.
     def avg : AggregateExpr
       AggregateExpr.new(AggregateFunc::Avg, self)
     end
 
+    # Wraps this expression in a `FIRST(expr)` aggregate.
     def first : AggregateExpr
       AggregateExpr.new(AggregateFunc::First, self)
     end
 
+    # Wraps this expression in a `LAST(expr)` aggregate.
     def last : AggregateExpr
       AggregateExpr.new(AggregateFunc::Last, self)
     end
   end
 
   module DSL
+    # Creates a `COUNT(*)` aggregate expression.
     def count_all : AggregateExpr
       AggregateExpr.new(AggregateFunc::CountAll, nil)
     end
   end
 
+  # Shorthand for `Querious::DSL.count_all` (`COUNT(*)`).
   def self.count_all : AggregateExpr
     DSL.count_all
   end
 
   # Event-time windowing specification for streaming `HashAggregateExec`.
   abstract struct WindowSpec
+    # :nodoc:
+    protected def initialize
+    end
+
+    # Returns the name of the event-time column used to assign rows to windows.
     abstract def time_column : String
+
+    # Returns a human-readable description of this window specification.
     abstract def describe : String
   end
 
   # Fixed, non-overlapping tumbling window `[start, start + size_ns)`.
+  #
+  # ```
+  # win = Querious::TumbleWindow.new("ts", 60.seconds.total_nanoseconds.to_i64)
+  # win.describe # => "TUMBLE(ts, 60000000000ns)"
+  # ```
   struct TumbleWindow < WindowSpec
+    # Event-time column name.
     getter time_column : String
+
+    # Window duration in nanoseconds.
     getter size_ns : Int64
 
+    # Creates a tumbling window over `time_column` with duration `size_ns` nanoseconds.
     def initialize(@time_column : String, @size_ns : Int64)
       raise ArgumentError.new("TumbleWindow size must be positive, got #{@size_ns}") if @size_ns <= 0
     end
@@ -193,11 +239,21 @@ module Querious
   end
 
   # Overlapping hopping/sliding window of width `size_ns` advancing every `slide_ns`.
+  #
+  # ```
+  # win = Querious::HopWindow.new("ts", 60.seconds.total_nanoseconds.to_i64, 10.seconds.total_nanoseconds.to_i64)
+  # ```
   struct HopWindow < WindowSpec
+    # Event-time column name.
     getter time_column : String
+
+    # Window width in nanoseconds.
     getter size_ns : Int64
+
+    # Window advance interval (hop) in nanoseconds.
     getter slide_ns : Int64
 
+    # Creates a hopping window over `time_column` with width `size_ns` and slide `slide_ns`.
     def initialize(@time_column : String, @size_ns : Int64, @slide_ns : Int64)
       raise ArgumentError.new("HopWindow size must be positive, got #{@size_ns}") if @size_ns <= 0
       raise ArgumentError.new("HopWindow slide must be positive, got #{@slide_ns}") if @slide_ns <= 0

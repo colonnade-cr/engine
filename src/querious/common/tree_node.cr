@@ -2,8 +2,17 @@ module Querious
   # Mixin for immutable expression and plan trees supporting clean block-based
   # top-down and bottom-up rewrites (idiomatic Crystal equivalent of DataFusion's
   # `TreeNode` trait).
+  #
+  # ```
+  # rewritten = expr.transform_up do |node|
+  #   node.is_a?(Querious::ColumnExpr) ? Querious.col("new_#{node.name}") : node
+  # end
+  # ```
   module TreeNode(T)
+    # Returns the immediate child nodes of this tree node.
     abstract def children : Array(T)
+
+    # Returns a copy of this node with its children replaced by `children`.
     abstract def with_new_children(children : Array(T)) : T
 
     # Top-down rewrite: transforms `self` first, then recursively transforms its children.

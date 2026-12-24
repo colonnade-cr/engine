@@ -6,27 +6,41 @@ require "./sources"
 module Querious
   # Mutable working-table provider used inside `RecursiveCteExec` so each
   # iteration of the recursive term reads the delta rows from the prior step.
+  #
+  # ```
+  # schema = Arrow::Schema.new([Arrow::Field.new("n", Arrow::DataType.int64)])
+  # provider = Querious::WorkingTableProvider.new(schema)
+  # provider.set_batches([delta_batch])
+  # plan = provider.scan(nil, [] of Querious::LogicalExpr, nil)
+  # ```
   class WorkingTableProvider
     include TableProvider
 
+    # Returns the Arrow schema of batches stored in this working table.
     getter schema : Arrow::Schema
     @batches = [] of Arrow::RecordBatch
 
+    # Creates an empty `WorkingTableProvider` with the given `schema`.
     def initialize(@schema : Arrow::Schema)
     end
 
+    # Returns `Boundedness::Bounded` because each iteration scans a finite delta.
     def boundedness : Boundedness
       Boundedness::Bounded
     end
 
+    # Replaces the currently active delta batches exposed to subsequent scans.
     def set_batches(batches : Array(Arrow::RecordBatch)) : Nil
       @batches = batches
     end
 
+    # Clears the active delta batches after an iteration completes.
     def clear_batches : Nil
       @batches = [] of Arrow::RecordBatch
     end
 
+    # Creates an execution plan that scans the provider's `#current_batches`
+    # with optional column `projection` and row limit `fetch`.
     def scan(
       projection : Array(Int32)?,
       filters : Array(LogicalExpr),
@@ -35,6 +49,7 @@ module Querious
       WorkingTableExec.new(self, @schema, projection, fetch)
     end
 
+    # Returns the array of delta `Arrow::RecordBatch` instances for the active iteration.
     def current_batches : Array(Arrow::RecordBatch)
       @batches
     end
@@ -70,16 +85,42 @@ module Querious
 
   module Plan
     # Logical `VALUES (...), (...)` relation evaluating expression rows.
+    #
+    # ```
+    # plan = Querious::Plan::Values.from_rows(
+    #   [[Querious.lit(1_i64), Querious.lit("a")]],
+    #   column_names: ["id", "label"],
+    # )
+    # ```
     class Values < LogicalPlan
+      # Returns the expression rows to materialize.
       getter rows : Array(Array(LogicalExpr))
+
+      # Returns the output Arrow schema of the `VALUES` relation.
       getter schema : Arrow::Schema
 
+      # Creates a new `Values` logical plan with explicit `rows` and `schema`.
       def initialize(
         @rows : Array(Array(LogicalExpr)),
         @schema : Arrow::Schema,
       )
       end
 
+      # Builds a `Values` plan from `rows`, inferring common column types and
+      # nullability across all rows and naming columns from `column_names`
+      # (defaulting to `"column1"`, `"column2"`, ...).
+      #
+      # Raises `SchemaError` if `rows` is empty or rows have mismatched widths.
+      #
+      # ```
+      # plan = Querious::Plan::Values.from_rows(
+      #   [
+      #     [Querious.lit(1_i64), Querious.lit(1.5)],
+      #     [Querious.lit(2_i64), Querious.lit(2.5)],
+      #   ],
+      #   ["x", "y"],
+      # )
+      # ```
       def self.from_rows(
         rows : Array(Array(LogicalExpr)),
         column_names : Array(String) = [] of String,
@@ -106,46 +147,61 @@ module Querious
         new(rows, Arrow::Schema.new(fields))
       end
 
+      # Returns `Boundedness::Bounded` because `VALUES` contains a fixed row list.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns an empty array because `Values` is a leaf logical plan.
       def children : Array(LogicalPlan)
         [] of LogicalPlan
       end
 
+      # Returns `self` because `Values` has no child plans.
       def with_new_children(children : Array(LogicalPlan)) : LogicalPlan
         self
       end
 
+      # Writes a human-readable description of this `Values` plan to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "Values: rows=#{@rows.size}")
       end
     end
 
     # Enforces SQL scalar subquery cardinality (0 or 1 row; >1 row raises `ExecutionError`).
+    #
+    # ```
+    # checked = Querious::Plan::ScalarSubqueryCheck.new(subquery_plan)
+    # ```
     class ScalarSubqueryCheck < LogicalPlan
+      # Returns the child logical plan whose output cardinality is checked.
       getter input : LogicalPlan
 
+      # Creates a new `ScalarSubqueryCheck` wrapping `input`.
       def initialize(@input : LogicalPlan)
       end
 
+      # Returns the output Arrow schema, identical to `#input`'s schema.
       def schema : Arrow::Schema
         @input.schema
       end
 
+      # Returns the boundedness inherited from `#input`.
       def boundedness : Boundedness
         @input.boundedness
       end
 
+      # Returns the single child logical plan (`[input]`).
       def children : Array(LogicalPlan)
         [@input] of LogicalPlan
       end
 
+      # Returns a copy of this plan node with its child replaced.
       def with_new_children(children : Array(LogicalPlan)) : LogicalPlan
         ScalarSubqueryCheck.new(children[0])
       end
 
+      # Writes a human-readable description of this plan node and its input to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "ScalarSubqueryCheck")
         @input.describe(io, indent + 1)
@@ -153,14 +209,37 @@ module Querious
     end
 
     # Logical `WITH RECURSIVE` CTE plan combining anchor + iterative recursive term.
+    #
+    # ```
+    # cte = Querious::Plan::RecursiveCte.new(
+    #   "nums",
+    #   anchor_plan,
+    #   recursive_plan,
+    #   working_table,
+    #   distinct: false,
+    #   max_iterations: 100,
+    # )
+    # ```
     class RecursiveCte < LogicalPlan
+      # Returns the CTE name.
       getter name : String
+
+      # Returns the non-recursive anchor (base case) logical plan.
       getter anchor : LogicalPlan
+
+      # Returns the recursive term logical plan referencing `#working_table`.
       getter recursive_term : LogicalPlan
+
+      # Returns the mutable working-table provider feeding each recursive step.
       getter working_table : WorkingTableProvider
+
+      # Returns `true` for `UNION` (deduplicating rows across iterations), or `false` for `UNION ALL`.
       getter? distinct : Bool
+
+      # Returns the maximum number of recursive iterations allowed before raising `ExecutionError`.
       getter max_iterations : Int32
 
+      # Creates a new `RecursiveCte` logical plan.
       def initialize(
         @name : String,
         @anchor : LogicalPlan,
@@ -171,22 +250,27 @@ module Querious
       )
       end
 
+      # Returns the output Arrow schema, determined by `#anchor`.
       def schema : Arrow::Schema
         @anchor.schema
       end
 
+      # Returns `Boundedness::Bounded` because recursive evaluation terminates at a fixed point or `#max_iterations`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns the anchor and recursive term child plans (`[anchor, recursive_term]`).
       def children : Array(LogicalPlan)
         [@anchor, @recursive_term] of LogicalPlan
       end
 
+      # Returns a copy of this plan node with `children` (`[anchor, recursive_term]`) replaced.
       def with_new_children(children : Array(LogicalPlan)) : LogicalPlan
         RecursiveCte.new(@name, children[0], children[1], @working_table, @distinct, @max_iterations)
       end
 
+      # Writes a human-readable description of this recursive CTE and its branches to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "RecursiveCte: #{@name} (distinct=#{@distinct}, max_iter=#{@max_iterations})")
         @anchor.describe(io, indent + 1)
@@ -197,33 +281,51 @@ module Querious
 
   module Physical
     # Physical operator materializing static `VALUES` rows directly into `MemoryPool`.
+    #
+    # ```
+    # schema = Arrow::Schema.new([Arrow::Field.new("n", Arrow::DataType.int64)])
+    # rows = [[Querious::PhysicalLiteral.new(Querious::ScalarValue.new(42_i64)).as(Querious::PhysicalExpr)]]
+    # exec = Querious::Physical::ValuesExec.new(schema, rows)
+    # batches = exec.execute(0, ctx).collect_batches
+    # ```
     class ValuesExec < ExecutionPlan
+      # Returns the output Arrow schema of the materialized batch.
       getter schema : Arrow::Schema
+
+      # Returns the physical expression rows to evaluate and materialize.
       getter rows : Array(Array(PhysicalExpr))
 
+      # Creates a new `ValuesExec` operator producing rows matching `schema`.
       def initialize(@schema : Arrow::Schema, @rows : Array(Array(PhysicalExpr)))
       end
 
+      # Returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns the exact number of rows in `#rows`.
       def estimated_row_count : Int64?
         @rows.size.to_i64
       end
 
+      # Returns table statistics populated with the exact row count of `#rows`.
       def statistics : TableStatistics?
         TableStatistics.new(row_count: @rows.size.to_i64)
       end
 
+      # Returns an empty array because `ValuesExec` is a leaf execution plan.
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Executes the `VALUES` operator, emitting a single materialized batch followed
+      # by `Watermark::MAX` and `EndOfStream`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         ValuesStream.new(@schema, @rows, context.memory_pool)
       end
 
+      # Writes a human-readable representation of this operator to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "ValuesExec: rows=#{@rows.size}")
       end
@@ -314,32 +416,46 @@ module Querious
 
     # Verifies an uncorrelated scalar subquery produces at most 1 row, raising
     # `ExecutionError` if >1 row is produced.
+    #
+    # ```
+    # check = Querious::Physical::ScalarSubqueryCheckExec.new(subquery_exec)
+    # batches = check.execute(0, ctx).collect_batches
+    # ```
     class ScalarSubqueryCheckExec < ExecutionPlan
+      # Returns the upstream subquery execution plan.
       getter input : ExecutionPlan
 
+      # Creates a new `ScalarSubqueryCheckExec` wrapping `input`.
       def initialize(@input : ExecutionPlan)
       end
 
+      # Returns the output Arrow schema, identical to `#input`'s schema.
       def schema : Arrow::Schema
         @input.schema
       end
 
+      # Returns the boundedness inherited from `#input`.
       def boundedness : Boundedness
         @input.boundedness
       end
 
+      # Returns the single child plan (`[input]`).
       def children : Array(ExecutionPlan)
         [@input] of ExecutionPlan
       end
 
+      # Returns a copy of this operator with its child plan replaced.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         ScalarSubqueryCheckExec.new(children[0])
       end
 
+      # Executes the cardinality check stream on `partition`, raising
+      # `ExecutionError` if `#input` yields more than one row.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         CheckStream.new(@input.execute(partition, context))
       end
 
+      # Writes a human-readable representation of this operator and its input to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "ScalarSubqueryCheckExec")
         @input.describe(io, indent + 1)
@@ -376,14 +492,42 @@ module Querious
     end
 
     # Iterative fixed-point execution operator for `WITH RECURSIVE` CTEs.
+    #
+    # Executes `#anchor` once, feeds each non-empty delta into `#working_table`,
+    # and repeatedly executes `#recursive_term` until no new rows are produced
+    # or `#max_iterations` is exceeded.
+    #
+    # ```
+    # exec = Querious::Physical::RecursiveCteExec.new(
+    #   "nums",
+    #   anchor_exec,
+    #   recursive_exec,
+    #   working_table,
+    #   distinct: false,
+    #   max_iterations: 100,
+    # )
+    # batches = exec.execute(0, ctx).collect_batches
+    # ```
     class RecursiveCteExec < ExecutionPlan
+      # Returns the CTE name for diagnostics and error messages.
       getter name : String
+
+      # Returns the non-recursive anchor (base case) execution plan.
       getter anchor : ExecutionPlan
+
+      # Returns the recursive term execution plan referencing `#working_table`.
       getter recursive_term : ExecutionPlan
+
+      # Returns the mutable working-table provider updated with delta batches each iteration.
       getter working_table : WorkingTableProvider
+
+      # Returns `true` for `UNION` deduplication across iterations, or `false` for `UNION ALL`.
       getter? distinct : Bool
+
+      # Returns the maximum iteration count before raising `ExecutionError`.
       getter max_iterations : Int32
 
+      # Creates a new `RecursiveCteExec` operator.
       def initialize(
         @name : String,
         @anchor : ExecutionPlan,
@@ -394,26 +538,32 @@ module Querious
       )
       end
 
+      # Returns the output Arrow schema, determined by `#anchor`.
       def schema : Arrow::Schema
         @anchor.schema
       end
 
+      # Returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns the anchor and recursive term child plans (`[anchor, recursive_term]`).
       def children : Array(ExecutionPlan)
         [@anchor, @recursive_term] of ExecutionPlan
       end
 
+      # Returns a copy of this operator with `children` (`[anchor, recursive_term]`) replaced.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         RecursiveCteExec.new(@name, children[0], children[1], @working_table, @distinct, @max_iterations)
       end
 
+      # Executes the fixed-point iteration and streams all accumulated batches.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         RecursiveCteStream.new(self, context)
       end
 
+      # Writes a human-readable representation of this operator and its branches to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "RecursiveCteExec: #{@name} (distinct=#{@distinct}, max_iter=#{@max_iterations})")
         @anchor.describe(io, indent + 1)

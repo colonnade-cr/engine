@@ -9,12 +9,24 @@ module Querious
     # Self-describing Querious Columnar Binary IPC stream format (`QIPC`).
     # Losslessly serializes schema + off-GC `RecordBatch` streams directly to/from
     # any `IO` or `ObjectStore`.
+    #
+    # ```
+    # io = IO::Memory.new
+    # stream = session.execute_stream(session.sql("SELECT 1 AS id"))
+    # rows = Querious::IOFormat::IpcCodec.write_stream(stream, io, session.memory_pool)
+    # io.rewind
+    # schema = Querious::IOFormat::IpcCodec.read_schema(io)
+    # ```
     module IpcCodec
       extend self
 
+      # 4-byte little-endian magic identifier (`"QIPC"`, `0x51495043`) starting every QIPC stream.
       FILE_MAGIC = 0x5149_5043_u32 # "QIPC"
-      VERSION    =           1_u16
 
+      # Wire format version number for QIPC streams.
+      VERSION = 1_u16
+
+      # Writes the QIPC file header and serialized `schema` definition to `io`.
       def write_schema(io : IO, schema : Arrow::Schema) : Nil
         io.write_bytes(FILE_MAGIC, IO::ByteFormat::LittleEndian)
         io.write_bytes(VERSION, IO::ByteFormat::LittleEndian)
@@ -33,6 +45,9 @@ module Querious
         end
       end
 
+      # Reads and validates the QIPC file header from `io`, returning the decoded `Arrow::Schema`.
+      #
+      # Raises `Querious::Error` if the magic bytes or version do not match.
       def read_schema(io : IO) : Arrow::Schema
         magic = io.read_bytes(UInt32, IO::ByteFormat::LittleEndian)
         raise Error.new("Invalid QIPC magic: 0x#{magic.to_s(16)}") unless magic == FILE_MAGIC
@@ -67,6 +82,13 @@ module Querious
         Arrow::Schema.new(fields)
       end
 
+      # Writes `stream`'s schema header followed by all non-empty batches into `io`
+      # using `pool`, releasing each batch as it is written and returning total rows written.
+      #
+      # ```
+      # io = IO::Memory.new
+      # rows = Querious::IOFormat::IpcCodec.write_stream(stream, io, session.memory_pool)
+      # ```
       def write_stream(stream : RecordBatchStream, io : IO, pool : Arrow::MemoryPool) : Int64
         write_schema(io, stream.schema)
         rows = 0_i64
@@ -85,21 +107,36 @@ module Querious
     end
 
     # Streaming QIPC `TableProvider` with projection and limit pushdown.
+    #
+    # ```
+    # store = ObjectStore::InMemoryObjectStore.new
+    # table = Querious::IOFormat::IpcTable.new(store, "events.qipc")
+    # table.schema # => Arrow::Schema
+    # ```
     class IpcTable
       include TableProvider
 
+      # Returns the backing object store.
       getter store : IOStore::ObjectStore
+
+      # Returns the QIPC object path within `#store`.
       getter path : String
+
+      # Returns the `Arrow::Schema` read from the QIPC header.
       getter schema : Arrow::Schema
 
+      # Opens `path` in `store` and reads its QIPC schema header.
       def initialize(@store : IOStore::ObjectStore, @path : String)
         @schema = @store.open_read(@path) { |io| IpcCodec.read_schema(io) }
       end
 
+      # Returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Builds an `IpcScanExec` physical plan applying optional `projection` and
+      # `fetch` limit pushdown.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -109,14 +146,38 @@ module Querious
       end
     end
 
+    # Physical scan operator reading QIPC binary streams into `Arrow::RecordBatch`es
+    # with column projection and `fetch` limit pushdown.
+    #
+    # ```
+    # exec = Querious::IOFormat::IpcScanExec.new(
+    #   store,
+    #   "events.qipc",
+    #   table.schema,
+    #   projection: [0],
+    #   fetch: 100_i64,
+    # )
+    # ```
     class IpcScanExec < ExecutionPlan
+      # Returns the backing object store.
       getter store : IOStore::ObjectStore
+
+      # Returns the QIPC object path within `#store`.
       getter path : String
+
+      # Returns the unprojected `Arrow::Schema` of the QIPC file.
       getter full_schema : Arrow::Schema
+
+      # Returns the projected output `Arrow::Schema`.
       getter schema : Arrow::Schema
+
+      # Returns the projected column indices, or `nil` when reading all columns.
       getter projection : Array(Int32)?
+
+      # Returns the maximum number of rows to emit, or `nil` if unbounded.
       getter fetch : Int64?
 
+      # Creates a new `IpcScanExec` for `path` in `store`.
       def initialize(
         @store : IOStore::ObjectStore,
         @path : String,
@@ -131,14 +192,18 @@ module Querious
                   end
       end
 
+      # Returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns an empty array because a scan operator is a leaf node.
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Executes the QIPC scan for `partition` using `context`, streaming
+      # projected and limit-bounded batches followed by `Watermark::MAX`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         pool = context.memory_pool
         store = @store
@@ -184,6 +249,7 @@ module Querious
         end
       end
 
+      # Writes a human-readable summary of this QIPC scan operator to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         parts = ["IpcScanExec: #{@path.inspect}"]
         if proj = @projection

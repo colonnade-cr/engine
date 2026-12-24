@@ -16,21 +16,63 @@ module Querious
     # - When an `IntervalBound` (`right.ts + lower_ns <= left.ts <= right.ts + upper_ns`)
     #   is present, advancing watermarks automatically evict and release expired
     #   batches on both sides, keeping streaming memory bounded!
+    #
+    # ```
+    # bound = Querious::IntervalBound.between("order_ts", "pay_ts", -5.minutes, 5.minutes)
+    # out_schema = Arrow::Schema.new(orders_plan.schema.fields + payments_plan.schema.fields)
+    # join = Querious::Physical::SymmetricHashJoinExec.new(
+    #   orders_plan,
+    #   payments_plan,
+    #   [0],
+    #   [0],
+    #   out_schema,
+    #   interval: bound,
+    # )
+    # stream = join.execute(0, Querious::TaskContext.new)
+    # ```
     class SymmetricHashJoinExec < ExecutionPlan
+      # Little-endian 4-byte magic header (`"SHJ1"`) written at the start of
+      # serialized symmetric hash join checkpoint payloads.
       CHECKPOINT_MAGIC = 0x53484A31_u32 # "SHJ1"
 
+      # Left streaming input plan.
       getter left : ExecutionPlan
+
+      # Right streaming input plan.
       getter right : ExecutionPlan
+
+      # Zero-based equi-join key column indices in `left.schema`.
       getter left_key_indices : Array(Int32)
+
+      # Zero-based equi-join key column indices in `right.schema`.
       getter right_key_indices : Array(Int32)
+
+      # Optional event-time interval bound driving watermark-based state eviction.
       getter interval : IntervalBound?
+
+      # Resolved column index of `interval.left_time_col` in `left.schema`, if bounded.
       getter left_time_index : Int32?
+
+      # Resolved column index of `interval.right_time_col` in `right.schema`, if bounded.
       getter right_time_index : Int32?
+
+      # Output Arrow schema combining left and right columns.
       getter schema : Arrow::Schema
+
+      # Optional state store used to persist and restore Chandy-Lamport checkpoints.
       getter state_store : StateStore?
+
+      # Unique operator identifier used to namespace checkpoint keys in `state_store`.
       getter operator_id : String
+
+      # Checkpoint epoch scheduled to restore when `#execute` starts, if any.
       getter restore_epoch : UInt64?
 
+      # Creates a dual-sided streaming symmetric hash join between `left` and
+      # `right` on `left_key_indices` = `right_key_indices`.
+      #
+      # When `interval` is given, resolves `left_time_index` and `right_time_index`
+      # from the input schemas to enable watermark-driven state expiration.
       def initialize(
         @left : ExecutionPlan,
         @right : ExecutionPlan,
@@ -51,6 +93,7 @@ module Querious
         end
       end
 
+      # Returns the `StateStore` key for checkpoint `epoch` under `operator_id`.
       def checkpoint_key(epoch : UInt64) : String
         "#{@operator_id}/checkpoint/#{epoch}"
       end
@@ -59,6 +102,12 @@ module Querious
       # Returns `true` if a valid checkpoint snapshot was found and verified, `false` otherwise.
       # When `#execute` runs, the operator automatically loads the restored buffers and
       # watermarks into its join state with zero `MemoryPool` leaks.
+      #
+      # ```
+      # if join_exec.restore_from_checkpoint(42_u64, Arrow::MemoryPool.default)
+      #   stream = join_exec.execute(0, context)
+      # end
+      # ```
       def restore_from_checkpoint(
         epoch : UInt64,
         pool : Arrow::MemoryPool,
@@ -85,6 +134,8 @@ module Querious
         true
       end
 
+      # Returns `Boundedness::Unbounded` if either input is unbounded,
+      # otherwise `Boundedness::Bounded`.
       def boundedness : Boundedness
         if @left.boundedness.unbounded? || @right.boundedness.unbounded?
           Boundedness::Unbounded
@@ -93,15 +144,19 @@ module Querious
         end
       end
 
+      # Returns the output partitioning inherited from `left`.
       def output_partitioning : Partitioning
         @left.output_partitioning
       end
 
+      # Requires both inputs to deliver single-partition (or co-partitioned) streams.
       def required_input_distribution : Array(Distribution)
         # Both sides must be co-partitioned on join keys (or single partition)
         [Distribution::SinglePartition.new, Distribution::SinglePartition.new] of Distribution
       end
 
+      # Rebuilds this operator with replacement `[left, right]` child plans while
+      # preserving keys, schema, interval bound, state store, and checkpoint settings.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         SymmetricHashJoinExec.new(
           children[0],
@@ -116,16 +171,27 @@ module Querious
         )
       end
 
+      # Returns the two-element child array `[left, right]`.
       def children : Array(ExecutionPlan)
         [@left, @right] of ExecutionPlan
       end
 
+      # Executes the symmetric hash join for `partition` under `context`,
+      # consuming both input streams concurrently and aligning checkpoint barriers.
+      #
+      # ```
+      # stream = join_exec.execute(0, context)
+      # stream.each_batch do |batch|
+      #   batch.release
+      # end
+      # ```
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         left_stream = @left.execute(partition, context)
         right_stream = @right.execute(partition, context)
         spawn_symmetric_join(left_stream, right_stream, partition, context)
       end
 
+      # Writes a human-readable plan description to `io` at the given `indent` depth.
       def describe(io : IO, indent : Int32 = 0) : Nil
         pairs = @left_key_indices.zip(@right_key_indices).map do |li, ri|
           "#{@left.schema[li].name}@#{li} = #{@right.schema[ri].name}@#{ri}"

@@ -6,25 +6,61 @@ require "../physical_plan/execution_plan"
 require "../physical_plan/channel_stream"
 
 module Querious
+  # Apache ORC v0.12 integration for Querious.
+  #
+  # Re-exports `Arrow::ORC` reader, writer, compression, and metadata types
+  # alongside `OrcPruner`, `OrcTableProvider`, and `OrcScanExec` for querying
+  # and writing ORC files with stripe and row-group statistics pruning.
+  #
+  # ```
+  # session = Querious::Session.new
+  # session.register_orc("orders", "file:///data/orders.orc")
+  # batches = session.collect(session.sql("SELECT region, SUM(total) FROM orders GROUP BY region"))
+  # batches.each(&.release)
+  # ```
   module Orc
+    # Alias for `Arrow::ORC::CompressionKind`, specifying ORC stream compression (e.g., none, zlib, snappy, lz4, zstd).
     alias CompressionKind = Arrow::ORC::CompressionKind
+
+    # Alias for `Arrow::ORC::WriterOptions`, configuring ORC stripe size, compression, and row index stride.
     alias WriterOptions = Arrow::ORC::WriterOptions
+
+    # Alias for `Arrow::ORC::OrcWriter`, encoding `Arrow::RecordBatch`es into an Apache ORC file.
     alias OrcWriter = Arrow::ORC::OrcWriter
+
+    # Alias for `Arrow::ORC::OrcReader`, reading ORC file metadata and decoding stripes into `Arrow::RecordBatch`es.
     alias OrcReader = Arrow::ORC::OrcReader
+
+    # Alias for `Arrow::ORC::OrcFileMeta`, holding parsed ORC postscript, footer, schema, and stripe statistics.
     alias OrcFileMeta = Arrow::ORC::OrcFileMeta
+
+    # Alias for `Arrow::ORC::ReadMetrics`, tracking stripes pruned, bytes read, and row groups skipped during scans.
     alias ReadMetrics = Arrow::ORC::ReadMetrics
+
+    # Alias for `Arrow::ORC::ColumnStatistics`, storing per-column min/max, count, and null statistics in ORC metadata.
     alias ColumnStatistics = Arrow::ORC::ColumnStatistics
 
     # Bridges `Querious::LogicalExpr` filters to unified `Arrow::Predicate`s
     # (`Arrow::ORC::ColumnPredicate`) and delegates stripe & row-group pruning
     # to `Arrow::ORC::StatisticsPruner`.
+    #
+    # ```
+    # filter = Querious::BinaryExpr.new(
+    #   Querious::ColumnExpr.new("amount"),
+    #   Querious::BinaryOp::Gt,
+    #   Querious::LiteralExpr.new(Querious::ScalarValue.int64(100_i64)),
+    # )
+    # Querious::Orc::OrcPruner.prunable_filter?(filter) # => true
+    # ```
     module OrcPruner
       extend self
 
+      # Returns `true` if `expr` can be translated into a prunable ORC column predicate.
       def prunable_filter?(expr : LogicalExpr) : Bool
         IOFormat::PredicateTranslator.prunable_filter?(expr)
       end
 
+      # Translates `filters` against `schema` into an array of `Arrow::ORC::ColumnPredicate`s.
       def to_predicates(
         filters : Enumerable(LogicalExpr),
         schema : Arrow::Schema,
@@ -32,6 +68,8 @@ module Querious
         IOFormat::PredicateTranslator.to_predicates(filters, schema)
       end
 
+      # Returns `true` if stripe `col_stats` prove that no row in the stripe can
+      # satisfy all `filters` under `schema`.
       def can_prune_stripe?(
         col_stats : Array(Arrow::ORC::ColumnStatistics),
         schema : Arrow::Schema,
@@ -43,32 +81,53 @@ module Querious
       end
     end
 
+    # Backwards-compatible alias for `OrcPruner`.
     alias StatisticsPruner = OrcPruner
 
     # `Querious::TableProvider` reading an Apache ORC v0.12 file from any
     # `ObjectStore` with column projection pushdown, limit pushdown, and
     # stripe + row-group min/max/hasNull statistics pruning.
+    #
+    # ```
+    # store = ObjectStore::LocalObjectStore.new("/data")
+    # table = Querious::Orc::OrcTableProvider.new(store, "orders.orc")
+    # table.schema # => Arrow::Schema
+    # table.statistics.try(&.row_count)
+    # ```
     class OrcTableProvider
       include TableProvider
 
+      # Returns the backing object store.
       getter store : ::ObjectStore
+
+      # Returns the ORC file path within `#store`.
       getter path : String
+
+      # Returns the parsed ORC file metadata (postscript, footer, stripe stats, and schema).
       getter file_meta : Arrow::ORC::OrcFileMeta
+
+      # Returns the `Arrow::Schema` derived from `#file_meta`.
       getter schema : Arrow::Schema
 
+      # Creates an `OrcTableProvider` for `path` in `store`, optionally reusing
+      # pre-parsed `file_meta`.
       def initialize(@store : ::ObjectStore, @path : String, file_meta : Arrow::ORC::OrcFileMeta? = nil)
         @file_meta = file_meta || Arrow::ORC::OrcReader.read_file_meta(@store, @path)
         @schema = @file_meta.schema
       end
 
+      # Returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns table-level row count statistics from the ORC file footer.
       def statistics : TableStatistics?
         TableStatistics.new(row_count: @file_meta.num_rows)
       end
 
+      # Classifies each expression in `filters` as `FilterPushdown::Inexact` when
+      # eligible for stripe/row-group pruning, or `FilterPushdown::Unsupported` otherwise.
       def supports_filter_pushdown(filters : Array(LogicalExpr)) : Array(FilterPushdown)
         filters.map do |f|
           if OrcPruner.prunable_filter?(f)
@@ -79,6 +138,8 @@ module Querious
         end
       end
 
+      # Builds an `OrcScanExec` physical plan applying `projection`, `filters`
+      # pruning, and `fetch` limit pushdown.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -88,23 +149,63 @@ module Querious
       end
     end
 
-    # Physical scan operator for `OrcTableProvider`.
+    # Physical scan operator for `OrcTableProvider` supporting parallel stripe
+    # partitioning, projection pushdown, limit pushdown, and stripe/row-group
+    # statistics pruning.
+    #
+    # ```
+    # exec = Querious::Orc::OrcScanExec.new(
+    #   store,
+    #   "orders.orc",
+    #   table.file_meta,
+    #   table.schema,
+    #   projection: [0, 1],
+    #   partitions: 4,
+    # )
+    # ```
     class OrcScanExec < ExecutionPlan
+      # Returns the backing object store.
       getter store : ::ObjectStore
+
+      # Returns the ORC file path within `#store`.
       getter path : String
+
+      # Returns the parsed ORC file metadata.
       getter file_meta : Arrow::ORC::OrcFileMeta
+
+      # Returns the unprojected `Arrow::Schema` of the ORC file.
       getter full_schema : Arrow::Schema
+
+      # Returns the projected output `Arrow::Schema`.
       getter schema : Arrow::Schema
+
+      # Returns the projected column indices, or `nil` when reading all columns.
       getter projection : Array(Int32)?
+
+      # Returns the pushed-down filter expressions evaluated for stripe and row-group pruning.
       getter filters : Array(LogicalExpr)
+
+      # Returns the maximum number of rows to emit, or `nil` if unbounded.
       getter fetch : Int64?
+
+      # Returns the 0-based indices of ORC stripes remaining after statistics pruning.
       getter active_stripe_indices : Array(Int32)
+
+      # Returns the number of stripes eliminated by statistics pruning.
       getter pruned_stripes : Int32
+
+      # Returns the number of parallel output partitions for this scan.
       getter partitions : Int32
+
+      # Returns the cumulative `Arrow::ORC::ReadMetrics` collected for this scan.
       getter metrics : Arrow::ORC::ReadMetrics
 
       @predicates : Array(Arrow::ORC::ColumnPredicate)
 
+      # Creates a new `OrcScanExec`, pruning stripes upfront against `filters`
+      # unless precomputed `active_stripe_indices` are provided.
+      #
+      # Raises `ArgumentError` if `partitions < 1`.
       def initialize(
         @store : ::ObjectStore,
         @path : String,
@@ -148,14 +249,18 @@ module Querious
         @metrics.record_stripes_pruned(@pruned_stripes) if @pruned_stripes > 0
       end
 
+      # Returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns `Partitioning::Unknown` with `#partitions` parallel streams.
       def output_partitioning : Partitioning
         Partitioning::Unknown.new(@partitions)
       end
 
+      # Scales this scan up to `target_partitions` (capped by active stripe count)
+      # when multiple stripes remain and no `fetch` limit is set.
       def with_target_partitions(target_partitions : Int32) : ExecutionPlan
         if @partitions == 1 && @fetch.nil? && @active_stripe_indices.size > 1 && target_partitions > 1
           eff = Math.min(target_partitions, @active_stripe_indices.size)
@@ -176,6 +281,7 @@ module Querious
         end
       end
 
+      # Estimates the output row count across active stripes, capped by `#fetch` if set.
       def estimated_row_count : Int64?
         total = @active_stripe_indices.sum { |si| @file_meta.footer.stripes[si].number_of_rows.to_i64 }
         if f = @fetch
@@ -185,10 +291,13 @@ module Querious
         end
       end
 
+      # Returns an empty array because a scan operator is a leaf node.
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Executes the assigned stripe slice for `partition` using `context`,
+      # streaming `Arrow::RecordBatch`es with row-group pruning and byte accounting.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         if partition < 0 || partition >= @partitions
           raise ArgumentError.new("OrcScanExec partition #{partition} out of range 0...#{@partitions}")
@@ -254,6 +363,7 @@ module Querious
         end
       end
 
+      # Writes a human-readable summary of this ORC scan operator to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         parts = ["OrcScanExec: #{@path.inspect} stripes=#{@active_stripe_indices.size}/#{@file_meta.stripe_count}"]
         parts << "partitions=#{@partitions}" if @partitions > 1
@@ -270,6 +380,15 @@ module Querious
   end
 
   class Session
+    # Registers an Apache ORC file at `uri` as a queryable SQL table named `name`,
+    # enabling projection pushdown and stripe/row-group statistics pruning.
+    #
+    # ```
+    # session = Querious::Session.new
+    # tbl = session.register_orc("orders", "file:///data/orders.orc")
+    # batches = session.collect(session.sql("SELECT * FROM orders LIMIT 10"))
+    # batches.each(&.release)
+    # ```
     def register_orc(name : String, uri : String) : Orc::OrcTableProvider
       store, path = @object_stores.resolve(uri)
       tbl = Orc::OrcTableProvider.new(store, path)
@@ -277,6 +396,14 @@ module Querious
       tbl
     end
 
+    # Streams the results of `plan` into an Apache ORC file at `uri` using
+    # `options`, returning the total number of rows written.
+    #
+    # ```
+    # session = Querious::Session.new
+    # opts = Querious::Orc::WriterOptions.new(compression: Querious::Orc::CompressionKind::Zlib)
+    # rows = session.write_orc(session.sql("SELECT 1 AS id"), "mem:///out.orc", opts)
+    # ```
     def write_orc(
       plan : LogicalPlan | LogicalPlanBuilder,
       uri : String,

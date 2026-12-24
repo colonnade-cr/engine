@@ -13,32 +13,49 @@ module Querious
     # Spawns `M = input.output_partitions` reader fibers on `ExecutionContext::Parallel`
     # and routes rows into `N = partitioning.partition_count` bounded output channels,
     # tracking monotonic joint watermarks and broadcasting barriers across partitions.
+    #
+    # ```
+    # repart = Querious::Physical::RepartitionExec.new(
+    #   input_plan,
+    #   Querious::Partitioning::RoundRobin.new(4),
+    # )
+    # repart.output_partitions # => 4
+    # ```
     class RepartitionExec < ExecutionPlan
+      # Upstream physical plan whose partitions are read and redistributed.
       getter input : ExecutionPlan
+
+      # Output `Partitioning` scheme (`RoundRobin` or `Hash`) applied to rows.
       getter partitioning : Partitioning
 
       @hub_mutex = Sync::Mutex.new
       @hubs = {} of UInt64 => RepartitionHub
 
+      # Creates a `RepartitionExec` redistributing `input` according to `partitioning`.
       def initialize(@input : ExecutionPlan, @partitioning : Partitioning)
       end
 
+      # Returns `#input`'s output `Arrow::Schema`.
       def schema : Arrow::Schema
         @input.schema
       end
 
+      # Mirrors `#input`'s `Boundedness`.
       def boundedness : Boundedness
         @input.boundedness
       end
 
+      # Returns `#partitioning`.
       def output_partitioning : Partitioning
         @partitioning
       end
 
+      # Returns `[#input]`.
       def children : Array(ExecutionPlan)
         [@input] of ExecutionPlan
       end
 
+      # Rebuilds this operator with `children[0]` as its new input plan.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         RepartitionExec.new(children[0], @partitioning)
       end
@@ -51,6 +68,9 @@ module Querious
         new_input.same?(@input) ? self : RepartitionExec.new(new_input, @partitioning)
       end
 
+      # Returns the `RecordBatchStream` for output `partition` (0-indexed).
+      # Lazily initializes a shared per-`TaskContext` hub that fans input
+      # partitions into all output channels.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         n = @partitioning.partition_count
         if partition < 0 || partition >= n
@@ -73,6 +93,7 @@ module Querious
         hub.stream_for(partition)
       end
 
+      # Writes `"RepartitionExec: partitioning=<partitioning>"` and describes `#input`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "RepartitionExec: partitioning=#{@partitioning}")
         @input.describe(io, indent + 1)
@@ -326,28 +347,42 @@ module Querious
     # Merges `M` parallel input partitions concurrently into a single output
     # stream, maintaining monotonic `min(input_watermarks)` and Chandy-Lamport
     # `CheckpointBarrier` alignment via `BarrierAligner`.
+    #
+    # ```
+    # merged = Querious::Physical::CoalescePartitionsExec.new(partitioned_plan)
+    # merged.output_partitions # => 1
+    # batches = merged.execute(0, Querious::TaskContext.new).collect_batches
+    # batches.each(&.release)
+    # ```
     class CoalescePartitionsExec < ExecutionPlan
+      # Upstream multi-partition `ExecutionPlan` merged into a single stream.
       getter input : ExecutionPlan
 
+      # Creates a `CoalescePartitionsExec` merging all partitions of `input`.
       def initialize(@input : ExecutionPlan)
       end
 
+      # Returns `#input`'s output `Arrow::Schema`.
       def schema : Arrow::Schema
         @input.schema
       end
 
+      # Mirrors `#input`'s `Boundedness`.
       def boundedness : Boundedness
         @input.boundedness
       end
 
+      # Always returns `Partitioning::Unknown.new(1)`.
       def output_partitioning : Partitioning
         Partitioning::Unknown.new(1)
       end
 
+      # Returns `[#input]`.
       def children : Array(ExecutionPlan)
         [@input] of ExecutionPlan
       end
 
+      # Rebuilds this operator with `children[0]` as its new input plan.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         CoalescePartitionsExec.new(children[0])
       end
@@ -357,6 +392,8 @@ module Querious
         new_input.same?(@input) ? self : CoalescePartitionsExec.new(new_input)
       end
 
+      # Executes all partitions of `#input` concurrently and merges their streams
+      # into output partition `0`. Raises `ArgumentError` if `partition != 0`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         raise ArgumentError.new("CoalescePartitionsExec only has 1 partition, got #{partition}") unless partition == 0
         m = @input.output_partitions
@@ -470,6 +507,7 @@ module Querious
         end
       end
 
+      # Writes `"CoalescePartitionsExec"` and recursively describes `#input`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "CoalescePartitionsExec")
         @input.describe(io, indent + 1)

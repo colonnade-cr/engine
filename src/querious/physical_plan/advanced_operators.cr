@@ -9,14 +9,46 @@ module Querious
     # Non-equi Nested Loop Join operator supporting `Inner`, `Left`, `Right`,
     # `Full`, `LeftSemi`, and `LeftAnti` joins with an arbitrary `PhysicalExpr`
     # join predicate evaluated vectorized over `[left..., right...]` columns.
+    #
+    # ```
+    # filter = Querious::PhysicalBinary.new(
+    #   Querious::PhysicalColumn.new("a", 0, Arrow::DataType.int64),
+    #   Querious::BinaryOp::Lt,
+    #   Querious::PhysicalColumn.new("b", 1, Arrow::DataType.int64),
+    # )
+    # join = Querious::Physical::NestedLoopJoinExec.new(
+    #   left_plan,
+    #   right_plan,
+    #   filter,
+    #   Querious::JoinType::Inner,
+    #   output_schema,
+    # )
+    # batches = join.execute(0, ctx).collect_batches
+    # ```
     class NestedLoopJoinExec < ExecutionPlan
+      # Returns the left (probe-side) input execution plan.
       getter left : ExecutionPlan
+
+      # Returns the right (build-side) input execution plan.
       getter right : ExecutionPlan
+
+      # Returns the join predicate evaluated against combined `[left..., right...]` columns.
       getter filter : PhysicalExpr
+
+      # Returns the join semantics (`Inner`, `Left`, `Right`, `Full`, `LeftSemi`, or `LeftAnti`).
       getter join_type : JoinType
+
+      # Returns the output Arrow schema produced by this join operator.
       getter schema : Arrow::Schema
+
+      # Returns the schema of the candidate batch passed to `#filter`.
       getter filter_schema : Arrow::Schema
 
+      # Creates a new `NestedLoopJoinExec` operator.
+      #
+      # `filter_schema` defaults to `schema` and must describe the combined
+      # `[left..., right...]` columns expected by `filter` (which differs from
+      # `schema` for `LeftSemi` and `LeftAnti` joins).
       def initialize(
         @left : ExecutionPlan,
         @right : ExecutionPlan,
@@ -27,6 +59,7 @@ module Querious
       )
       end
 
+      # Returns `Boundedness::Unbounded` if either input is unbounded, otherwise `Boundedness::Bounded`.
       def boundedness : Boundedness
         if @left.boundedness.unbounded? || @right.boundedness.unbounded?
           Boundedness::Unbounded
@@ -35,18 +68,23 @@ module Querious
         end
       end
 
+      # Requires a single partition for both left and right inputs.
       def required_input_distribution : Array(Distribution)
         [Distribution::SinglePartition.new, Distribution::SinglePartition.new] of Distribution
       end
 
+      # Returns the left and right child plans.
       def children : Array(ExecutionPlan)
         [@left, @right] of ExecutionPlan
       end
 
+      # Returns a copy of this join operator with `children` (`[left, right]`) replaced.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         NestedLoopJoinExec.new(children[0], children[1], @filter, @join_type, @schema, @filter_schema)
       end
 
+      # Executes the nested loop join, materializing the right input and streaming
+      # matched rows from the left input.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         left_s = @left.execute(0, context)
         right_s = begin
@@ -61,6 +99,7 @@ module Querious
         )
       end
 
+      # Writes a human-readable representation of this operator and its children to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "NestedLoopJoinExec: type=#{@join_type} filter=#{@filter}")
         @left.describe(io, indent + 1)
@@ -302,14 +341,39 @@ module Querious
     # Streaming Sort-Merge Equi-Join operator (`O(N + M)` over sorted inputs).
     # Declares `required_input_ordering` on both children so `EnforceSorting`
     # automatically inserts `SortExec` when inputs are not already ordered.
+    #
+    # ```
+    # smj = Querious::Physical::SortMergeJoinExec.new(
+    #   left_plan,
+    #   right_plan,
+    #   [0],
+    #   [0],
+    #   Querious::JoinType::Left,
+    #   output_schema,
+    # )
+    # batches = smj.execute(0, ctx).collect_batches
+    # ```
     class SortMergeJoinExec < ExecutionPlan
+      # Returns the left input execution plan.
       getter left : ExecutionPlan
+
+      # Returns the right input execution plan.
       getter right : ExecutionPlan
+
+      # Returns the join key column indices in `#left`'s schema.
       getter left_key_indices : Array(Int32)
+
+      # Returns the join key column indices in `#right`'s schema.
       getter right_key_indices : Array(Int32)
+
+      # Returns the join semantics (`Inner`, `Left`, `Right`, `Full`, `LeftSemi`, or `LeftAnti`).
       getter join_type : JoinType
+
+      # Returns the output Arrow schema produced by this join operator.
       getter schema : Arrow::Schema
 
+      # Creates a new `SortMergeJoinExec` joining `left` and `right` on
+      # `left_key_indices` = `right_key_indices`.
       def initialize(
         @left : ExecutionPlan,
         @right : ExecutionPlan,
@@ -320,6 +384,7 @@ module Querious
       )
       end
 
+      # Returns `Boundedness::Unbounded` if either input is unbounded, otherwise `Boundedness::Bounded`.
       def boundedness : Boundedness
         if @left.boundedness.unbounded? || @right.boundedness.unbounded?
           Boundedness::Unbounded
@@ -328,10 +393,12 @@ module Querious
         end
       end
 
+      # Requires a single partition for both left and right inputs.
       def required_input_distribution : Array(Distribution)
         [Distribution::SinglePartition.new, Distribution::SinglePartition.new] of Distribution
       end
 
+      # Requires both inputs to be sorted ascending (nulls last) on their respective join keys.
       def required_input_ordering : Array(Array(PhysicalSortExpr)?)
         l_ord = @left_key_indices.map do |idx|
           f = @left.schema[idx]
@@ -344,6 +411,8 @@ module Querious
         [l_ord.as(Array(PhysicalSortExpr)?), r_ord.as(Array(PhysicalSortExpr)?)]
       end
 
+      # Returns the preserved ascending key ordering on the left join keys, or `nil`
+      # for `Right` and `Full` joins where unmatched right rows can break left-key order.
       def output_ordering : Array(PhysicalSortExpr)?
         return nil if @join_type.right? || @join_type.full?
         @left_key_indices.map do |idx|
@@ -352,14 +421,17 @@ module Querious
         end
       end
 
+      # Returns the left and right child plans.
       def children : Array(ExecutionPlan)
         [@left, @right] of ExecutionPlan
       end
 
+      # Returns a copy of this join operator with `children` (`[left, right]`) replaced.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         SortMergeJoinExec.new(children[0], children[1], @left_key_indices, @right_key_indices, @join_type, @schema)
       end
 
+      # Executes the sort-merge join over the sorted left and right streams.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         left_s = @left.execute(0, context)
         right_s = begin
@@ -374,6 +446,7 @@ module Querious
         )
       end
 
+      # Writes a human-readable representation of this operator and its children to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         pairs = @left_key_indices.zip(@right_key_indices).map do |li, ri|
           "#{@left.schema[li].name}@#{li} = #{@right.schema[ri].name}@#{ri}"
@@ -590,6 +663,17 @@ module Querious
         end
       end
 
+      # Compares non-null values at row `ra` in `ca` and row `rb` in `cb`,
+      # returning `-1`, `0`, or `1` (or a negative/zero/positive `Int32` for
+      # lexicographic byte comparisons).
+      #
+      # Raises `UnsupportedError` if the column array type is not supported for comparison.
+      #
+      # ```
+      # a = Arrow::Int64Array.from_values([10_i64, 20_i64])
+      # b = Arrow::Int64Array.from_values([20_i64, 10_i64])
+      # Querious::Physical::SortMergeJoinExec.compare_non_null(a, 0, b, 0) # => -1
+      # ```
       def self.compare_non_null(ca : Arrow::ColumnArray, ra : Int32, cb : Arrow::ColumnArray, rb : Int32) : Int32
         case ca
         when Arrow::Int8Array       then ca.raw_value(ra) <=> cb.as(Arrow::Int8Array).raw_value(rb)
@@ -624,11 +708,28 @@ module Querious
 
     # K-way binary min-heap merge across already-sorted input partitions,
     # coalescing them into a single globally ordered stream (`output_partitions == 1`).
+    #
+    # ```
+    # sort_expr = Querious::PhysicalSortExpr.new(
+    #   Querious::PhysicalColumn.new("ts", 0, Arrow::DataType.int64),
+    #   asc: true,
+    #   nulls_first: false,
+    # )
+    # merge = Querious::Physical::SortPreservingMergeExec.new(sorted_input, [sort_expr])
+    # batches = merge.execute(0, ctx).collect_batches
+    # ```
     class SortPreservingMergeExec < ExecutionPlan
+      # Returns the multi-partition sorted input execution plan.
       getter input : ExecutionPlan
+
+      # Returns the sort expressions defining the merge order.
       getter exprs : Array(PhysicalSortExpr)
+
+      # Returns the target number of rows per merged output batch.
       getter batch_size : Int32
 
+      # Creates a new `SortPreservingMergeExec` merging all partitions of `input`
+      # according to `exprs` into batches of up to `batch_size` rows.
       def initialize(
         @input : ExecutionPlan,
         @exprs : Array(PhysicalSortExpr),
@@ -636,34 +737,45 @@ module Querious
       )
       end
 
+      # Returns the output Arrow schema, identical to `#input`'s schema.
       def schema : Arrow::Schema
         @input.schema
       end
 
+      # Returns the boundedness inherited from `#input`.
       def boundedness : Boundedness
         @input.boundedness
       end
 
+      # Returns single-partition output partitioning (`Partitioning::Unknown.new(1)`).
       def output_partitioning : Partitioning
         Partitioning::Unknown.new(1)
       end
 
+      # Returns the global sort order guaranteed by the merged output stream.
       def output_ordering : Array(PhysicalSortExpr)?
         @exprs
       end
 
+      # Requires each partition of `#input` to be sorted by `#exprs`.
       def required_input_ordering : Array(Array(PhysicalSortExpr)?)
         [@exprs.as(Array(PhysicalSortExpr)?)]
       end
 
+      # Returns the single child plan (`[input]`).
       def children : Array(ExecutionPlan)
         [@input] of ExecutionPlan
       end
 
+      # Returns a copy of this operator with its child plan replaced.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         SortPreservingMergeExec.new(children[0], @exprs, @batch_size)
       end
 
+      # Executes the k-way sort-preserving merge for `partition` (must be `0`),
+      # pulling from all partitions of `#input`.
+      #
+      # Raises `ArgumentError` if `partition != 0`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         raise ArgumentError.new("SortPreservingMergeExec only has partition 0") unless partition == 0
         parts = @input.output_partitions
@@ -677,6 +789,7 @@ module Querious
         SortPreservingMergeStream.new(streams, @input.schema, @exprs, @batch_size, context.memory_pool, context.cancellation)
       end
 
+      # Writes a human-readable representation of this operator and its input to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "SortPreservingMergeExec: [#{@exprs.map(&.to_s).join(", ")}]")
         @input.describe(io, indent + 1)
@@ -910,11 +1023,27 @@ module Querious
     # Declares `required_input_ordering` on `partition_by + order_by`, buffers
     # only ONE partition in memory at a time, and emits immediately upon seeing
     # the next partition boundary.
+    #
+    # ```
+    # win = Querious::Physical::BoundedWindowAggExec.new(
+    #   sorted_input,
+    #   window_specs,
+    #   output_schema,
+    # )
+    # batches = win.execute(0, ctx).collect_batches
+    # ```
     class BoundedWindowAggExec < ExecutionPlan
+      # Returns the pre-sorted input execution plan.
       getter input : ExecutionPlan
+
+      # Returns the physical window function specifications to evaluate.
       getter specs : Array(PhysicalWindowSpec)
+
+      # Returns the output Arrow schema including appended window columns.
       getter schema : Arrow::Schema
 
+      # Creates a new `BoundedWindowAggExec` evaluating `specs` over `input`
+      # partition-by-partition.
       def initialize(
         @input : ExecutionPlan,
         @specs : Array(PhysicalWindowSpec),
@@ -922,14 +1051,18 @@ module Querious
       )
       end
 
+      # Returns the boundedness inherited from `#input`.
       def boundedness : Boundedness
         @input.boundedness
       end
 
+      # Requires a single input partition so each window partition is contiguous.
       def required_input_distribution : Array(Distribution)
         [Distribution::SinglePartition.new] of Distribution
       end
 
+      # Requires `#input` to be ordered by the first window specification's
+      # `partition_by` keys (ascending, nulls last) followed by its `order_by` expressions.
       def required_input_ordering : Array(Array(PhysicalSortExpr)?)
         return [nil.as(Array(PhysicalSortExpr)?)] if @specs.empty?
         first = @specs[0]
@@ -939,18 +1072,23 @@ module Querious
         req.empty? ? [nil.as(Array(PhysicalSortExpr)?)] : [req.as(Array(PhysicalSortExpr)?)]
       end
 
+      # Returns the single child plan (`[input]`).
       def children : Array(ExecutionPlan)
         [@input] of ExecutionPlan
       end
 
+      # Returns a copy of this operator with its child plan replaced.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         BoundedWindowAggExec.new(children[0], @specs, @schema)
       end
 
+      # Executes bounded-memory window evaluation on `partition`, flushing each
+      # window partition as soon as a new partition key is observed.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         BoundedWindowStream.new(@input.execute(partition, context), @specs, @schema, context)
       end
 
+      # Writes a human-readable representation of this operator and its input to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "BoundedWindowAggExec: #{@specs.map(&.output_name).join(", ")}")
         @input.describe(io, indent + 1)

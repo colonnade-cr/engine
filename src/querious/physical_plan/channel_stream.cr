@@ -3,13 +3,24 @@ require "./execution_plan"
 module Querious
   # Producer-side handle for writing `StreamMessage`s into a bounded channel
   # with automatic backpressure and leak-free early cancellation.
+  #
+  # ```
+  # ch = Channel(Querious::StreamMessage).new(4)
+  # sender = Querious::StreamSender.new(ch, Querious::CancellationToken.new)
+  # sender.send(Querious::Watermark::MAX)
+  # ```
   class StreamSender
+    # Underlying bounded `Channel` carrying `StreamMessage` values downstream.
     getter channel : Channel(StreamMessage)
+
+    # Shared `CancellationToken` checked before sending messages.
     getter cancellation : CancellationToken
 
+    # Creates a `StreamSender` writing into `channel` and observing `cancellation`.
     def initialize(@channel : Channel(StreamMessage), @cancellation : CancellationToken)
     end
 
+    # Returns `true` if the downstream consumer has cancelled execution.
     @[AlwaysInline]
     def cancelled? : Bool
       @cancellation.cancelled?
@@ -42,6 +53,16 @@ module Querious
   # - Exception propagation via `StreamError`
   # - Zero leaked off-GC buffers on early `#close` / cancellation (drains and
   #   releases all queued `RecordBatch`es and unblocks any waiting producer)
+  #
+  # ```
+  # schema = Arrow::Schema.new([Arrow::Field.new("v", Arrow::DataType.int64)])
+  # ctx = Querious::TaskContext.new
+  # stream = Querious::ChannelBatchStream.spawn(schema, ctx) do |sender|
+  #   sender.send(Querious::Watermark::MAX)
+  # end
+  # batches = stream.collect_batches
+  # batches.size # => 0
+  # ```
   class ChannelBatchStream < RecordBatchStream
     getter schema : Arrow::Schema
 
@@ -50,6 +71,9 @@ module Querious
     @closed = Atomic(Bool).new(false)
 
     # Spawns a producer fiber on `context.execution_context` feeding this stream.
+    #
+    # Automatically emits `EndOfStream` on normal completion, forwards uncaught
+    # exceptions as `StreamError`, and closes the channel on exit.
     def self.spawn(
       schema : Arrow::Schema,
       context : TaskContext,
@@ -81,6 +105,8 @@ module Querious
       stream
     end
 
+    # Creates a `ChannelBatchStream` reading from an existing `channel` with the
+    # given `schema` and cooperative `cancellation` token.
     def initialize(
       @schema : Arrow::Schema,
       @channel : Channel(StreamMessage),

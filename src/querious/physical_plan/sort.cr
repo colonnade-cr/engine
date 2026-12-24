@@ -4,14 +4,27 @@ require "./execution_plan"
 require "querious-common"
 
 module Querious
+  # Logical `ORDER BY` key expression with direction and null ordering.
+  #
+  # ```
+  # expr = Querious::SortExpr.new(Querious::ColumnExpr.new("score"), asc: false, nulls_first: false)
+  # expr.to_s # => "score DESC NULLS LAST"
+  # ```
   struct SortExpr
+    # Logical expression whose evaluated values determine sort order.
     getter expr : LogicalExpr
+
+    # Returns `true` for ascending order (`ASC`), `false` for descending (`DESC`).
     getter? asc : Bool
+
+    # Returns `true` if `NULL` values sort before non-null values (`NULLS FIRST`).
     getter? nulls_first : Bool
 
+    # Creates a logical sort expression over `expr`.
     def initialize(@expr : LogicalExpr, @asc : Bool = true, @nulls_first : Bool = false)
     end
 
+    # Formats this sort expression in SQL syntax (e.g. `col DESC NULLS LAST`).
     def to_s(io : IO) : Nil
       @expr.to_s(io)
       io << (@asc ? " ASC" : " DESC")
@@ -20,30 +33,49 @@ module Querious
   end
 
   module Plan
+    # Logical `ORDER BY` plan node sorting rows from `input` by `exprs`.
+    #
+    # ```
+    # sort = Querious::Plan::Sort.new(
+    #   input_plan,
+    #   [Querious::SortExpr.new(Querious::ColumnExpr.new("id"), asc: true)],
+    # )
+    # ```
     class Sort < LogicalPlan
+      # Child logical plan producing the rows to sort.
       getter input : LogicalPlan
+
+      # Non-empty list of logical sort key expressions.
       getter exprs : Array(SortExpr)
 
+      # Creates a logical `Sort` plan node.
+      #
+      # Raises `ArgumentError` if `exprs` is empty.
       def initialize(@input : LogicalPlan, @exprs : Array(SortExpr))
         raise ArgumentError.new("Sort requires at least one sort expression") if @exprs.empty?
       end
 
+      # Returns the output schema, matching `input.schema`.
       def schema : Arrow::Schema
         @input.schema
       end
 
+      # Returns the stream boundedness inherited from `input`.
       def boundedness : Boundedness
         @input.boundedness
       end
 
+      # Returns the single-element child array containing `input`.
       def children : Array(LogicalPlan)
         [@input] of LogicalPlan
       end
 
+      # Rebuilds this `Sort` node with a replacement child logical plan.
       def with_new_children(children : Array(LogicalPlan)) : LogicalPlan
         Sort.new(children[0], @exprs)
       end
 
+      # Writes a human-readable logical plan description to `io` at `indent`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "Sort: #{@exprs.map(&.to_s).join(", ")}")
         @input.describe(io, indent + 1)
@@ -51,10 +83,21 @@ module Querious
     end
 
     # Emits a single statically defined string-table (used by `EXPLAIN`).
+    #
+    # ```
+    # explain = Querious::Plan::ExplainPlan.new([
+    #   {"logical_plan", "TableScan: users"},
+    #   {"physical_plan", "MemoryTableExec: rows=10"},
+    # ])
+    # ```
     class ExplainPlan < LogicalPlan
+      # Ordered `{plan_type, plan}` rows to emit.
       getter rows : Array({String, String})
+
+      # Fixed two-column output schema (`plan_type`, `plan`).
       getter schema : Arrow::Schema
 
+      # Creates an `ExplainPlan` with the given `{plan_type, plan}` description rows.
       def initialize(@rows : Array({String, String}))
         @schema = Arrow::Schema.new([
           Arrow::Field.new("plan_type", Arrow::DataType.utf8_view, nullable: false),
@@ -62,18 +105,22 @@ module Querious
         ])
       end
 
+      # Always returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns an empty child array (leaf logical plan node).
       def children : Array(LogicalPlan)
         [] of LogicalPlan
       end
 
+      # Returns `self`, as `ExplainPlan` has no child nodes.
       def with_new_children(children : Array(LogicalPlan)) : LogicalPlan
         self
       end
 
+      # Writes a human-readable description of this plan node to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "ExplainPlan")
       end
@@ -81,14 +128,29 @@ module Querious
   end
 
   module Physical
+    # Compiled physical sort key expression pairing a `PhysicalExpr` with sort
+    # direction and null-ordering flags.
+    #
+    # ```
+    # col = Querious::PhysicalColumn.new("price", 2, Arrow::DataType.float64, true)
+    # key = Querious::Physical::PhysicalSortExpr.new(col, asc: false, nulls_first: false)
+    # key.to_s # => "price@2 DESC"
+    # ```
     struct PhysicalSortExpr
+      # Compiled expression evaluated to produce the sort key column.
       getter expr : PhysicalExpr
+
+      # Returns `true` for ascending order (`ASC`), `false` for descending (`DESC`).
       getter? asc : Bool
+
+      # Returns `true` if `NULL` values sort before non-null values (`NULLS FIRST`).
       getter? nulls_first : Bool
 
+      # Creates a compiled physical sort expression over `expr`.
       def initialize(@expr : PhysicalExpr, @asc : Bool = true, @nulls_first : Bool = false)
       end
 
+      # Formats this physical sort expression with its direction (`ASC` or `DESC`).
       def to_s(io : IO) : Nil
         @expr.to_s(io)
         io << (@asc ? " ASC" : " DESC")
@@ -100,30 +162,49 @@ module Querious
     # When `fetch` is set (Top-K pushdown from `LimitExec`), uses streaming
     # bounded per-batch Top-K heap selection (`O(N log K)` with `O(K)` memory)
     # instead of materializing and sorting the entire input.
+    #
+    # ```
+    # key = Querious::PhysicalColumn.new("score", 1, Arrow::DataType.float64, false)
+    # sort_expr = Querious::Physical::PhysicalSortExpr.new(key, asc: false)
+    # top10 = Querious::Physical::SortExec.new(input_plan, [sort_expr], fetch: 10_i64)
+    # stream = top10.execute(0, Querious::TaskContext.new)
+    # ```
     class SortExec < ExecutionPlan
+      # Upstream physical plan providing the bounded input stream to sort.
       getter input : ExecutionPlan
+
+      # Ordered list of compiled sort key expressions.
       getter exprs : Array(PhysicalSortExpr)
+
+      # Optional Top-K row limit pushed down from `LimitExec`.
       getter fetch : Int64?
 
+      # Creates an in-memory sort (or streaming Top-K when `fetch` is non-nil)
+      # physical operator over `input`.
       def initialize(@input : ExecutionPlan, @exprs : Array(PhysicalSortExpr), @fetch : Int64? = nil)
       end
 
+      # Returns the output schema, matching `input.schema`.
       def schema : Arrow::Schema
         @input.schema
       end
 
+      # Returns the stream boundedness inherited from `input`.
       def boundedness : Boundedness
         @input.boundedness
       end
 
+      # Requires a single input partition so rows can be globally sorted.
       def required_input_distribution : Array(Distribution)
         [Distribution::SinglePartition.new] of Distribution
       end
 
+      # Returns the guaranteed output sort ordering (`exprs`).
       def output_ordering : Array(PhysicalSortExpr)?
         @exprs
       end
 
+      # Estimates the output row count, clamped to `fetch` when Top-K is enabled.
       def estimated_row_count : Int64?
         in_est = @input.estimated_row_count
         if f = @fetch
@@ -133,14 +214,26 @@ module Querious
         end
       end
 
+      # Rebuilds this sort operator with a replacement child plan while
+      # preserving `exprs` and `fetch`.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         SortExec.new(children[0], @exprs, @fetch)
       end
 
+      # Returns the single-element child array containing `input`.
       def children : Array(ExecutionPlan)
         [@input] of ExecutionPlan
       end
 
+      # Executes the sort (or Top-K selection) for `partition` using `context`.
+      #
+      # Raises `UnsupportedError` if `input` is unbounded.
+      #
+      # ```
+      # stream = sort_exec.execute(0, context)
+      # batches = stream.collect_batches
+      # batches.each(&.release)
+      # ```
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         if @input.boundedness.unbounded?
           raise UnsupportedError.new("Cannot execute blocking SortExec on an unbounded stream")
@@ -148,6 +241,7 @@ module Querious
         SortStream.new(@input.execute(partition, context), @exprs, @fetch, context.memory_pool, context.cancellation)
       end
 
+      # Writes a human-readable plan description to `io` at the given `indent` depth.
       def describe(io : IO, indent : Int32 = 0) : Nil
         suffix = @fetch ? " fetch=#{@fetch}" : ""
         write_line(io, indent, "SortExec: #{@exprs.map(&.to_s).join(", ")}#{suffix}")
@@ -1437,25 +1531,43 @@ module Querious
     end
 
     # Allocates and emits an `EXPLAIN` result batch directly from `context.memory_pool`.
+    #
+    # ```
+    # schema = Arrow::Schema.new([
+    #   Arrow::Field.new("plan_type", Arrow::DataType.utf8_view, nullable: false),
+    #   Arrow::Field.new("plan", Arrow::DataType.utf8_view, nullable: false),
+    # ])
+    # exec = Querious::Physical::ExplainExec.new(schema, [{"physical_plan", "SortExec: id@0 ASC"}])
+    # stream = exec.execute(0, Querious::TaskContext.new)
+    # ```
     class ExplainExec < ExecutionPlan
+      # Output schema with `plan_type` and `plan` string columns.
       getter schema : Arrow::Schema
+
+      # Static `{plan_type, plan}` rows materialized on execution.
       getter rows : Array({String, String})
 
+      # Creates a physical `EXPLAIN` leaf operator emitting `rows` under `schema`.
       def initialize(@schema : Arrow::Schema, @rows : Array({String, String}))
       end
 
+      # Always returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns an empty child array (leaf execution plan node).
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Returns a stream that emits a single `RecordBatch` containing `rows`,
+      # followed by `Watermark::MAX` and `EndOfStream`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         ExplainStream.new(@schema, @rows, context.memory_pool)
       end
 
+      # Writes a human-readable plan description to `io` at the given `indent` depth.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "ExplainExec")
       end

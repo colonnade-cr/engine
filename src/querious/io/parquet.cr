@@ -7,40 +7,106 @@ require "../physical_plan/channel_stream"
 
 module Querious
   module IOFormat
+    # Apache Parquet integration for Querious.
+    #
+    # Re-exports `Arrow::Parquet` format types, readers, writers, codecs, and
+    # Bloom filter utilities alongside `RowGroupPruner`, `ParquetTable`, and
+    # `ParquetScanExec` for high-performance columnar queries.
+    #
+    # ```
+    # session = Querious::Session.new
+    # session.register_parquet("sales", "file:///data/sales.parquet")
+    # batches = session.collect(session.sql("SELECT region, SUM(amount) FROM sales GROUP BY region"))
+    # batches.each(&.release)
+    # ```
     module Parquet
+      # 4-byte magic header and footer (`"PAR1"`) identifying an Apache Parquet file.
       MAGIC = Arrow::Parquet::MAGIC
 
+      # Alias for `Arrow::Parquet::Compression`, specifying Parquet page compression codecs.
       alias Compression = Arrow::Parquet::Compression
+
+      # Alias for `Arrow::Parquet::PhysicalType`, representing low-level Parquet physical storage types.
       alias PhysicalType = Arrow::Parquet::PhysicalType
+
+      # Alias for `Arrow::Parquet::ConvertedType`, representing legacy Parquet logical annotations.
       alias ConvertedType = Arrow::Parquet::ConvertedType
+
+      # Alias for `Arrow::Parquet::Encoding`, specifying Parquet data and level encodings.
       alias Encoding = Arrow::Parquet::Encoding
+
+      # Alias for `Arrow::Parquet::PageType`, distinguishing data, dictionary, and index pages.
       alias PageType = Arrow::Parquet::PageType
+
+      # Alias for `Arrow::Parquet::Repetition`, specifying required, optional, or repeated schema fields.
       alias Repetition = Arrow::Parquet::Repetition
+
+      # Alias for `Arrow::Parquet::Thrift`, encoding and decoding Parquet Thrift compact metadata.
       alias Thrift = Arrow::Parquet::Thrift
+
+      # Compatibility alias for `Arrow::Parquet::Thrift`.
       alias ThriftCompact = Arrow::Parquet::Thrift
+
+      # Alias for `Arrow::Parquet::SchemaElement`, representing a node in the Parquet schema tree.
       alias SchemaElement = Arrow::Parquet::SchemaElement
+
+      # Alias for `Arrow::Parquet::ColumnStatistics`, storing min/max, null count, and distinct count stats.
       alias ColumnStatistics = Arrow::Parquet::ColumnStatistics
+
+      # Alias for `Arrow::Parquet::ColumnChunkMeta`, describing offsets, encodings, and stats of a column chunk.
       alias ColumnChunkMeta = Arrow::Parquet::ColumnChunkMeta
+
+      # Alias for `Arrow::Parquet::RowGroupMeta`, describing column chunks and row count of a row group.
       alias RowGroupMeta = Arrow::Parquet::RowGroupMeta
+
+      # Alias for `Arrow::Parquet::FileMetaData`, representing the parsed Parquet file footer metadata.
       alias FileMetaData = Arrow::Parquet::FileMetaData
+
+      # Alias for `Arrow::Parquet::PageHeader`, describing the header of an individual Parquet page.
       alias PageHeader = Arrow::Parquet::PageHeader
+
+      # Alias for `Arrow::Parquet::BloomFilterHeader`, describing a column chunk's Bloom filter header.
       alias BloomFilterHeader = Arrow::Parquet::BloomFilterHeader
+
+      # Alias for `Arrow::Parquet::BloomFilterCache`, caching deserialized Split-Block Bloom Filters per column chunk.
       alias BloomFilterCache = Arrow::Parquet::BloomFilterCache
+
+      # Alias for `Arrow::Parquet::SplitBlockBloomFilter`, evaluating point-lookup membership tests.
       alias SplitBlockBloomFilter = Arrow::Parquet::SplitBlockBloomFilter
+
+      # Alias for `Arrow::Parquet::WriterOptions`, configuring compression, row-group sizing, and Bloom filters.
       alias WriterOptions = Arrow::Parquet::WriterOptions
+
+      # Alias for `Arrow::Parquet::Writer`, encoding `Arrow::RecordBatch` streams to Parquet format.
       alias Writer = Arrow::Parquet::Writer
+
+      # Alias for `Arrow::Parquet::Reader`, reading Parquet metadata, column chunks, and Bloom filters.
       alias Reader = Arrow::Parquet::Reader
+
+      # Compatibility alias for `Arrow::Parquet::Writer`.
       alias ParquetWriter = Arrow::Parquet::Writer
+
+      # Compatibility alias for `Arrow::Parquet::Reader`.
       alias ParquetReader = Arrow::Parquet::Reader
+
+      # Alias for `Arrow::Parquet::SnappyCodec`, compressing and decompressing Snappy-encoded Parquet pages.
       alias SnappyCodec = Arrow::Parquet::SnappyCodec
+
+      # Alias for `Arrow::Parquet::ZstdCodec`, compressing and decompressing Zstandard-encoded Parquet pages.
       alias ZstdCodec = Arrow::Parquet::ZstdCodec
 
       # Bridges `Querious::LogicalExpr` predicates to unified `Arrow::Predicate`s
       # (`Arrow::Parquet::RowGroupPredicate`) and delegates min/max + Split-Block
       # Bloom Filter pruning to `Arrow::Parquet::RowGroupPruner`.
+      #
+      # ```
+      # preds = Querious::IOFormat::Parquet::RowGroupPruner.to_predicates(filters, schema)
+      # pruned = Querious::IOFormat::Parquet::RowGroupPruner.can_prune?(row_group, schema, filters)
+      # ```
       module RowGroupPruner
         extend self
 
+        # Translates `filters` against `schema` into an array of `Arrow::Parquet::RowGroupPredicate`s.
         def to_predicates(
           filters : Enumerable(LogicalExpr),
           schema : Arrow::Schema,
@@ -48,6 +114,8 @@ module Querious
           PredicateTranslator.to_predicates(filters, schema)
         end
 
+        # Returns `true` if row group `rg`'s column min/max and null statistics
+        # prove that no row in `rg` can satisfy `filters` under `schema`.
         def can_prune?(
           rg : Arrow::Parquet::RowGroupMeta,
           schema : Arrow::Schema,
@@ -58,6 +126,11 @@ module Querious
           Arrow::Parquet::RowGroupPruner.can_prune?(rg, schema, preds)
         end
 
+        # Evaluates both min/max statistics pruning and lazy Split-Block Bloom Filter
+        # pruning on `rg`, invoking `bloom_loader` with a column index only when needed.
+        #
+        # Returns `{pruned, via_bloom}` where `via_bloom` is `true` if a Bloom filter
+        # eliminated the row group.
         def prune_row_group(
           rg : Arrow::Parquet::RowGroupMeta,
           schema : Arrow::Schema,
@@ -83,12 +156,23 @@ module Querious
       class ParquetTable
         include TableProvider
 
+        # Returns the backing object store.
         getter store : IOStore::ObjectStore
+
+        # Returns the Parquet file path within `#store`.
         getter path : String
+
+        # Returns the parsed Parquet `FileMetaData` footer.
         getter metadata : Arrow::Parquet::FileMetaData
+
+        # Returns the `Arrow::Schema` derived from `#metadata`.
         getter schema : Arrow::Schema
+
+        # Returns the shared `BloomFilterCache` reused across scans of this table.
         getter bloom_cache : Arrow::Parquet::BloomFilterCache
 
+        # Creates a `ParquetTable` for `path` in `store`, optionally reusing
+        # pre-parsed `metadata` and a custom `bloom_cache`.
         def initialize(
           @store : IOStore::ObjectStore,
           @path : String,
@@ -99,14 +183,18 @@ module Querious
           @schema = @metadata.to_arrow_schema
         end
 
+        # Returns `Boundedness::Bounded`.
         def boundedness : Boundedness
           Boundedness::Bounded
         end
 
+        # Returns table-level row count statistics from the Parquet footer.
         def statistics : TableStatistics?
           TableStatistics.new(row_count: @metadata.num_rows)
         end
 
+        # Classifies each expression in `filters` as `FilterPushdown::Inexact` when
+        # eligible for row-group statistics or Bloom filter pruning, or `FilterPushdown::Unsupported` otherwise.
         def supports_filter_pushdown(filters : Array(LogicalExpr)) : Array(FilterPushdown)
           filters.map do |f|
             if PredicateTranslator.prunable_filter?(f)
@@ -117,6 +205,8 @@ module Querious
           end
         end
 
+        # Builds a `ParquetScanExec` physical plan applying `projection`, `filters`
+        # pruning, and `fetch` limit pushdown.
         def scan(
           projection : Array(Int32)?,
           filters : Array(LogicalExpr),
@@ -126,22 +216,61 @@ module Querious
         end
       end
 
+      # Physical scan operator for `ParquetTable` supporting parallel row-group
+      # partitioning, projection pushdown, limit pushdown, min/max statistics
+      # pruning, and Split-Block Bloom Filter pruning.
+      #
+      # ```
+      # exec = Querious::IOFormat::Parquet::ParquetScanExec.new(
+      #   store,
+      #   "sales.parquet",
+      #   table.metadata,
+      #   table.schema,
+      #   projection: [0, 1],
+      #   partitions: 4,
+      # )
+      # ```
       class ParquetScanExec < ExecutionPlan
+        # Returns the backing object store.
         getter store : IOStore::ObjectStore
+
+        # Returns the Parquet file path within `#store`.
         getter path : String
+
+        # Returns the parsed Parquet `FileMetaData` footer.
         getter metadata : Arrow::Parquet::FileMetaData
+
+        # Returns the unprojected `Arrow::Schema` of the Parquet file.
         getter full_schema : Arrow::Schema
+
+        # Returns the projected output `Arrow::Schema`.
         getter schema : Arrow::Schema
+
+        # Returns the projected column indices, or `nil` when reading all columns.
         getter projection : Array(Int32)?
+
+        # Returns the pushed-down filter expressions used for row-group pruning.
         getter filters : Array(LogicalExpr)
+
+        # Returns the maximum number of rows to emit, or `nil` if unbounded.
         getter fetch : Int64?
+
+        # Returns the total number of row groups eliminated by statistics or Bloom filters.
         getter pruned_row_groups : Int32
+
+        # Returns the number of row groups eliminated specifically via Split-Block Bloom Filters.
         getter bloom_pruned_row_groups : Int32
+
+        # Returns the number of parallel output partitions for this scan.
         getter partitions : Int32
 
         @active_row_groups : Array(Arrow::Parquet::RowGroupMeta)
         @bloom_cache : Arrow::Parquet::BloomFilterCache?
 
+        # Creates a new `ParquetScanExec`, pruning row groups against `filters`
+        # (and optional `bloom_cache`) unless precomputed `active_row_groups` are supplied.
+        #
+        # Raises `ArgumentError` if `partitions < 1`.
         def initialize(
           @store : IOStore::ObjectStore,
           @path : String,
@@ -194,14 +323,18 @@ module Querious
           end
         end
 
+        # Returns `Boundedness::Bounded`.
         def boundedness : Boundedness
           Boundedness::Bounded
         end
 
+        # Returns `Partitioning::Unknown` with `#partitions` parallel streams.
         def output_partitioning : Partitioning
           Partitioning::Unknown.new(@partitions)
         end
 
+        # Scales this scan up to `target_partitions` (capped by active row-group count)
+        # when multiple row groups remain and no `fetch` limit is set.
         def with_target_partitions(target_partitions : Int32) : ExecutionPlan
           if @partitions == 1 && @fetch.nil? && @active_row_groups.size > 1 && target_partitions > 1
             eff = Math.min(target_partitions, @active_row_groups.size)
@@ -224,6 +357,7 @@ module Querious
           end
         end
 
+        # Estimates the output row count across active row groups, capped by `#fetch` if set.
         def estimated_row_count : Int64?
           total = @active_row_groups.sum(&.num_rows)
           if f = @fetch
@@ -233,10 +367,13 @@ module Querious
           end
         end
 
+        # Returns an empty array because a scan operator is a leaf node.
         def children : Array(ExecutionPlan)
           [] of ExecutionPlan
         end
 
+        # Executes the assigned row-group slice for `partition` using `context`,
+        # reading only projected column chunks and accounting scanned bytes.
         def execute(partition : Int32, context : TaskContext) : RecordBatchStream
           if partition < 0 || partition >= @partitions
             raise ArgumentError.new("ParquetScanExec partition #{partition} out of range 0...#{@partitions}")
@@ -309,6 +446,7 @@ module Querious
           end
         end
 
+        # Writes a human-readable summary of this Parquet scan operator to `io`.
         def describe(io : IO, indent : Int32 = 0) : Nil
           parts = ["ParquetScanExec: #{@path.inspect} row_groups=#{@active_row_groups.size}/#{@metadata.row_groups.size}"]
           parts << "partitions=#{@partitions}" if @partitions > 1
@@ -329,6 +467,13 @@ module Querious
   class Session
     # Registers an Apache Parquet file at `uri` as a queryable SQL table with
     # projection pushdown, row-group statistics pruning, and Split-Block Bloom Filter pruning.
+    #
+    # ```
+    # session = Querious::Session.new
+    # tbl = session.register_parquet("sales", "file:///data/sales.parquet")
+    # batches = session.collect(session.sql("SELECT * FROM sales LIMIT 10"))
+    # batches.each(&.release)
+    # ```
     def register_parquet(name : String, uri : String) : IOFormat::Parquet::ParquetTable
       store, path = @object_stores.resolve(uri)
       tbl = IOFormat::Parquet::ParquetTable.new(store, path)
@@ -338,6 +483,14 @@ module Querious
 
     # Streams the results of `plan` into an Apache Parquet file at `uri`,
     # returning the total number of rows written.
+    #
+    # ```
+    # session = Querious::Session.new
+    # opts = Querious::IOFormat::Parquet::WriterOptions.new(
+    #   compression: Querious::IOFormat::Parquet::Compression::Zstd,
+    # )
+    # rows = session.write_parquet(session.sql("SELECT 1 AS id"), "mem:///out.parquet", opts)
+    # ```
     def write_parquet(
       plan : LogicalPlan | LogicalPlanBuilder,
       uri : String,

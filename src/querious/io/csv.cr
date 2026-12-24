@@ -4,13 +4,39 @@ require "../physical_plan/execution_plan"
 require "querious-common"
 
 module Querious
+  # Built-in columnar and text file format integrations for Querious, including
+  # CSV, QIPC, Parquet, predicate translation, and Arrow stream adapters.
+  #
+  # ```
+  # opts = Querious::IOFormat::CsvOptions.new(has_header: true, delimiter: ',')
+  # session = Querious::Session.new
+  # session.register_csv("sales", "file:///data/sales.csv", options: opts)
+  # ```
   module IOFormat
+    # Configuration options for reading and writing RFC-4180 CSV files.
+    #
+    # ```
+    # opts = Querious::IOFormat::CsvOptions.new(
+    #   has_header: true,
+    #   delimiter: '\t',
+    #   batch_size: 4_096,
+    #   infer_rows: 200,
+    # )
+    # ```
     struct CsvOptions
+      # Returns `true` if the first row contains column header names.
       getter? has_header : Bool
+
+      # Returns the single-character field delimiter (defaults to `','`).
       getter delimiter : Char
+
+      # Returns the target number of rows per output `Arrow::RecordBatch`.
       getter batch_size : Int32
+
+      # Returns the maximum number of data rows sampled during schema inference.
       getter infer_rows : Int32
 
+      # Creates a new `CsvOptions` configuration.
       def initialize(
         @has_header : Bool = true,
         @delimiter : Char = ',',
@@ -21,9 +47,21 @@ module Querious
     end
 
     # Minimal RFC-4180 CSV line splitter supporting quoted fields and `""` escapes.
+    #
+    # ```
+    # cells = Querious::IOFormat::CsvLineParser.parse_line(%(1,"hello, world",true))
+    # cells # => ["1", "hello, world", "true"]
+    # ```
     module CsvLineParser
       extend self
 
+      # Splits a single CSV `line` into unescaped field strings using `delimiter`,
+      # stripping any trailing `\r` and unescaping `""` inside quoted cells.
+      #
+      # ```
+      # Querious::IOFormat::CsvLineParser.parse_line(%(a,"b""c",d))
+      # # => ["a", "b\"c", "d"]
+      # ```
       def parse_line(line : String, delimiter : Char = ',') : Array(String)
         fields = [] of String
         buf = String::Builder.new
@@ -67,6 +105,9 @@ module Querious
         fields
       end
 
+      # Infers an `Arrow::Schema` from up to `options.infer_rows` rows of the CSV
+      # file at `path` in `store`, widening columns across `Boolean`, `Int64`,
+      # `Float64`, and `Utf8View`.
       def infer_schema(
         store : IOStore::ObjectStore,
         path : String,
@@ -130,14 +171,29 @@ module Querious
     end
 
     # Streaming CSV `TableProvider` supporting projection and limit pushdown.
+    #
+    # ```
+    # store = ObjectStore::LocalObjectStore.new("/data")
+    # table = Querious::IOFormat::CsvTable.new(store, "sales.csv")
+    # table.schema # => inferred Arrow::Schema
+    # ```
     class CsvTable
       include TableProvider
 
+      # Returns the backing object store.
       getter store : IOStore::ObjectStore
+
+      # Returns the CSV file path within `#store`.
       getter path : String
+
+      # Returns the explicit or inferred `Arrow::Schema` for this CSV file.
       getter schema : Arrow::Schema
+
+      # Returns the `CsvOptions` used to parse the CSV file.
       getter options : CsvOptions
 
+      # Creates a `CsvTable` for `path` in `store`. When `schema` is `nil`,
+      # infers the schema via `CsvLineParser.infer_schema`.
       def initialize(
         @store : IOStore::ObjectStore,
         @path : String,
@@ -147,10 +203,13 @@ module Querious
         @schema = schema || CsvLineParser.infer_schema(@store, @path, @options)
       end
 
+      # Returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Builds a `CsvScanExec` physical plan applying optional `projection` and
+      # `fetch` limit pushdown.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -160,15 +219,42 @@ module Querious
       end
     end
 
+    # Physical scan operator that streams RFC-4180 CSV rows into `Arrow::RecordBatch`es
+    # with column projection and `fetch` limit pushdown.
+    #
+    # ```
+    # exec = Querious::IOFormat::CsvScanExec.new(
+    #   store,
+    #   "sales.csv",
+    #   table.schema,
+    #   Querious::IOFormat::CsvOptions.new,
+    #   projection: [0, 2],
+    #   fetch: 1_000_i64,
+    # )
+    # ```
     class CsvScanExec < ExecutionPlan
+      # Returns the backing object store.
       getter store : IOStore::ObjectStore
+
+      # Returns the CSV file path within `#store`.
       getter path : String
+
+      # Returns the unprojected `Arrow::Schema` of the CSV file.
       getter full_schema : Arrow::Schema
+
+      # Returns the projected output `Arrow::Schema`.
       getter schema : Arrow::Schema
+
+      # Returns the `CsvOptions` governing parsing and batch sizing.
       getter options : CsvOptions
+
+      # Returns the projected column indices, or `nil` when reading all columns.
       getter projection : Array(Int32)?
+
+      # Returns the maximum number of rows to emit, or `nil` if unbounded.
       getter fetch : Int64?
 
+      # Creates a new `CsvScanExec` for `path` in `store`.
       def initialize(
         @store : IOStore::ObjectStore,
         @path : String,
@@ -184,14 +270,18 @@ module Querious
                   end
       end
 
+      # Returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns an empty array because a scan operator is a leaf node.
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Executes the CSV scan for `partition` using `context`, emitting batches
+      # of up to `options.batch_size` rows followed by `Watermark::MAX`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         col_indices = @projection || (0...@full_schema.size).to_a
         pool = context.memory_pool
@@ -234,6 +324,7 @@ module Querious
         end
       end
 
+      # Writes a human-readable summary of this CSV scan operator to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         parts = ["CsvScanExec: #{@path.inspect}"]
         if proj = @projection
@@ -347,9 +438,23 @@ module Querious
     end
 
     # Streams any `RecordBatchStream` out to RFC-4180 CSV, releasing each batch immediately.
+    #
+    # ```
+    # io = IO::Memory.new
+    # stream = session.execute_stream(session.sql("SELECT 1 AS a, 'x' AS b"))
+    # rows = Querious::IOFormat::CsvWriter.write_stream(stream, io)
+    # ```
     module CsvWriter
       extend self
 
+      # Consumes `stream`, formats each row as RFC-4180 CSV into `io` according
+      # to `options`, releases each batch after writing, and returns total rows written.
+      #
+      # ```
+      # io = IO::Memory.new
+      # opts = Querious::IOFormat::CsvOptions.new(has_header: true, delimiter: ',')
+      # rows = Querious::IOFormat::CsvWriter.write_stream(stream, io, opts)
+      # ```
       def write_stream(
         stream : RecordBatchStream,
         io : IO,

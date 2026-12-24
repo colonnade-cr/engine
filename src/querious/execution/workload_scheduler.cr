@@ -32,9 +32,13 @@ module Querious
   # Raised when a query cannot be admitted by `WorkloadScheduler` because the
   # class queue is full or the queue wait timeout elapsed.
   class WorkloadRejectedError < Error
+    # Suggested client backoff delay in seconds (`Retry-After`).
     getter retry_after_seconds : Int32
+
+    # Workload class whose queue rejected or timed out the request.
     getter workload_class : WorkloadClass
 
+    # Creates a `WorkloadRejectedError` for `workload_class` with an optional retry hint.
     def initialize(
       message : String,
       @workload_class : WorkloadClass,
@@ -45,13 +49,33 @@ module Querious
   end
 
   # Concurrency, reservation, fairness, and queueing limits for a single `WorkloadClass`.
+  #
+  # ```
+  # cfg = Querious::WorkloadClassConfig.new(
+  #   max_concurrency: 16,
+  #   reserved_slots: 4,
+  #   weight: 4,
+  #   max_queue_depth: 64,
+  #   queue_timeout: 10.seconds,
+  # )
+  # ```
   struct WorkloadClassConfig
+    # Maximum concurrent queries permitted in this workload class.
     getter max_concurrency : Int32
+
+    # Minimum concurrency slots exclusively reserved for this class.
     getter reserved_slots : Int32
+
+    # Relative scheduling weight for this workload class.
     getter weight : Int32
+
+    # Maximum number of queued waiters allowed before immediate rejection.
     getter max_queue_depth : Int32
+
+    # Default maximum duration a request may wait in the queue before timing out.
     getter queue_timeout : Time::Span
 
+    # Creates a validated `WorkloadClassConfig`.
     def initialize(
       @max_concurrency : Int32,
       @reserved_slots : Int32 = 0,
@@ -72,15 +96,31 @@ module Querious
 
   # Point-in-time metrics snapshot for one `WorkloadClass`.
   struct WorkloadClassStats
+    # Workload class described by this snapshot.
     getter workload_class : WorkloadClass
+
+    # Number of queries currently holding active permits.
     getter active : Int32
+
+    # Number of queries currently waiting in the class queue.
     getter queued : Int32
+
+    # Total number of permits released after execution.
     getter completed : Int64
+
+    # Total number of requests rejected (queue full or timed out).
     getter rejected : Int64
+
+    # Total number of requests that exceeded their queue timeout.
     getter timed_out : Int64
+
+    # Total number of requests cancelled via `CancellationToken`.
     getter cancelled : Int64
+
+    # Cumulative queue wait time in milliseconds across granted requests.
     getter total_wait_ms : Float64
 
+    # Creates a `WorkloadClassStats` metrics snapshot.
     def initialize(
       @workload_class : WorkloadClass,
       @active : Int32,
@@ -96,10 +136,16 @@ module Querious
 
   # Point-in-time snapshot of `WorkloadScheduler` utilization and counters.
   struct WorkloadStats
+    # Total active queries across all workload classes.
     getter total_active : Int32
+
+    # Configured global concurrency ceiling across all workload classes.
     getter total_limit : Int32
+
+    # Per-class utilization and counter snapshots.
     getter classes : Hash(WorkloadClass, WorkloadClassStats)
 
+    # Creates a `WorkloadStats` snapshot.
     def initialize(
       @total_active : Int32,
       @total_limit : Int32,
@@ -107,6 +153,7 @@ module Querious
     )
     end
 
+    # Returns the `WorkloadClassStats` entry for `workload_class`.
     def [](workload_class : WorkloadClass) : WorkloadClassStats
       @classes[workload_class]
     end
@@ -115,13 +162,19 @@ module Querious
   # RAII-style concurrency slot permit issued by `WorkloadScheduler#acquire`.
   # `#release` is thread-safe and idempotent via `Atomic(Bool)`.
   class WorkloadPermit
+    # Workload class that owns this concurrency slot.
     getter workload_class : WorkloadClass
+
+    # Tenant identifier associated with this permit.
     getter tenant_id : String
+
+    # Time spent waiting in the scheduler queue before this permit was granted.
     getter wait_duration : Time::Span
 
     @scheduler : WorkloadScheduler
     @released = Atomic(Bool).new(false)
 
+    # Creates a `WorkloadPermit` bound to `scheduler`, `workload_class`, and `tenant_id`.
     def initialize(
       @scheduler : WorkloadScheduler,
       @workload_class : WorkloadClass,
@@ -130,10 +183,12 @@ module Querious
     )
     end
 
+    # Returns `true` if `#release` has already been called.
     def released? : Bool
       @released.get
     end
 
+    # Atomically releases the concurrency slot back to the scheduler (idempotent).
     def release : Nil
       return if @released.swap(true)
       @scheduler.release_slot(@workload_class)
@@ -153,7 +208,15 @@ module Querious
   #   (`QueryCancelledError` / `QueryTimeoutError`) without leaking slots.
   # - **Multi-threaded fiber safety**: Safe under `-Dexecution_context` using a
   #   `Mutex` and non-blocking capacity-1 per-waiter wakeup channels.
+  #
+  # ```
+  # scheduler = Querious::WorkloadScheduler.new(total_max_concurrency: 16)
+  # scheduler.with_permit(Querious::WorkloadClass::Interactive, tenant_id: "acme") do |permit|
+  #   # Run query with guaranteed concurrency isolation
+  # end
+  # ```
   class WorkloadScheduler
+    # Scheduling priority order from highest to lowest workload class.
     PRIORITY_ORDER = {WorkloadClass::Interactive, WorkloadClass::Background, WorkloadClass::Batch}
 
     private CANCEL_POLL_INTERVAL = 5.milliseconds
@@ -259,12 +322,14 @@ module Querious
       end
     end
 
+    # Global maximum concurrent queries allowed across all workload classes.
     getter total_max_concurrency : Int32
 
     @mutex = Sync::Mutex.new
     @total_active : Int32 = 0
     @states : Hash(WorkloadClass, ClassState)
 
+    # Returns default `WorkloadClassConfig` limits for `Interactive`, `Background`, and `Batch`.
     def self.default_configs : Hash(WorkloadClass, WorkloadClassConfig)
       {
         WorkloadClass::Interactive => WorkloadClassConfig.new(
@@ -291,6 +356,7 @@ module Querious
       }
     end
 
+    # Creates a `WorkloadScheduler` with `total_max_concurrency` and optional per-class `configs`.
     def initialize(
       @total_max_concurrency : Int32 = 32,
       configs : Hash(WorkloadClass, WorkloadClassConfig)? = nil,
@@ -340,6 +406,7 @@ module Querious
       end
     end
 
+    # Returns the effective `WorkloadClassConfig` for `workload_class`.
     def config_for(workload_class : WorkloadClass) : WorkloadClassConfig
       @states[workload_class].config
     end
@@ -523,6 +590,7 @@ module Querious
       end
     end
 
+    # :nodoc:
     # Internal callback invoked once by `WorkloadPermit#release`.
     protected def release_slot(workload_class : WorkloadClass) : Nil
       waiter_to_wake : Waiter? = nil
@@ -577,6 +645,7 @@ module Querious
       end
     end
 
+    # Returns Prometheus text exposition metrics as a `String`.
     def to_prometheus : String
       String.build { |io| export_prometheus(io) }
     end
