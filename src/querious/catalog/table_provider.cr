@@ -52,11 +52,30 @@ module Querious
   end
 
   # Extensible data source contract (Crystal equivalent of DataFusion's `TableProvider`).
+  #
   # Implement this module to plug in in-memory tables, streaming channels,
-  # Kafka/NATS topics, Parquet datasets, or custom storage engines.
+  # Kafka/NATS topics, Parquet/Vortex/Delta/Iceberg datasets, or custom storage engines.
+  #
+  # ```
+  # class MyTable
+  #   include Querious::TableProvider
+  #
+  #   def schema : Arrow::Schema
+  #     Arrow::Schema.new([Arrow::Field.new("id", Arrow::DataType.int64, nullable: false)])
+  #   end
+  #
+  #   def scan(projection, filters, fetch) : Querious::ExecutionPlan
+  #     Querious::Physical::EmptyExec.new(projection ? schema.project(projection) : schema)
+  #   end
+  # end
+  #
+  # session.register_table("my_table", MyTable.new)
+  # ```
   module TableProvider
+    # Returns the full Arrow schema of the table.
     abstract def schema : Arrow::Schema
 
+    # Returns whether scans of this table are `Bounded` or `Unbounded`.
     def boundedness : Boundedness
       Boundedness::Bounded
     end

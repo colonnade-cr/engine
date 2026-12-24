@@ -152,12 +152,15 @@ module Querious
   # Defines a compile-time typed schema and nominal `Row` struct for zero-boilerplate,
   # type-safe consumption of Querious streams.
   #
-  # Example:
   # ```
   # Querious.define_schema RegionSummary,
   #   region: String,
   #   total: Float64,
   #   cnt: Int64
+  #
+  # session.stream_typed(RegionSummary, plan).each do |row|
+  #   puts "#{row.region}: #{row.total} (#{row.cnt})"
+  # end
   # ```
   macro define_schema(name, **fields)
     module {{name}}

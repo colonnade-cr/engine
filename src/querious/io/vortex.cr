@@ -366,7 +366,14 @@ module Querious
     end
 
     # Vortex `TableProvider` with column projection pushdown, zone-map statistics
-    # predicate pruning, limit pushdown, and random-access helpers.
+    # predicate pruning, limit pushdown, and random-access helpers (`#read_slice`, `#take_rows`).
+    #
+    # ```
+    # session = Querious::Session.new
+    # session.register_vortex("events", "file:///data/events.vortex")
+    # batches = session.collect(session.sql("SELECT service, COUNT(*) FROM events GROUP BY service"))
+    # batches.each(&.release)
+    # ```
     class VortexTable
       include TableProvider
 

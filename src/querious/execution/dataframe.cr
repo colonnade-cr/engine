@@ -5,8 +5,17 @@ require "../io/ipc"
 module Querious
   # Session-bound fluent DataFrame API modeled after Apache DataFusion's `DataFrame`.
   # Wraps a `Session` and a `LogicalPlanBuilder` so transformations remain lazy
-  # until an action (`collect`, `count`, `show`, `cache`, `write_csv`, `write_ipc`)
+  # until an action (`#collect`, `#count`, `#show`, `#cache`, `#write_csv`, `#write_ipc`)
   # is invoked.
+  #
+  # ```
+  # df = session.dataframe("sales")
+  #   .filter(Querious.col("amount") > 10.0)
+  #   .aggregate(["region"], [Querious::AggregateExpr.sum(Querious.col("amount")).alias("revenue")])
+  #   .sort(Querious::SortExpr.new(Querious.col("revenue"), asc: false))
+  #
+  # puts df.show(10)
+  # ```
   class DataFrame
     getter session : Session
     getter builder : LogicalPlanBuilder
@@ -14,70 +23,88 @@ module Querious
     def initialize(@session : Session, @builder : LogicalPlanBuilder)
     end
 
+    # Builds and returns the underlying `LogicalPlan`.
     def plan : LogicalPlan
       @builder.build
     end
 
+    # Returns the output `Arrow::Schema` of this DataFrame.
     def schema : Arrow::Schema
       @builder.schema
     end
 
+    # Filters rows matching the boolean `predicate` expression.
     def filter(predicate : LogicalExpr) : DataFrame
       DataFrame.new(@session, @builder.filter(predicate))
     end
 
+    # Filters rows using a predicate yielded by the block.
     def filter(&) : DataFrame
       filter(yield)
     end
 
+    # Projects the DataFrame to the given list of `LogicalExpr` columns/computations.
     def project(exprs : Array(LogicalExpr)) : DataFrame
       DataFrame.new(@session, @builder.project(exprs))
     end
 
+    # Projects the DataFrame to the given expressions or column names.
     def project(*exprs : LogicalExpr | String | Symbol) : DataFrame
       DataFrame.new(@session, @builder.project(*exprs))
     end
 
+    # Selects a subset of columns by name.
     def select_columns(*names : String | Symbol) : DataFrame
       DataFrame.new(@session, @builder.select_columns(*names))
     end
 
+    # Selects a subset of columns from `names`.
     def select_columns(names : Enumerable(String | Symbol)) : DataFrame
       DataFrame.new(@session, @builder.select_columns(names))
     end
 
+    # Adds or replaces column `name` with the evaluated `expr`.
     def with_column(name : String | Symbol, expr : LogicalExpr) : DataFrame
       DataFrame.new(@session, @builder.with_column(name, expr))
     end
 
+    # Renames column `old_name` to `new_name`.
     def with_column_renamed(old_name : String | Symbol, new_name : String | Symbol) : DataFrame
       DataFrame.new(@session, @builder.with_column_renamed(old_name, new_name))
     end
 
+    # Returns a new DataFrame excluding the named columns.
     def drop_columns(*names : String | Symbol) : DataFrame
       DataFrame.new(@session, @builder.drop_columns(*names))
     end
 
+    # Sorts rows according to `exprs`.
     def sort(exprs : Array(SortExpr)) : DataFrame
       DataFrame.new(@session, @builder.sort(exprs))
     end
 
+    # Sorts rows according to the given sort expressions or column names.
     def sort(*exprs : SortExpr | LogicalExpr | String | Symbol) : DataFrame
       DataFrame.new(@session, @builder.sort(*exprs))
     end
 
+    # Deduplicates identical rows (`SELECT DISTINCT`).
     def distinct : DataFrame
       DataFrame.new(@session, @builder.distinct)
     end
 
+    # Skips `skip` rows and takes at most `fetch` rows (`LIMIT` / `OFFSET`).
     def limit(fetch : Int64? = nil, skip : Int64 = 0_i64) : DataFrame
       DataFrame.new(@session, @builder.limit(fetch, skip))
     end
 
+    # Convenience overload accepting `Int32` `fetch` and `skip` counts.
     def limit(fetch : Int32, skip : Int32 = 0) : DataFrame
       limit(fetch.to_i64, skip.to_i64)
     end
 
+    # Groups by `group_by` expressions and computes `aggs` (optionally with an
+    # event-time `window` and streaming `emit_mode`).
     def aggregate(
       group_by : Enumerable(LogicalExpr | String | Symbol),
       aggs : Enumerable(LogicalExpr),
@@ -87,6 +114,8 @@ module Querious
       DataFrame.new(@session, @builder.aggregate(group_by, aggs, window, emit_mode))
     end
 
+    # Joins this DataFrame with `right` on equi-join key pairs `on` using `type`
+    # semantics and optional streaming `interval` bounds or non-equi `filter`.
     def join(
       right : DataFrame | LogicalPlanBuilder,
       on : Array({String, String}),
@@ -99,35 +128,42 @@ module Querious
       DataFrame.new(@session, @builder.join(right_b, on, type, interval, right_suffix, filter))
     end
 
+    # Computes the Cartesian product with `right` (`CROSS JOIN`).
     def cross_join(right : DataFrame | LogicalPlanBuilder, right_suffix : String = "_right") : DataFrame
       right_b = right.is_a?(DataFrame) ? right.builder : right
       DataFrame.new(@session, @builder.cross_join(right_b, right_suffix))
     end
 
+    # Appends rows from `other` (`UNION ALL`).
     def union(other : DataFrame | LogicalPlanBuilder) : DataFrame
       other_b = other.is_a?(DataFrame) ? other.builder : other
       DataFrame.new(@session, @builder.union(other_b))
     end
 
+    # Computes the deduplicated union with `other` (`UNION DISTINCT`).
     def union_distinct(other : DataFrame | LogicalPlanBuilder) : DataFrame
       other_b = other.is_a?(DataFrame) ? other.builder : other
       DataFrame.new(@session, @builder.union_distinct(other_b))
     end
 
+    # Computes the row intersection with `other` (`INTERSECT [ALL]`).
     def intersect(other : DataFrame | LogicalPlanBuilder, all : Bool = false) : DataFrame
       other_b = other.is_a?(DataFrame) ? other.builder : other
       DataFrame.new(@session, @builder.intersect(other_b, all))
     end
 
+    # Computes the row difference with `other` (`EXCEPT [ALL]`).
     def except(other : DataFrame | LogicalPlanBuilder, all : Bool = false) : DataFrame
       other_b = other.is_a?(DataFrame) ? other.builder : other
       DataFrame.new(@session, @builder.except(other_b, all))
     end
 
+    # Appends analytical SQL window functions (`OVER (...)`) to the DataFrame.
     def window(window_exprs : Array(LogicalExpr)) : DataFrame
       DataFrame.new(@session, @builder.window(window_exprs))
     end
 
+    # Appends one or more analytical SQL window expressions to the DataFrame.
     def window(*window_exprs : LogicalExpr) : DataFrame
       DataFrame.new(@session, @builder.window(*window_exprs))
     end
@@ -151,10 +187,13 @@ module Querious
       end
     end
 
+    # Executes the DataFrame and collects all resulting `Arrow::RecordBatch`es.
+    # Callers must release each returned batch when finished.
     def collect : Array(Arrow::RecordBatch)
       @session.collect(@builder)
     end
 
+    # Executes the DataFrame and returns the total row count, releasing all batches.
     def count : Int64
       total = 0_i64
       batches = collect
@@ -180,14 +219,17 @@ module Querious
       end
     end
 
+    # Streams the DataFrame to a CSV file at `uri`, returning the row count written.
     def write_csv(uri : String, options : IOFormat::CsvOptions = IOFormat::CsvOptions.new) : Int64
       @session.write_csv(@builder, uri, options)
     end
 
+    # Streams the DataFrame to a QIPC binary file at `uri`, returning the row count written.
     def write_ipc(uri : String) : Int64
       @session.write_ipc(@builder, uri)
     end
 
+    # Returns a human-readable indented description of the logical plan tree.
     def explain : String
       @builder.explain
     end

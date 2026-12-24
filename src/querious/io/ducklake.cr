@@ -152,6 +152,12 @@ module Querious
     # DuckLake `TableProvider` wrapping `Arrow::DuckLake::Table` with ACID
     # snapshot time-travel, column-ID schema evolution, projection pushdown,
     # min/max stats pruning, and limit pushdown.
+    #
+    # ```
+    # store = ObjectStore::MemoryObjectStore.new
+    # catalog = Querious::DuckLake::DuckLakeCatalog.new(store, "lake")
+    # session.register_ducklake("lake", catalog)
+    # ```
     class DuckLakeTable
       include TableProvider
 
@@ -407,6 +413,13 @@ module Querious
     # `CatalogProvider` wrapping `Arrow::DuckLake::Catalog` for transactional SQL
     # access, snapshot time-travel, column-ID schema evolution, and `ducklake_meta.*`
     # introspection tables.
+    #
+    # ```
+    # session = Querious::Session.new
+    # session.register_ducklake("lake", "file:///data/ducklake")
+    # batches = session.collect(session.sql("SELECT * FROM lake.ducklake_meta.ducklake_snapshot"))
+    # batches.each(&.release)
+    # ```
     class DuckLakeCatalog
       include CatalogProvider
 

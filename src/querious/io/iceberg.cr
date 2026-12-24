@@ -161,6 +161,13 @@ module Querious
     # Apache Iceberg v2 `TableProvider` wrapping `Arrow::Iceberg::IcebergTable`
     # with projection pushdown, partition & min/max stats pruning, position deletes,
     # schema evolution, time-travel, and limit pushdown.
+    #
+    # ```
+    # session = Querious::Session.new
+    # session.register_iceberg("events", "file:///warehouse/events")
+    # batches = session.collect(session.sql("SELECT COUNT(*) FROM events"))
+    # batches.each(&.release)
+    # ```
     class IcebergTable
       include TableProvider
 
@@ -432,6 +439,13 @@ module Querious
 
     # `CatalogProvider` wrapping `Arrow::Iceberg::RestClient` for federated SQL
     # queries against Apache Iceberg REST Catalog servers (and `IcebergRestServer`).
+    #
+    # ```
+    # catalog = Querious::Catalogs::IcebergRestCatalog.new("http://127.0.0.1:8181")
+    # session.register_catalog("iceberg", catalog)
+    # batches = session.collect(session.sql("SELECT * FROM iceberg.analytics.events LIMIT 10"))
+    # batches.each(&.release)
+    # ```
     class IcebergRestCatalog
       include CatalogProvider
 

@@ -4,19 +4,32 @@ require "querious-common"
 
 module Querious
   # A named collection of tables/streams (e.g., `public`, `analytics`).
+  #
+  # Implement this module to expose a dynamic or remote namespace of
+  # `TableProvider`s under a `CatalogProvider`.
+  #
+  # ```
+  # schema = Querious::MemorySchemaProvider.new
+  # session.register_schema("analytics", schema)
+  # ```
   module SchemaProvider
+    # Lists all table names available in this schema.
     abstract def table_names : Array(String)
+    # Looks up a `TableProvider` by `name`, or returns `nil` if absent.
     abstract def table?(name : String) : TableProvider?
 
+    # Dynamically registers `provider` under `name` (if supported).
     def register_table(name : String, provider : TableProvider) : Nil
       raise UnsupportedError.new("#{self.class} does not support dynamic table registration")
     end
 
+    # Removes and returns the `TableProvider` registered under `name` (if supported).
     def deregister_table(name : String) : TableProvider?
       raise UnsupportedError.new("#{self.class} does not support table deregistration")
     end
   end
 
+  # Thread-safe in-memory `SchemaProvider` backed by a hash table.
   class MemorySchemaProvider
     include SchemaProvider
 
@@ -41,15 +54,27 @@ module Querious
   end
 
   # A named collection of schemas (e.g., `querious`, `warehouse`).
+  #
+  # Register custom catalogs via `Session#register_catalog` to enable 3-part
+  # SQL references (`SELECT * FROM warehouse.analytics.events`).
+  #
+  # ```
+  # warehouse = Querious::MemoryCatalogProvider.new(default_schema: "analytics")
+  # session.register_catalog("warehouse", warehouse)
+  # ```
   module CatalogProvider
+    # Lists all schema names available in this catalog.
     abstract def schema_names : Array(String)
+    # Looks up a `SchemaProvider` by `name`, or returns `nil` if absent.
     abstract def schema?(name : String) : SchemaProvider?
 
+    # Dynamically registers a `SchemaProvider` under `name` (if supported).
     def register_schema(name : String, provider : SchemaProvider) : Nil
       raise UnsupportedError.new("#{self.class} does not support dynamic schema registration")
     end
   end
 
+  # Thread-safe in-memory `CatalogProvider` initialized with a single default schema.
   class MemoryCatalogProvider
     include CatalogProvider
 

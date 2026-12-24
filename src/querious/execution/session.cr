@@ -306,6 +306,26 @@ module Querious
 
   # Primary entry point for registering catalogs, schemas, tables, streams,
   # UDFs, optimizing queries, and executing SQL or DataFrame plans.
+  #
+  # ```
+  # require "querious-engine"
+  #
+  # pool = Arrow::MemoryPool.new
+  # session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+  #
+  # schema = Arrow::Schema.new([
+  #   Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+  #   Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
+  # ])
+  # batch = Arrow::RecordBatch.new(schema, [
+  #   Arrow::Utf8ViewArray.from_values(["east", "west", "east"], pool: pool),
+  #   Arrow::Float64Array.from_values([10.0, 25.0, 15.0], pool: pool),
+  # ] of Arrow::ColumnArray)
+  # session.register_batches("sales", schema, [batch])
+  #
+  # batches = session.collect(session.sql("SELECT region, SUM(amount) AS total FROM sales GROUP BY region"))
+  # batches.each(&.release)
+  # ```
   class Session
     getter runtime_env : RuntimeEnv
     getter optimizer : LogicalOptimizer
@@ -338,6 +358,8 @@ module Querious
     @external_formats : Hash(String, ExternalFormatHandler)
     @copy_writers : Hash(String, CopyWriterHandler)
 
+    # Creates a new `Session` with an isolated default catalog (`querious.public`),
+    # logical/physical optimizers, object-store registry, and SQL dialect.
     def initialize(
       @runtime_env : RuntimeEnv = RuntimeEnv.new,
       @optimizer : LogicalOptimizer = LogicalOptimizer.default,
@@ -397,22 +419,27 @@ module Querious
       end
     end
 
+    # Returns the `Arrow::MemoryPool` configured on `#runtime_env`.
     def memory_pool : Arrow::MemoryPool
       @runtime_env.memory_pool
     end
 
+    # Returns the active SQL parser dialect used by `#sql` and `#execute_sql_stream`.
     def dialect : SqlParser::SqlDialect
       @mutex.read { @dialect }
     end
 
+    # Updates the default SQL parser dialect for this session.
     def dialect=(value : SqlParser::SqlDialect) : SqlParser::SqlDialect
       @mutex.write { @dialect = value }
     end
 
+    # Returns the current `SessionConfig` snapshot.
     def config : SessionConfig
       @mutex.read { @config }
     end
 
+    # Clears both the exact SQL plan cache and the parameterized plan cache.
     def clear_sql_plan_cache : Nil
       @sql_plan_cache_mutex.write do
         @sql_plan_cache.clear
@@ -443,21 +470,26 @@ module Querious
       @mutex.read { @catalogs.keys }
     end
 
+    # Registers a `CatalogProvider` under `name` (queried as `name.schema.table`).
     def register_catalog(name : String, provider : CatalogProvider) : Nil
       @mutex.write { @catalogs[name] = provider }
       clear_sql_plan_cache
     end
 
+    # Looks up a registered `CatalogProvider` by `name`, or returns `nil`.
     def catalog?(name : String) : CatalogProvider?
       @mutex.read { @catalogs[name]? }
     end
 
+    # Registers a `SchemaProvider` inside `#default_catalog` under `name`.
     def register_schema(name : String, provider : SchemaProvider = MemorySchemaProvider.new) : SchemaProvider
       default_catalog.register_schema(name, provider)
       clear_sql_plan_cache
       provider
     end
 
+    # Registers a `TableProvider` under a 1-, 2-, or 3-part `name`
+    # (`table`, `schema.table`, or `catalog.schema.table`).
     def register_table(name : String, provider : TableProvider) : Nil
       ref = TableReference.parse(name)
       cat_name = ref.catalog || @default_catalog_name
@@ -468,6 +500,7 @@ module Querious
       clear_sql_plan_cache
     end
 
+    # Deregisters a table by `name`, optionally releasing memory if it is a `MemoryTable`.
     def deregister_table(name : String, release_memory : Bool = false) : TableProvider?
       ref = TableReference.parse(name)
       cat_name = ref.catalog || @default_catalog_name
@@ -498,6 +531,7 @@ module Querious
       (sch.table?(ref.table) || raise SchemaError.new("Table #{ref} not found")).as(TableProvider)
     end
 
+    # Registers an in-memory `MemoryTable` populated with `batches` under `name`.
     def register_batches(
       name : String,
       schema : Arrow::Schema,
@@ -508,6 +542,7 @@ module Querious
       tbl
     end
 
+    # Registers an unbounded streaming `ChannelTable` fed by `channel` under `name`.
     def register_stream(
       name : String,
       schema : Arrow::Schema,
@@ -518,10 +553,12 @@ module Querious
       tbl
     end
 
+    # Registers an `ObjectStore` implementation for URI `scheme` (e.g. `"s3"`, `"mem"`).
     def register_object_store(scheme : String, store : IOStore::ObjectStore) : Nil
       @object_stores.register(scheme, store)
     end
 
+    # Registers a CSV file at `uri` as a queryable table under `name`.
     def register_csv(
       name : String,
       uri : String,
@@ -534,6 +571,7 @@ module Querious
       tbl
     end
 
+    # Registers a QIPC binary file at `uri` as a queryable table under `name`.
     def register_ipc(name : String, uri : String) : IOFormat::IpcTable
       store, path = @object_stores.resolve(uri)
       tbl = IOFormat::IpcTable.new(store, path)
@@ -541,6 +579,7 @@ module Querious
       tbl
     end
 
+    # Registers an NDJSON / JSON Lines file at `uri` as a queryable table under `name`.
     def register_ndjson(name : String, uri : String, schema : Arrow::Schema? = nil) : NdjsonTable
       store, path = @object_stores.resolve(uri)
       tbl = NdjsonTable.new(store, path, schema)
@@ -548,22 +587,27 @@ module Querious
       tbl
     end
 
+    # Registers a handler for `CREATE EXTERNAL TABLE ... STORED AS <format>`.
     def register_external_format(format : String, &block : Session, String, String, Arrow::Schema?, Hash(String, String) -> TableProvider) : Nil
       @mutex.write { @external_formats[format.upcase] = block }
     end
 
+    # Looks up the external format handler for `format`, if registered.
     def external_format_handler?(format : String) : ExternalFormatHandler?
       @mutex.read { @external_formats[format.upcase]? }
     end
 
+    # Registers a writer handler for `COPY (<query>) TO '<uri>' (FORMAT <format>)`.
     def register_copy_writer(format : String, &block : Session, LogicalPlan, String, Hash(String, String) -> Int64) : Nil
       @mutex.write { @copy_writers[format.upcase] = block }
     end
 
+    # Looks up the `COPY` writer handler for `format`, if registered.
     def copy_writer?(format : String) : CopyWriterHandler?
       @mutex.read { @copy_writers[format.upcase]? }
     end
 
+    # Streams `plan` results to a CSV file at `uri` and returns the number of rows written.
     def write_csv(
       plan : LogicalPlan | LogicalPlanBuilder,
       uri : String,
@@ -639,11 +683,13 @@ module Querious
       rows
     end
 
+    # Registers a vectorized scalar `ScalarUDF` on this session.
     def register_udf(udf : ScalarUDF) : Nil
       @mutex.write { @udfs[udf.name.downcase] = udf }
       clear_sql_plan_cache
     end
 
+    # Registers a block-backed vectorized scalar UDF with return type `returns`.
     def register_udf(
       name : String,
       returns : Arrow::DataType,
@@ -664,6 +710,7 @@ module Querious
       @mutex.read { @udfs.keys.sort }
     end
 
+    # Registers a custom `AggregateUDF` (UDAF) on this session.
     def register_udaf(udaf : AggregateUDF) : Nil
       @mutex.write { @udafs[udaf.name.downcase] = udaf }
       clear_sql_plan_cache
@@ -687,6 +734,7 @@ module Querious
       @mutex.read { @udafs.keys.sort }
     end
 
+    # Registers a custom `WindowUDF` (UDWF) on this session.
     def register_udwf(udwf : WindowUDF) : Nil
       @mutex.write { @udwfs[udwf.name.downcase] = udwf }
       clear_sql_plan_cache
@@ -710,6 +758,7 @@ module Querious
       @mutex.read { @udwfs.keys.sort }
     end
 
+    # Registers a custom `TableFunction` (UDTF) invocable in SQL `FROM` clauses.
     def register_udtf(udtf : TableFunction) : Nil
       @mutex.write { @udtfs[udtf.name.downcase] = udtf }
       clear_sql_plan_cache
@@ -732,12 +781,14 @@ module Querious
       @mutex.read { @udtfs.keys.sort }
     end
 
+    # Starts a `LogicalPlanBuilder` scanning the registered table `name`.
     def table(name : String) : LogicalPlanBuilder
       ref = TableReference.parse(name)
       provider = resolve_table(ref)
       LogicalPlanBuilder.scan(ref.to_s, provider)
     end
 
+    # Returns a fluent lazy `DataFrame` scanning the registered table `name`.
     def dataframe(name : String) : DataFrame
       DataFrame.new(self, table(name))
     end
@@ -749,18 +800,22 @@ module Querious
       LogicalPlanBuilder.new(plan)
     end
 
+    # Parses and plans a SQL query string into a fluent `DataFrame`.
     def sql_df(query : String, dialect : SqlParser::SqlDialect = self.dialect) : DataFrame
       DataFrame.new(self, sql(query, dialect))
     end
 
+    # Runs the session's `LogicalOptimizer` rules over `plan`.
     def optimize(plan : LogicalPlan) : LogicalPlan
       @optimizer.optimize(plan)
     end
 
+    # Builds and optimizes a `LogicalPlanBuilder`.
     def optimize(builder : LogicalPlanBuilder) : LogicalPlan
       optimize(builder.build)
     end
 
+    # Optimizes `plan`, lowers it to a physical `ExecutionPlan`, and runs `PhysicalOptimizer`.
     def create_physical_plan(plan : LogicalPlan, target_partitions_override : Int32? = nil) : ExecutionPlan
       create_physical_plan_from_optimized(optimize(plan), target_partitions_override: target_partitions_override)
     end
@@ -872,6 +927,7 @@ module Querious
       end
     end
 
+    # Optimizes and executes `plan`, returning a pull-based `RecordBatchStream`.
     def execute_stream(
       plan : LogicalPlan,
       cancellation : CancellationToken = CancellationToken.new,
@@ -917,6 +973,8 @@ module Querious
       execute_stream(builder.build, cancellation)
     end
 
+    # Executes `plan` to completion and returns all resulting `Arrow::RecordBatch`es.
+    # Callers own the returned batches and must call `#release` on each batch.
     def collect(plan : LogicalPlan | LogicalPlanBuilder) : Array(Arrow::RecordBatch)
       execute_stream(plan).collect_batches
     end

@@ -5,10 +5,10 @@ Core streaming and analytical SQL query engine for Querious—the Crystal counte
 ## Features
 
 - **Logical & physical planning:** `SqlToRel` planner, `LogicalPlan` / `LogicalPlanBuilder`, fluent `DataFrame` API, rule-based `LogicalOptimizer`, and `PhysicalOptimizer` (`StreamingPlanValidator`, `CombinePartialFinalAggregate`, `EnforceDistribution`, `EnforceSorting`).
-- **Unified streaming & analytical runtime:** Every `ExecutionPlan` streams `StreamMessage = RecordBatch | Watermark | CheckpointBarrier | EndOfStream` with bounded-channel backpressure, cancellation tokens, and `Fiber::ExecutionContext` multi-core parallelism.
+- **Unified streaming & analytical runtime:** Every `ExecutionPlan` streams `StreamMessage = Arrow::RecordBatch | Watermark | CheckpointBarrier | EndOfStream` with bounded-channel backpressure, cancellation tokens, and `Fiber::ExecutionContext` multi-core parallelism.
 - **Stateful & analytical operators:** Two-phase `HashAggregateExec` (with `TUMBLE`/`HOP` event-time window eviction), `HashJoinExec`, streaming `SymmetricHashJoinExec`, `SortExec` & spilling `ExternalSortExec` (`DiskManager`), `WindowExec`, `UnnestExec`, `RepartitionExec`, and set operations.
 - **Incremental `EMIT CHANGES` & materialized views:** Retractable accumulators (`+I`/`-U`/`+U`/`-D`), `ChangelogHashAggStream`, `MaterializedView` Z-set state, and Chandy-Lamport checkpointing via `MemoryStateStore` / `FileStateStore`.
-- **Catalogs, UDFs, I/O & typed streams:** `CatalogProvider` → `SchemaProvider` → `TableProvider`, `information_schema`, vectorized `ScalarUDF`s, streaming CSV & lossless binary QIPC I/O, and compile-time typed row decoding via `Querious.define_schema`.
+- **Catalogs, formats, lakehouses & typed streams:** `CatalogProvider` → `SchemaProvider` → `TableProvider`, `information_schema`, vectorized `ScalarUDF` / `AggregateUDF` / `WindowUDF` / `TableFunction`, built-in Parquet, Vortex, Avro, ORC, CSV, NDJSON, Arrow IPC / QIPC, Delta Lake, Apache Iceberg v2 (and REST Catalog), and DuckLake providers, plus compile-time typed row decoding via `Querious.define_schema`.
 
 ## Installation
 
@@ -21,26 +21,29 @@ dependencies:
     branch: main
 ```
 
-**Native prerequisites:** `libssl-dev` (via `querious-object-store` HTTPS support).
+**Native prerequisites:**
+- `libssl-dev` (via `object-store` HTTPS support)
+- `libzstd-dev` and `pkg-config` (via `arrow-parquet`, `arrow-vortex`, `arrow-avro`, and `arrow-orc`)
+- Rust toolchain (`cargo` / `rustc`) for building `arrow-vortex`'s static `pco_shim` (`postinstall` runs `make -C native`)
 
 ## Quick Example
 
 ```crystal
 require "querious-engine"
 
-pool = Querious::Columnar::MemoryPool.new
+pool = Arrow::MemoryPool.new
 session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
 
 Querious.define_schema RegionSummary, region: String, revenue: Float64
 
-schema = Querious::Columnar::Schema.new([
-  Querious::Columnar::Field.new("region", Querious::Columnar::DataType.utf8_view, nullable: false),
-  Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
+schema = Arrow::Schema.new([
+  Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+  Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
 ])
-batch = Querious::Columnar::RecordBatch.new(schema, [
-  Querious::Columnar::Utf8ViewArray.from_values(["east", "west", "east"], pool: pool),
-  Querious::Columnar::Float64Array.from_values([10.0, 25.0, 15.0], pool: pool),
-] of Querious::Columnar::ColumnArray)
+batch = Arrow::RecordBatch.new(schema, [
+  Arrow::Utf8ViewArray.from_values(["east", "west", "east"], pool: pool),
+  Arrow::Float64Array.from_values([10.0, 25.0, 15.0], pool: pool),
+] of Arrow::ColumnArray)
 session.register_batches("sales", schema, [batch])
 
 plan = session.sql("SELECT region, SUM(amount) AS revenue FROM sales GROUP BY region ORDER BY revenue DESC")
@@ -56,3 +59,7 @@ crystal spec
 crystal spec -Dexecution_context
 crystal run --release -Dexecution_context bench/benchmark.cr
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

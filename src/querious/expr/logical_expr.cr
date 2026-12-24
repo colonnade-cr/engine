@@ -67,16 +67,31 @@ module Querious
     end
   end
 
-  # Base AST node for declarative logical expressions.
+  # Base AST node for declarative logical expressions used in projections,
+  # filter predicates, joins, aggregations, and optimizer rewrites.
+  #
+  # Expressions support a fluent DSL via `Querious.col`, `Querious.lit`,
+  # arithmetic (`+`, `-`, `*`, `/`), comparisons (`eq`, `neq`, `<`, `<=`, `>`, `>=`),
+  # boolean combinators (`and`, `or`, `not`), `cast`, and `alias`.
+  #
+  # ```
+  # expr = (Querious.col("price") * Querious.col("qty")).alias("subtotal")
+  # pred = (Querious.col("region").eq("east")).and(Querious.col("qty") >= 10)
+  # pred.referenced_columns # => Set{"region", "qty"}
+  # ```
   abstract class LogicalExpr
     include TreeNode(LogicalExpr)
 
+    # Resolves the output `Arrow::DataType` of this expression against `schema`.
     abstract def data_type(schema : Arrow::Schema) : Arrow::DataType
+    # Returns `true` if evaluating this expression against `schema` may produce `NULL`.
     abstract def nullable?(schema : Arrow::Schema) : Bool
+    # Returns the default output column name for this expression.
     abstract def output_name : String
     abstract def ==(other : LogicalExpr) : Bool
     abstract def to_s(io : IO) : Nil
 
+    # Yields the name of every column referenced anywhere inside this expression tree.
     def each_referenced_column(&block : String ->) : Nil
       case self
       when ColumnExpr
@@ -97,6 +112,7 @@ module Querious
       end
     end
 
+    # Returns the set of all column names referenced by this expression.
     def referenced_columns : Set(String)
       cols = Set(String).new
       each_referenced_column { |name| cols << name }
@@ -119,6 +135,7 @@ module Querious
       end
     end
 
+    # Combines `exprs` into a single left-associated `AND` expression, or `nil` if empty.
     def self.combine_conjuncts(exprs : Array(LogicalExpr)) : LogicalExpr?
       return nil if exprs.empty?
       acc = exprs[0]
@@ -211,6 +228,7 @@ module Querious
     end
   end
 
+  # Reference to an input column by `name` (with optional table/alias `qualifier`).
   class ColumnExpr < LogicalExpr
     getter name : String
     getter qualifier : String?
@@ -745,22 +763,32 @@ module Querious
   end
 
   # Convenient expression constructors (`include Querious::DSL`).
+  #
+  # ```
+  # include Querious::DSL
+  #
+  # predicate = (col("amount") > lit(100.0)).and(col("active").eq(true))
+  # ```
   module DSL
     extend self
 
+    # Creates a `ColumnExpr` referencing column `name` with optional table `qualifier`.
     def col(name : String | Symbol, qualifier : String? = nil) : ColumnExpr
       ColumnExpr.new(name.to_s, qualifier)
     end
 
+    # Creates a `LiteralExpr` wrapping a typed `ScalarValue`.
     def lit(value : ScalarValue::RawValue | ScalarValue) : LiteralExpr
       LiteralExpr.new(ScalarValue.from(value))
     end
   end
 
+  # Shorthand for `Querious::DSL.col`.
   def self.col(name : String | Symbol, qualifier : String? = nil) : ColumnExpr
     DSL.col(name, qualifier)
   end
 
+  # Shorthand for `Querious::DSL.lit`.
   def self.lit(value : ScalarValue::RawValue | ScalarValue) : LiteralExpr
     DSL.lit(value)
   end

@@ -5,14 +5,29 @@ require "./logical_expr"
 require "../catalog/table_provider"
 
 module Querious
-  # Declarative relational & streaming query plan tree.
+  # Declarative relational and streaming query plan tree.
+  #
+  # `LogicalPlan` trees are produced by `Session#sql`, `LogicalPlanBuilder`,
+  # or `DataFrame`, rewritten by `LogicalOptimizer`, and lowered into physical
+  # `ExecutionPlan` operators by `PhysicalPlanner`.
+  #
+  # ```
+  # session = Querious::Session.new
+  # plan = session.sql("SELECT 1 + 2 AS answer").build
+  # optimized = session.optimize(plan)
+  # puts optimized.explain
+  # ```
   abstract class LogicalPlan
     include TreeNode(LogicalPlan)
 
+    # Returns the output `Arrow::Schema` produced by this plan node.
     abstract def schema : Arrow::Schema
+    # Reports whether this plan yields a `Bounded` or `Unbounded` stream.
     abstract def boundedness : Boundedness
+    # Formats this plan node and its children to `io` with `indent` nesting.
     abstract def describe(io : IO, indent : Int32 = 0) : Nil
 
+    # Returns a human-readable multi-line explanation of this plan tree.
     def explain : String
       String.build { |io| describe(io, 0) }
     end
@@ -23,7 +38,10 @@ module Querious
     end
   end
 
+  # Concrete `LogicalPlan` operator nodes.
   module Plan
+    # Scans a `TableProvider` with optional column projection, pushed-down
+    # filter predicates, and row limit (`fetch`).
     class TableScan < LogicalPlan
       getter table_name : String
       getter provider : TableProvider
@@ -97,6 +115,7 @@ module Querious
       end
     end
 
+    # Filters rows from `#input` satisfying the boolean `#predicate`.
     class Filter < LogicalPlan
       getter input : LogicalPlan
       getter predicate : LogicalExpr
@@ -137,6 +156,7 @@ module Querious
       end
     end
 
+    # Evaluates `#exprs` over `#input` to produce a new output schema.
     class Projection < LogicalPlan
       getter input : LogicalPlan
       getter exprs : Array(LogicalExpr)
@@ -179,6 +199,7 @@ module Querious
       end
     end
 
+    # Skips `#skip` rows and emits at most `#fetch` rows from `#input`.
     class Limit < LogicalPlan
       getter input : LogicalPlan
       getter skip : Int64
@@ -217,6 +238,7 @@ module Querious
       end
     end
 
+    # Assigns event-time watermarks from `#column` with bounded out-of-orderness.
     class WatermarkAssign < LogicalPlan
       getter input : LogicalPlan
       getter column : String
@@ -255,6 +277,7 @@ module Querious
       end
     end
 
+    # Leaf relation emitting zero rows (or a single empty row when `produce_one_row?` is true).
     class EmptyRelation < LogicalPlan
       getter schema : Arrow::Schema
       getter? produce_one_row : Bool

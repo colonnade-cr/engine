@@ -73,6 +73,13 @@ module Querious
 
       # Parquet `TableProvider` with projection pushdown, limit pushdown,
       # row-group min/max statistics pruning, and Apache Parquet Split-Block Bloom Filter pruning.
+      #
+      # ```
+      # session = Querious::Session.new
+      # session.register_parquet("sales", "file:///data/sales.parquet")
+      # batches = session.collect(session.sql("SELECT region, SUM(amount) FROM sales GROUP BY region"))
+      # batches.each(&.release)
+      # ```
       class ParquetTable
         include TableProvider
 
@@ -320,6 +327,8 @@ module Querious
   end
 
   class Session
+    # Registers an Apache Parquet file at `uri` as a queryable SQL table with
+    # projection pushdown, row-group statistics pruning, and Split-Block Bloom Filter pruning.
     def register_parquet(name : String, uri : String) : IOFormat::Parquet::ParquetTable
       store, path = @object_stores.resolve(uri)
       tbl = IOFormat::Parquet::ParquetTable.new(store, path)
@@ -327,6 +336,8 @@ module Querious
       tbl
     end
 
+    # Streams the results of `plan` into an Apache Parquet file at `uri`,
+    # returning the total number of rows written.
     def write_parquet(
       plan : LogicalPlan | LogicalPlanBuilder,
       uri : String,

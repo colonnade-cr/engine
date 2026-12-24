@@ -154,6 +154,14 @@ module Querious
 
     # Delta Lake `TableProvider` with ACID time-travel (`version`), projection
     # pushdown, Delta JSON stats + Parquet row-group/Bloom pruning, and limit pushdown.
+    #
+    # ```
+    # session = Querious::Session.new
+    # session.register_delta("orders", "file:///lake/orders")
+    # session.register_delta("orders_v0", "file:///lake/orders", version: 0_i64)
+    # batches = session.collect(session.sql("SELECT COUNT(*) FROM orders"))
+    # batches.each(&.release)
+    # ```
     class DeltaTable
       include TableProvider
 
@@ -182,6 +190,8 @@ module Querious
         new(DeltaLog.new(store, table_path), version: version, pool: pool)
       end
 
+      # Opens an existing Delta Lake table at `table_path` on `store`, optionally
+      # pinned to `version` for time-travel reads.
       def self.open(
         store : IOStore::ObjectStore,
         table_path : String,
@@ -191,6 +201,7 @@ module Querious
         new(store, table_path, version: version, pool: pool)
       end
 
+      # Creates a new Delta Lake table at `table_path` with `schema` and optional initial `batches`.
       def self.create(
         store : IOStore::ObjectStore,
         table_path : String,
@@ -235,6 +246,7 @@ module Querious
         @snapshot
       end
 
+      # Returns a time-travel `DeltaTable` view pinned to `target_version`.
       def at_version(
         target_version : Int64,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -242,6 +254,7 @@ module Querious
         DeltaTable.new(@log, version: target_version, cache: @cache, pool: pool)
       end
 
+      # Commits `batches` as a new ACID append version and returns the new version number.
       def append(
         batches : Array(Arrow::RecordBatch),
         schema : Arrow::Schema? = nil,
