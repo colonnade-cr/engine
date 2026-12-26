@@ -88,6 +88,10 @@ module Querious
         # Maps alias (e.g. "o") -> Hash(original_col_name -> resolved_col_name_in_plan_schema)
         getter aliases = {} of String => Hash(String, String)
 
+        # Unqualified names that must resolve to a specific plan column, taking
+        # precedence over columns of the same name in the plan schema.
+        getter columns = {} of String => String
+
         def register(alias_name : String, schema : Arrow::Schema, name_map : Hash(String, String)? = nil) : Nil
           map = {} of String => String
           schema.fields.each do |f|
@@ -141,6 +145,9 @@ module Querious
           table_map.values
         end
       end
+
+      # Names of the columns that replace scalar subqueries in rewritten expressions.
+      private SCALAR_SUBQUERY_COLUMN = /\A__(corr_)?subq_val_/
 
       @@next_cte_id = Atomic(UInt64).new(1_u64)
 
@@ -937,17 +944,14 @@ module Querious
         acc
       end
 
-      private def plan_select_with_modifiers(query : Query) : LogicalPlan
-        sel = query.select
-        plan, scope, window_spec = if from_factor = sel.from
-                                     plan_table_factor(from_factor)
-                                   else
-                                     {
-                                       Plan::EmptyRelation.new(Arrow::Schema.new([] of Arrow::Field), produce_one_row: true).as(LogicalPlan),
-                                       RelationScope.new,
-                                       nil.as(WindowSpec?),
-                                     }
-                                   end
+      # Plans the `FROM` clause of `sel` including all of its joins.
+      private def plan_from(sel : Select) : {LogicalPlan, RelationScope, WindowSpec?}
+        from_factor = sel.from
+        unless from_factor
+          one_row = Plan::EmptyRelation.new(Arrow::Schema.new([] of Arrow::Field), produce_one_row: true)
+          return {one_row.as(LogicalPlan), RelationScope.new, nil.as(WindowSpec?)}
+        end
+        plan, scope, window_spec = plan_table_factor(from_factor)
 
         # Apply JOINs (including CROSS JOIN and CROSS JOIN UNNEST(...))
         sel.joins.each do |jc|
@@ -969,6 +973,12 @@ module Querious
             plan, scope = plan_join(plan, scope, right_plan, right_scope, jc)
           end
         end
+        {plan, scope, window_spec}
+      end
+
+      private def plan_select_with_modifiers(query : Query) : LogicalPlan
+        sel = query.select
+        plan, scope, window_spec = plan_from(sel)
 
         # Apply WHERE (including IN subquery, EXISTS subquery, and scalar subqueries)
         if where_expr = sel.selection
@@ -1025,8 +1035,20 @@ module Querious
                        effective_sel.projection.any? { |item| item.is_a?(ExprItem) && contains_aggregate?(item.expr) }
 
         pre_proj_plan = plan
+        order_by = query.order_by
+        visible_cols : Array(String)? = nil
         if is_aggregate
-          plan = plan_aggregate_select(plan, scope, effective_sel, window_spec, map_emit_mode(query.emit_mode))
+          emit_mode = map_emit_mode(query.emit_mode)
+          plan = plan_aggregate_select(pre_proj_plan, scope, effective_sel, window_spec, emit_mode)
+          unless effective_sel.distinct?
+            order_by, hidden_items = extract_hidden_sort_items(order_by, plan.schema)
+            unless hidden_items.empty?
+              visible_cols = plan.schema.column_names
+              items = effective_sel.projection + hidden_items
+              sort_sel = Select.new(items, effective_sel.from, effective_sel.joins, effective_sel.selection, effective_sel.group_by, effective_sel.having)
+              plan = plan_aggregate_select(pre_proj_plan, scope, sort_sel, window_spec, emit_mode)
+            end
+          end
         elsif effective_sel.projection.any? { |item| item.is_a?(ExprItem) && contains_window?(item.expr) }
           plan = plan_window_select(plan, scope, effective_sel)
         else
@@ -1035,10 +1057,62 @@ module Querious
         end
 
         if effective_sel.distinct?
+          order_by = resolve_distinct_order_by(order_by, plan, pre_proj_plan.schema, scope) unless is_aggregate
           plan = Plan::Distinct.new(plan)
         end
 
-        apply_order_and_limit(plan, query, effective_sel.distinct? ? nil : pre_proj_plan, scope, is_aggregate: is_aggregate || effective_sel.distinct?)
+        plan = apply_order_and_limit(plan, query, effective_sel.distinct? ? nil : pre_proj_plan, scope, is_aggregate: is_aggregate || effective_sel.distinct?, order_by: order_by)
+        if visible = visible_cols
+          plan = Plan::Projection.new(plan, visible.map { |c| ColumnExpr.new(c).as(LogicalExpr) })
+        end
+        plan
+      end
+
+      # Returns `true` when `expr` can be sorted on using only the query's output columns.
+      private def sortable_by_output?(expr : SqlExpr, schema : Arrow::Schema) : Bool
+        return true if resolve_ordinal_column(expr, schema)
+        return false if contains_aggregate?(expr) || contains_window?(expr)
+        plan_expr(expr, schema, RelationScope.new)
+        true
+      rescue SchemaError
+        false
+      end
+
+      # Moves `ORDER BY` expressions of an aggregate query that its output columns
+      # cannot answer (`ORDER BY t.key`, `ORDER BY COUNT(*)`, or a group key that
+      # was not selected) into extra SELECT items to sort by and then discard.
+      private def extract_hidden_sort_items(
+        order_by : Array(OrderByItem),
+        schema : Arrow::Schema,
+      ) : {Array(OrderByItem), Array(SelectItem)}
+        hidden = [] of SelectItem
+        resolved = order_by.map do |ob|
+          next ob if sortable_by_output?(ob.expr, schema)
+          name = "__sort_#{@subq_counter += 1}"
+          hidden << ExprItem.new(ob.expr, name)
+          OrderByItem.new(SqlIdent.new([name], [true]), ob.asc?, ob.nulls_first?)
+        end
+        {resolved, hidden}
+      end
+
+      # Points `ORDER BY` expressions of a `SELECT DISTINCT` at the output column
+      # computing the same value, so `SELECT DISTINCT t.a ... ORDER BY t.a` works.
+      private def resolve_distinct_order_by(
+        order_by : Array(OrderByItem),
+        plan : LogicalPlan,
+        input_schema : Arrow::Schema,
+        scope : RelationScope,
+      ) : Array(OrderByItem)
+        return order_by unless plan.is_a?(Plan::Projection)
+        order_by.map do |ob|
+          next ob if sortable_by_output?(ob.expr, plan.schema)
+          wanted = plan_expr(ob.expr, input_schema, scope).to_s
+          idx = plan.exprs.index { |e| (e.is_a?(AliasExpr) ? e.expr : e).to_s == wanted }
+          unless idx
+            raise SchemaError.new("ORDER BY expressions must appear in the select list of SELECT DISTINCT, got #{wanted}")
+          end
+          OrderByItem.new(SqlIdent.new([plan.schema[idx].name], [true]), ob.asc?, ob.nulls_first?)
+        end
       end
 
       private def apply_order_and_limit(
@@ -1047,10 +1121,11 @@ module Querious
         pre_proj_plan : LogicalPlan?,
         scope : RelationScope,
         is_aggregate : Bool,
+        order_by : Array(OrderByItem) = query.order_by,
       ) : LogicalPlan
         # Apply ORDER BY (resolving against output schema first, including 1-based positional ordinals;
         # for non-aggregate projections, also allow sorting by columns from the pre-projection FROM scope).
-        unless query.order_by.empty?
+        unless order_by.empty?
           empty_scope = RelationScope.new
           if !is_aggregate && plan.is_a?(Plan::Projection) && pre_proj_plan
             proj_input = plan.input
@@ -1058,7 +1133,7 @@ module Querious
             extra_names = Set(String).new
             plan.schema.fields.each { |f| extra_names.add(f.name) }
 
-            sort_exprs = query.order_by.map do |ob|
+            sort_exprs = order_by.map do |ob|
               if ord_col = resolve_ordinal_column(ob.expr, plan.schema)
                 SortExpr.new(ord_col, asc: ob.asc?, nulls_first: ob.nulls_first?)
               else
@@ -1091,7 +1166,7 @@ module Querious
               plan = Plan::Projection.new(sorted, trim_exprs)
             end
           else
-            sort_exprs = query.order_by.map do |ob|
+            sort_exprs = order_by.map do |ob|
               e = resolve_ordinal_column(ob.expr, plan.schema) || plan_expr(ob.expr, plan.schema, empty_scope)
               SortExpr.new(e, asc: ob.asc?, nulls_first: ob.nulls_first?)
             end
@@ -1142,10 +1217,12 @@ module Querious
         scope : RelationScope,
         where_expr : SqlExpr,
       ) : LogicalPlan
-        conjuncts = split_sql_and(where_expr)
-        regular = [] of LogicalExpr
+        # Plain predicates go first so subqueries only see the rows that survive them.
+        subquery_conjuncts, plain = split_sql_and(where_expr).partition { |conj| contains_subquery?(conj) }
+        plan = filter_by(plan, plain.map { |conj| plan_expr(conj, plan.schema, scope) })
 
-        conjuncts.each do |conj|
+        scalar_preds = [] of LogicalExpr
+        subquery_conjuncts.each do |conj|
           if conj.is_a?(SqlInSubquery)
             plan = apply_in_subquery(plan, scope, conj)
           elsif conj.is_a?(SqlExists)
@@ -1154,20 +1231,158 @@ module Querious
             ex = conj.expr.as(SqlExists)
             plan = apply_exists_subquery(plan, scope, ex.subquery, !ex.negated?)
           else
-            eff_conj = if contains_scalar_subquery?(conj)
-                         rewritten, plan = rewrite_scalar_subqueries(conj, plan, scope)
-                         rewritten
-                       else
-                         conj
-                       end
-            regular << plan_expr(eff_conj, plan.schema, scope)
+            if contains_scalar_subquery?(conj)
+              conj, plan = rewrite_scalar_subqueries(conj, plan, scope)
+            end
+            scalar_preds << plan_expr(conj, plan.schema, scope)
           end
         end
+        filter_by(plan, scalar_preds)
+      end
 
-        if combined = LogicalExpr.combine_conjuncts(regular)
-          plan = Plan::Filter.new(plan, combined)
+      private def filter_by(plan : LogicalPlan, predicates : Array(LogicalExpr)) : LogicalPlan
+        combined = LogicalExpr.combine_conjuncts(predicates)
+        combined ? Plan::Filter.new(plan, combined) : plan
+      end
+
+      private def contains_subquery?(expr : SqlExpr) : Bool
+        case expr
+        when SqlInSubquery, SqlExists then true
+        when SqlUnary                 then contains_subquery?(expr.expr)
+        else                               contains_scalar_subquery?(expr)
         end
-        plan
+      end
+
+      # The planned inner side of a correlated subquery. Predicates on inner
+      # columns only are already part of `plan`.
+      private record CorrelatedInput,
+        plan : LogicalPlan,
+        scope : RelationScope,
+        # Equality predicates as `{outer column, inner column}`.
+        pairs : Array({String, String}),
+        # Every other predicate that mentions an outer column.
+        residual : Array(SqlExpr)
+
+      # Plans the `FROM` and `WHERE` of a subquery that references columns of
+      # `outer`, or returns `nil` if it is uncorrelated or not a plain `SELECT`.
+      private def plan_correlated_input(
+        subquery : Query,
+        outer : LogicalPlan,
+        outer_scope : RelationScope,
+      ) : CorrelatedInput?
+        return nil unless subquery.set_ops.empty? && subquery.ctes.empty? && subquery.limit.nil? && subquery.offset.nil?
+        sel = subquery.select
+        where = sel.selection
+        return nil unless sel.from && where && sel.group_by.empty? && sel.having.nil?
+
+        from_plan, inner_scope, inner_win = plan_from(sel)
+        return nil if inner_win
+        inner_schema = from_plan.schema
+
+        # A column belongs to the outer query only if the inner scope lacks it.
+        outer_column = ->(ident : SqlIdent) do
+          inner = resolve_ident_in_side(ident, inner_schema, inner_scope)
+          inner ? nil : resolve_ident_in_side(ident, outer.schema, outer_scope)
+        end
+
+        pairs = [] of {String, String}
+        residual = [] of SqlExpr
+        inner_only : SqlExpr? = nil
+        split_sql_and(where).each do |piece|
+          idents = [] of SqlIdent
+          collect_idents(piece, idents)
+          if idents.none? { |ident| outer_column.call(ident) }
+            inner_only = (prev = inner_only) ? SqlBinary.new(prev, SqlParser::BinaryOp::And, piece) : piece
+          elsif pair = correlated_equality(piece, inner_schema, inner_scope, outer_column)
+            pairs << pair
+          else
+            residual << piece
+          end
+        end
+        return nil if pairs.empty? && residual.empty?
+
+        inner_plan = inner_only ? apply_where_with_subqueries(from_plan, inner_scope, inner_only) : from_plan
+        CorrelatedInput.new(inner_plan, inner_scope, pairs, residual)
+      end
+
+      private def correlated_equality(
+        expr : SqlExpr,
+        inner_schema : Arrow::Schema,
+        inner_scope : RelationScope,
+        outer_column : SqlIdent -> String?,
+      ) : {String, String}?
+        return nil unless expr.is_a?(SqlBinary) && expr.op.eq?
+        a = expr.left
+        b = expr.right
+        return nil unless a.is_a?(SqlIdent) && b.is_a?(SqlIdent)
+        a, b = b, a unless outer_column.call(a)
+        outer_col = outer_column.call(a)
+        inner_col = resolve_ident_in_side(b, inner_schema, inner_scope)
+        outer_col && inner_col ? {outer_col, inner_col} : nil
+      end
+
+      # Collects the column references of `expr`, not descending into nested subqueries.
+      private def collect_idents(expr : SqlExpr, into : Array(SqlIdent)) : Nil
+        case expr
+        when SqlIdent                                then into << expr
+        when SqlBinary, SqlExtendedBinary            then collect_idents(expr.left, into); collect_idents(expr.right, into)
+        when SqlUnary, SqlCast, SqlIsNull, SqlIsBool then collect_idents(expr.expr, into)
+        when SqlInSubquery                           then collect_idents(expr.expr, into)
+        when SqlArrayLiteral                         then expr.elements.each { |e| collect_idents(e, into) }
+        when SqlSubscript                            then collect_idents(expr.expr, into); collect_idents(expr.index, into)
+        when SqlLike                                 then collect_idents(expr.expr, into); collect_idents(expr.pattern, into)
+        when SqlBetween                              then {expr.expr, expr.low, expr.high}.each { |e| collect_idents(e, into) }
+        when SqlInList
+          collect_idents(expr.expr, into)
+          expr.list.each { |e| collect_idents(e, into) }
+        when SqlCase
+          expr.branches.each do |c, v|
+            collect_idents(c, into)
+            collect_idents(v, into)
+          end
+          expr.else_expr.try { |e| collect_idents(e, into) }
+        when SqlFunction
+          expr.args.each { |a| collect_idents(a, into) }
+          expr.filter.try { |f| collect_idents(f, into) }
+        end
+      end
+
+      # Joins `outer` to a correlated subquery on `keys` (a semi or anti join),
+      # returning the columns of `outer` unchanged.
+      private def join_correlated(
+        outer : LogicalPlan,
+        outer_scope : RelationScope,
+        input : CorrelatedInput,
+        keys : Array({String, String}),
+        join_type : JoinType,
+      ) : LogicalPlan
+        inner = input.plan
+        filter : LogicalExpr? = nil
+        unless input.residual.empty?
+          # Rename inner columns so the filter can tell them apart from outer ones.
+          id = @subq_counter += 1
+          renamed = {} of String => String
+          exprs = inner.schema.fields.map_with_index do |f, i|
+            renamed[f.name] = "__corr_#{id}_#{i}"
+            ColumnExpr.new(f.name).alias(renamed[f.name]).as(LogicalExpr)
+          end
+          inner = Plan::Projection.new(inner, exprs)
+          keys = keys.map { |outer_col, inner_col| {outer_col, renamed[inner_col]} }
+
+          scope = RelationScope.new
+          scope.aliases.merge!(outer_scope.aliases)
+          input.scope.aliases.each do |name, cols|
+            scope.aliases[name] = cols.transform_values { |col| renamed[col]? || col }
+          end
+          scope.columns.merge!(renamed)
+          both = Arrow::Schema.new(outer.schema.fields + inner.schema.fields)
+          filter = LogicalExpr.combine_conjuncts(input.residual.map { |e| plan_expr(e, both, scope) })
+        end
+
+        left, right, join_keys, _ = coerce_join_keys(outer, inner, keys)
+        joined = Plan::Join.new(left, right, join_keys, join_type, filter: filter)
+        return joined if left.same?(outer)
+        Plan::Projection.new(joined, outer.schema.fields.map { |f| ColumnExpr.new(f.name).as(LogicalExpr) })
       end
 
       private def apply_in_subquery(
@@ -1250,41 +1465,16 @@ module Querious
         outer_scope : RelationScope,
         in_sub : SqlInSubquery,
       ) : LogicalPlan?
-        subq = in_sub.subquery
-        return nil unless subq.set_ops.empty? && subq.ctes.empty? && subq.limit.nil? && subq.offset.nil?
-        sub_sel = subq.select
-        sub_from = sub_sel.from
-        sub_where = sub_sel.selection
-        return nil unless sub_from && sub_where && sub_sel.joins.empty? && sub_sel.group_by.empty?
-        return nil unless sub_sel.projection.size == 1 && sub_sel.projection[0].is_a?(ExprItem)
-
-        inner_plan, inner_scope, inner_win = plan_table_factor(sub_from)
-        return nil if inner_win
-
-        corr_pairs = [] of {String, String}
-        inner_only = [] of SqlExpr
-        split_sql_and(sub_where).each do |piece|
-          if pair = try_extract_equi_pair(piece, outer.schema, outer_scope, inner_plan.schema, inner_scope)
-            corr_pairs << pair
-          elsif references_outer_only?(piece, outer.schema, outer_scope, inner_plan.schema, inner_scope)
-            return nil
-          else
-            inner_only << piece
-          end
-        end
-        return nil if corr_pairs.empty?
-
-        unless inner_only.empty?
-          inner_preds = inner_only.map { |e| plan_expr(e, inner_plan.schema, inner_scope) }
-          if combined = LogicalExpr.combine_conjuncts(inner_preds)
-            inner_plan = Plan::Filter.new(inner_plan, combined)
-          end
-        end
+        sub_sel = in_sub.subquery.select
+        return nil unless sub_sel.projection.size == 1 && (sub_val_item = sub_sel.projection[0]).is_a?(ExprItem)
+        return nil if contains_aggregate?(sub_val_item.expr)
+        input = plan_correlated_input(in_sub.subquery, outer, outer_scope)
+        return nil unless input
+        inner_plan = input.plan
 
         orig_cols = outer.schema.column_names
         lhs_expr = plan_expr(in_sub.expr, outer.schema, outer_scope)
-        sub_val_item = sub_sel.projection[0].as(ExprItem)
-        rhs_expr = plan_expr(sub_val_item.expr, inner_plan.schema, inner_scope)
+        rhs_expr = plan_expr(sub_val_item.expr, inner_plan.schema, input.scope)
 
         lhs_dt = lhs_expr.data_type(outer.schema)
         rhs_dt = rhs_expr.data_type(inner_plan.schema)
@@ -1310,9 +1500,9 @@ module Querious
         inner_proj << casted_rhs.alias(rhs_val_col)
         work_inner = Plan::Projection.new(inner_plan, inner_proj)
 
-        all_keys = corr_pairs + [{lhs_key_col, rhs_val_col}]
+        all_keys = input.pairs + [{lhs_key_col, rhs_val_col}]
         jtype = in_sub.negated? ? JoinType::LeftAnti : JoinType::LeftSemi
-        result : LogicalPlan = Plan::Join.new(work_outer, work_inner, all_keys, jtype)
+        result = join_correlated(work_outer, outer_scope, input.copy_with(plan: work_inner), all_keys, jtype)
         if added_temp_lhs || result.schema.column_names != orig_cols
           trim = orig_cols.map { |c| ColumnExpr.new(c).as(LogicalExpr) }
           result = Plan::Projection.new(result, trim)
@@ -1326,38 +1516,10 @@ module Querious
         subquery : Query,
         negated : Bool,
       ) : LogicalPlan
-        # Try correlated EXISTS decorrelation when subquery is a simple SELECT with WHERE referencing outer scope
-        if subquery.set_ops.empty? && subquery.ctes.empty? && subquery.limit.nil? && subquery.offset.nil?
-          sub_sel = subquery.select
-          if (sub_from = sub_sel.from) && (sub_where = sub_sel.selection)
-            inner_plan, inner_scope, inner_win = plan_table_factor(sub_from)
-            if inner_win.nil? && sub_sel.joins.empty? && sub_sel.group_by.empty?
-              corr_pairs = [] of {String, String}
-              inner_only = [] of SqlExpr
-              can_decorrelate = true
-
-              split_sql_and(sub_where).each do |piece|
-                if pair = try_extract_equi_pair(piece, outer.schema, outer_scope, inner_plan.schema, inner_scope)
-                  corr_pairs << pair
-                elsif references_outer_only?(piece, outer.schema, outer_scope, inner_plan.schema, inner_scope)
-                  can_decorrelate = false
-                else
-                  inner_only << piece
-                end
-              end
-
-              if can_decorrelate && !corr_pairs.empty?
-                unless inner_only.empty?
-                  inner_preds = inner_only.map { |e| plan_expr(e, inner_plan.schema, inner_scope) }
-                  if combined = LogicalExpr.combine_conjuncts(inner_preds)
-                    inner_plan = Plan::Filter.new(inner_plan, combined)
-                  end
-                end
-                jtype = negated ? JoinType::LeftAnti : JoinType::LeftSemi
-                return Plan::Join.new(outer, inner_plan, corr_pairs, jtype)
-              end
-            end
-          end
+        # An ungrouped aggregate always returns a row, so it is not a plain existence check.
+        aggregates = subquery.select.projection.any? { |item| item.is_a?(ExprItem) && contains_aggregate?(item.expr) }
+        if !aggregates && (input = plan_correlated_input(subquery, outer, outer_scope))
+          return join_correlated(outer, outer_scope, input, input.pairs, negated ? JoinType::LeftAnti : JoinType::LeftSemi)
         end
 
         # Uncorrelated EXISTS: check if subquery produces >= 1 row
@@ -1378,27 +1540,6 @@ module Querious
         filtered = Plan::Filter.new(crossed, cond)
         trim = orig_cols.map { |c| ColumnExpr.new(c).as(LogicalExpr) }
         Plan::Projection.new(filtered, trim)
-      end
-
-      private def references_outer_only?(
-        expr : SqlExpr,
-        outer_schema : Arrow::Schema,
-        outer_scope : RelationScope,
-        inner_schema : Arrow::Schema,
-        inner_scope : RelationScope,
-      ) : Bool
-        case expr
-        when SqlIdent
-          resolve_ident_in_side(expr, inner_schema, inner_scope).nil? &&
-            !resolve_ident_in_side(expr, outer_schema, outer_scope).nil?
-        when SqlBinary
-          references_outer_only?(expr.left, outer_schema, outer_scope, inner_schema, inner_scope) ||
-            references_outer_only?(expr.right, outer_schema, outer_scope, inner_schema, inner_scope)
-        when SqlUnary  then references_outer_only?(expr.expr, outer_schema, outer_scope, inner_schema, inner_scope)
-        when SqlCast   then references_outer_only?(expr.expr, outer_schema, outer_scope, inner_schema, inner_scope)
-        when SqlIsNull then references_outer_only?(expr.expr, outer_schema, outer_scope, inner_schema, inner_scope)
-        else                false
-        end
       end
 
       private def contains_scalar_subquery?(expr : SqlExpr) : Bool
@@ -1525,35 +1666,16 @@ module Querious
         outer : LogicalPlan,
         outer_scope : RelationScope,
       ) : {SqlExpr, LogicalPlan}?
-        return nil unless subq.set_ops.empty? && subq.ctes.empty? && subq.limit.nil? && subq.offset.nil?
         sub_sel = subq.select
-        sub_from = sub_sel.from
-        sub_where = sub_sel.selection
-        return nil unless sub_from && sub_where && sub_sel.joins.empty? && sub_sel.group_by.empty?
         return nil unless sub_sel.projection.size == 1 && sub_sel.projection[0].is_a?(ExprItem)
-
-        inner_plan, inner_scope, inner_win = plan_table_factor(sub_from)
-        return nil if inner_win
-
-        corr_pairs = [] of {String, String}
-        inner_only = [] of SqlExpr
-        split_sql_and(sub_where).each do |piece|
-          if pair = try_extract_equi_pair(piece, outer.schema, outer_scope, inner_plan.schema, inner_scope)
-            corr_pairs << pair
-          elsif references_outer_only?(piece, outer.schema, outer_scope, inner_plan.schema, inner_scope)
-            return nil
-          else
-            inner_only << piece
-          end
+        input = plan_correlated_input(subq, outer, outer_scope)
+        return nil unless input
+        unless input.residual.empty?
+          raise UnsupportedError.new("Correlated scalar subqueries only support equality predicates on outer columns")
         end
-        return nil if corr_pairs.empty?
-
-        unless inner_only.empty?
-          inner_preds = inner_only.map { |e| plan_expr(e, inner_plan.schema, inner_scope) }
-          if combined = LogicalExpr.combine_conjuncts(inner_preds)
-            inner_plan = Plan::Filter.new(inner_plan, combined)
-          end
-        end
+        inner_plan = input.plan
+        inner_scope = input.scope
+        corr_pairs = input.pairs
 
         id = @subq_counter += 1
         val_col = "__corr_subq_val_#{id}"
@@ -1593,7 +1715,8 @@ module Querious
           rhs_plan = Plan::Projection.new(inner_plan, rhs_proj)
         end
 
-        joined = Plan::Join.new(outer, rhs_plan, join_keys, JoinType::Left)
+        work_outer, work_rhs, join_keys, _ = coerce_join_keys(outer, rhs_plan, join_keys)
+        joined = Plan::Join.new(work_outer, work_rhs, join_keys, JoinType::Left)
         keep = outer.schema.fields.map { |f| ColumnExpr.new(f.name).as(LogicalExpr) }
         if is_count_only
           # SQL COUNT in correlated scalar subquery returns 0 when no inner rows match
@@ -2132,8 +2255,9 @@ module Querious
         agg_plan : LogicalPlan = Plan::Aggregate.new(input, group_exprs, agg_exprs, window_spec, emit_mode)
 
         if hav = sel.having
-          hav_expr = plan_post_agg_expr(hav, in_schema, agg_plan.schema, scope, group_names, agg_by_key, select_aliases)
-          agg_plan = Plan::Filter.new(agg_plan, hav_expr)
+          agg_plan = apply_having(agg_plan, scope, hav) do |expr, schema|
+            plan_post_agg_expr(expr, in_schema, schema, scope, group_names, agg_by_key, select_aliases)
+          end
         end
 
         # Support window functions evaluated over aggregated groups (SQL order: GROUP BY -> HAVING -> WINDOW -> SELECT)
@@ -2163,6 +2287,22 @@ module Querious
         end
 
         Plan::Projection.new(agg_plan, proj_exprs)
+      end
+
+      # Filters `agg_plan` by the `HAVING` predicate, first joining in the value of
+      # any scalar subquery it contains. The block plans the rewritten predicate.
+      private def apply_having(
+        agg_plan : LogicalPlan,
+        scope : RelationScope,
+        having : SqlExpr,
+        & : SqlExpr, Arrow::Schema -> LogicalExpr
+      ) : LogicalPlan
+        unless contains_scalar_subquery?(having)
+          return Plan::Filter.new(agg_plan, yield(having, agg_plan.schema))
+        end
+        rewritten, joined = rewrite_scalar_subqueries(having, agg_plan, scope)
+        filtered = Plan::Filter.new(joined, yield(rewritten, joined.schema))
+        Plan::Projection.new(filtered, agg_plan.schema.fields.map { |f| ColumnExpr.new(f.name).as(LogicalExpr) })
       end
 
       private def expand_grouping_sets(group_by : Array(SqlExpr)) : Array(Array(SqlExpr))
@@ -2282,8 +2422,9 @@ module Querious
           agg_plan : LogicalPlan = Plan::Aggregate.new(input, group_exprs, agg_exprs, window_spec, emit_mode)
 
           if hav = sel.having
-            hav_expr = plan_post_agg_expr(hav, in_schema, agg_plan.schema, scope, group_names, agg_by_key, nil, active_keys, all_group_types)
-            agg_plan = Plan::Filter.new(agg_plan, hav_expr)
+            agg_plan = apply_having(agg_plan, scope, hav) do |expr, schema|
+              plan_post_agg_expr(expr, in_schema, schema, scope, group_names, agg_by_key, nil, active_keys, all_group_types)
+            end
           end
 
           proj_exprs = [] of LogicalExpr
@@ -2539,6 +2680,9 @@ module Querious
           if expr.parts.size == 1 && (expr.parts[0] == "window_start" || expr.parts[0] == "window_end")
             return ColumnExpr.new(expr.parts[0])
           end
+          if expr.parts.size == 1 && expr.parts[0].starts_with?(SCALAR_SUBQUERY_COLUMN) && agg_schema.index_of?(expr.parts[0])
+            return ColumnExpr.new(expr.parts[0])
+          end
           if expr.parts.size == 1 && (aliases = select_aliases)
             ident_name = expr.parts[0]
             if !in_schema.index_of?(ident_name) && (aliased_sql = aliases[ident_name]?)
@@ -2748,7 +2892,9 @@ module Querious
         scope : RelationScope,
       ) : LogicalExpr
         if ident.parts.size == 1
-          col = lookup_schema_column(schema, ident.parts[0], ident.quoted_at?(0))
+          name = ident.parts[0]
+          pinned = scope.columns[name]? || scope.columns[norm_name(name, ident.quoted_at?(0))]?
+          col = pinned || lookup_schema_column(schema, name, ident.quoted_at?(0))
           unless col
             schema.index_of(ident.parts[0]) # raise canonical SchemaError
           end

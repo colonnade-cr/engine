@@ -1,6 +1,7 @@
 require "../expr/logical_plan"
 require "../physical_expr/physical_expr"
 require "./execution_plan"
+require "./row_sorter"
 require "querious-common"
 
 module Querious
@@ -204,6 +205,11 @@ module Querious
         @exprs
       end
 
+      # Returns the domain of the same column of the input.
+      def column_domain(index : Int32) : ColumnDomain?
+        @input.column_domain(index)
+      end
+
       # Estimates the output row count, clamped to `fetch` when Top-K is enabled.
       def estimated_row_count : Int64?
         in_est = @input.estimated_row_count
@@ -377,18 +383,7 @@ module Querious
             rc = dense.row_count
             key_cols = evaluate_keys(dense)
             begin
-              sel = if rc <= k && @exprs.size == 1 && rc >= RADIX_SORT_THRESHOLD &&
-                       (rsel = try_radix_sort_single_key(key_cols[0], rc, @exprs[0]))
-                      rsel
-                    else
-                      indices = if rc > k
-                                  select_top_k_indices(key_cols, rc, k)
-                                else
-                                  Array(UInt32).new(rc) { |i| i.to_u32 }
-                                end
-                      indices.sort! { |a, b| compare_rows(key_cols, a.to_i32, b.to_i32) }
-                      Arrow::SelectionVector.from_indices(indices, pool: @pool)
-                    end
+              sel = sorted_rows(key_cols, rc, Math.min(rc, k))
               begin
                 sorted_cols = dense.columns.map { |c| Arrow::Kernels.take(c, sel, @pool) }
                 Arrow::RecordBatch.new(dense.schema, sorted_cols, sel.length, nil)
@@ -958,16 +953,7 @@ module Querious
                 key_cols = evaluate_keys(dense)
                 begin
                   rc = dense.row_count
-                  sel = if @exprs.size == 1 && rc >= RADIX_SORT_THRESHOLD &&
-                           (rsel = try_radix_sort_single_key(key_cols[0], rc, @exprs[0]))
-                          rsel
-                        else
-                          indices = Array(UInt32).new(rc) { |i| i.to_u32 }
-                          indices.sort! do |a, b|
-                            compare_rows(key_cols, a.to_i32, b.to_i32)
-                          end
-                          Arrow::SelectionVector.from_indices(indices, pool: @pool)
-                        end
+                  sel = sorted_rows(key_cols, rc)
                   begin
                     sorted_cols = dense.columns.map { |c| Arrow::Kernels.take(c, sel, @pool) }
                     @ready << Arrow::RecordBatch.new(dense.schema, sorted_cols, rc, nil)
@@ -1457,75 +1443,34 @@ module Querious
           src_i
         end
 
+        # Compares two rows, of which the first one sorts first if they are equal.
         private def compare_rows(key_cols : Array(Arrow::ColumnArray), a : Int32, b : Int32) : Int32
-          @exprs.each_with_index do |se, k|
-            col = key_cols[k]
-            an = col.null?(a)
-            bn = col.null?(b)
-            if an || bn
-              next if an && bn
-              return an ? (se.nulls_first? ? -1 : 1) : (se.nulls_first? ? 1 : -1)
-            end
-
-            cmp = compare_non_null(col, a, b)
-            next if cmp == 0
-            return se.asc? ? cmp : -cmp
-          end
-          a <=> b
+          result = RowSorter.compare(key_cols, @exprs, a, b)
+          result == 0 ? a <=> b : result
         end
 
-        @[AlwaysInline]
-        private def compare_non_null(col : Arrow::ColumnArray, a : Int32, b : Int32) : Int32
-          case col
-          when Arrow::Int64Array   then col.raw_value(a) <=> col.raw_value(b)
-          when Arrow::Int32Array   then col.raw_value(a) <=> col.raw_value(b)
-          when Arrow::Int16Array   then col.raw_value(a) <=> col.raw_value(b)
-          when Arrow::Int8Array    then col.raw_value(a) <=> col.raw_value(b)
-          when Arrow::UInt64Array  then col.raw_value(a) <=> col.raw_value(b)
-          when Arrow::UInt32Array  then col.raw_value(a) <=> col.raw_value(b)
-          when Arrow::UInt16Array  then col.raw_value(a) <=> col.raw_value(b)
-          when Arrow::UInt8Array   then col.raw_value(a) <=> col.raw_value(b)
-          when Arrow::Float64Array then compare_float(col.raw_value(a), col.raw_value(b))
-          when Arrow::Float32Array then compare_float(col.raw_value(a), col.raw_value(b))
-          when Arrow::BooleanArray then (col.raw_value(a) ? 1 : 0) <=> (col.raw_value(b) ? 1 : 0)
-          when Arrow::Utf8ViewArray
-            ba = col.raw_bytes(a)
-            bb = col.raw_bytes(b)
-            min_len = Math.min(ba.size, bb.size)
-            if min_len > 0
-              c = Arrow::AlignedLibC.memcmp(ba.to_unsafe.as(Void*), bb.to_unsafe.as(Void*), min_len.to_u64)
-              return c if c != 0
-            end
-            ba.size <=> bb.size
-          when Arrow::BinaryViewArray
-            ba = col.raw_bytes(a)
-            bb = col.raw_bytes(b)
-            min_len = Math.min(ba.size, bb.size)
-            if min_len > 0
-              c = Arrow::AlignedLibC.memcmp(ba.to_unsafe.as(Void*), bb.to_unsafe.as(Void*), min_len.to_u64)
-              return c if c != 0
-            end
-            ba.size <=> bb.size
-          when Arrow::Decimal128Array
-            col.raw_value(a) <=> col.raw_value(b)
-          when Arrow::IntervalArray
-            col[a].not_nil! <=> col[b].not_nil!
-          when Arrow::DictionaryArray
-            compare_non_null(col.values, col.key_at(a), col.key_at(b))
-          when Arrow::NullColumnArray
-            0
-          else
-            raise UnsupportedError.new("SortExec cannot compare #{col.class}")
+        # Returns the numbers of the first `limit` of `rc` rows in order.
+        private def sorted_rows(key_cols : Array(Arrow::ColumnArray), rc : Int32, limit : Int32 = rc) : Arrow::SelectionVector
+          if limit == rc && rc >= RADIX_SORT_THRESHOLD && @exprs.size == 1 && (rows = try_radix_sort_single_key(key_cols[0], rc, @exprs[0]))
+            return rows
           end
-        end
-
-        @[AlwaysInline]
-        private def compare_float(a : Float64 | Float32, b : Float64 | Float32) : Int32
-          if a.nan? || b.nan?
-            return 0 if a.nan? && b.nan?
-            return a.nan? ? 1 : -1
+          # Selecting rows first only pays off if that leaves few to sort.
+          chosen = select_top_k_indices(key_cols, rc, limit).sort! if limit < rc // 8
+          count = chosen ? limit : rc
+          buffer = Arrow::AlignedBuffer.allocate(count.to_i64 * sizeof(UInt32), pool: @pool, zero: false)
+          begin
+            rows = buffer.as_ptr(UInt32)
+            if chosen
+              rows.copy_from(chosen.to_unsafe, count)
+            else
+              count.times { |i| rows[i] = i.to_u32! }
+            end
+            RowSorter.open(key_cols, @exprs, @pool, &.sort(rows, count))
+            Arrow::SelectionVector.new(buffer, limit)
+          rescue ex
+            buffer.release
+            raise ex
           end
-          a < b ? -1 : (a > b ? 1 : 0)
         end
       end
     end

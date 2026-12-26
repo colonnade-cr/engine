@@ -872,12 +872,21 @@ module Querious
       private def prune(node : LogicalPlan, required : ColSet) : LogicalPlan
         case node
         when Plan::Projection
-          needed = ColSet.new(node.exprs.size)
-          node.exprs.each do |expr|
+          # Drop outputs nothing upstream reads (keeping one so row counts survive).
+          kept = node.exprs.select { |expr| required.includes?(expr.output_name) }
+          kept << node.exprs.first if kept.empty? && !node.exprs.empty?
+          needed = ColSet.new(kept.size)
+          kept.each do |expr|
             expr.each_referenced_column { |c| needed << c }
           end
           new_input = prune(node.input, needed)
-          new_input.same?(node.input) ? node : node.with_input_preserving_schema(new_input)
+          if kept.size != node.exprs.size
+            Plan::Projection.new(new_input, kept)
+          elsif new_input.same?(node.input)
+            node
+          else
+            node.with_input_preserving_schema(new_input)
+          end
         when Plan::Filter
           needed, _ = ensure_expr_columns(required, node.predicate, false)
           new_input = prune(node.input, needed)
@@ -934,14 +943,15 @@ module Querious
             right_needed << iv.right_time_col
           end
           if jf = node.filter
+            right_names = node.right_filter_names
             jf.each_referenced_column do |c|
-              left_needed << c unless left_sch.index_of?(c).nil?
-              unless node.join_type.left_semi? || node.join_type.left_anti?
-                if r_idx = node.right_output_names.index(c)
-                  right_needed << right_sch.fields[r_idx].name
-                elsif !right_sch.index_of?(c).nil?
-                  right_needed << c
-                end
+              if !left_sch.index_of?(c).nil?
+                left_needed << c
+              elsif r_idx = right_names.index(c)
+                right_name = right_sch.fields[r_idx].name
+                right_needed << right_name
+                # Keep the left column that caused the suffix, or the name in the filter changes.
+                left_needed << right_name if right_name != c && !left_sch.index_of?(right_name).nil?
               end
             end
           end
@@ -1074,7 +1084,14 @@ module Querious
             node.with_projection(indices)
           end
         else
-          node
+          # Unknown operators may read anything, so keep every column they
+          # receive while still pruning within each input.
+          OptimizerRules.rewrite_children(node) do |child|
+            child_schema = child.schema
+            all_cols = ColSet.new(child_schema.size)
+            child_schema.fields.each { |f| all_cols << f.name }
+            prune(child, all_cols)
+          end
         end
       end
     end
@@ -1251,6 +1268,22 @@ module Querious
         end
       end
 
+      # Rewrites `(A AND B) OR (A AND C)` into `A AND (B OR C)` so `A` can be
+      # pushed down or used as a join key. Returns `nil` when nothing is shared.
+      private def factor_common_conjuncts(node : BinaryExpr) : LogicalExpr?
+        left = node.left.split_conjuncts
+        right = node.right.split_conjuncts
+        common, left_rest = left.partition { |c| right.any? { |o| o == c } }
+        return nil if common.empty?
+        right_rest = right.reject { |c| common.any? { |o| o == c } }
+
+        l = LogicalExpr.combine_conjuncts(left_rest)
+        r = LogicalExpr.combine_conjuncts(right_rest)
+        # A branch that is exactly the common factor absorbs the other: A OR (A AND C) = A.
+        common << BinaryExpr.new(l, BinaryOp::Or, r) if l && r
+        LogicalExpr.combine_conjuncts(common)
+      end
+
       private def extract_numeric_bound(expr : LogicalExpr) : {String, Bool, Bool, Float64}?
         return nil unless expr.is_a?(BinaryExpr)
         if expr.left.is_a?(ColumnExpr) && expr.right.is_a?(LiteralExpr)
@@ -1322,6 +1355,8 @@ module Querious
           when BinaryExpr
             if (node.op.and? || node.op.or?) && node.left.to_s == node.right.to_s
               node.left
+            elsif node.op.or?
+              factor_common_conjuncts(node) || node
             else
               node
             end

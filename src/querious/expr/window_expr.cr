@@ -190,6 +190,7 @@ module Querious
         Arrow::DataType.float64
       when .sum?
         dt = @args[0].data_type(schema)
+        return Arrow::DataType.decimal128(38, dt.decimal_scale) if dt.decimal128?
         dt.float? ? Arrow::DataType.float64 : Arrow::DataType.int64
       when .lag?, .lead?, .min?, .max?, .first_value?, .last_value?, .nth_value?
         @args[0].data_type(schema)

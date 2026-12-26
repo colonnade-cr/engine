@@ -439,6 +439,11 @@ module Querious
         @input.boundedness
       end
 
+      # Requires a single input partition: this operator only ever executes partition `0`.
+      def required_input_distribution : Array(Distribution)
+        [Distribution::SinglePartition.new] of Distribution
+      end
+
       # Returns the single child plan (`[input]`).
       def children : Array(ExecutionPlan)
         [@input] of ExecutionPlan
@@ -546,6 +551,11 @@ module Querious
       # Returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
+      end
+
+      # Requires single-partition inputs: each iteration only executes partition `0`.
+      def required_input_distribution : Array(Distribution)
+        [Distribution::SinglePartition.new, Distribution::SinglePartition.new] of Distribution
       end
 
       # Returns the anchor and recursive term child plans (`[anchor, recursive_term]`).

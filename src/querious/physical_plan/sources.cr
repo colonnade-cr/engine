@@ -513,7 +513,6 @@ module Querious
           prev = @closed.swap(true)
           return if prev
 
-          @cancellation.cancel
           @channel.close
           while (queued = @channel.receive?)
             queued.release if queued.is_a?(Arrow::RecordBatch)

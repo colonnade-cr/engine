@@ -3154,12 +3154,26 @@ module Querious
     return arr unless arr.is_a?(Arrow::ConstantArray)
 
     len = arr.length
-    sel = Arrow::SelectionVector.from_indices(Array(UInt32).new(len, 0_u32), pool: pool)
+    value = arr.value
+    case value
+    when Arrow::Float64Array then return repeat(value, len, pool) if value.valid?(0)
+    when Arrow::Int64Array   then return repeat(value, len, pool) if value.valid?(0)
+    when Arrow::Int32Array   then return repeat(value, len, pool) if value.valid?(0)
+    end
+
+    zeros = Arrow::AlignedBuffer.allocate(len.to_i64 * sizeof(UInt32), pool: pool, zero: true)
+    sel = Arrow::SelectionVector.new(zeros, len)
     begin
       Arrow::Kernels.take(arr.value, sel, pool)
     ensure
       sel.release
     end
+  end
+
+  private def self.repeat(value : Arrow::PrimitiveArray(T), count : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray forall T
+    buffer = Arrow::AlignedBuffer.allocate(count.to_i64 * sizeof(T), pool: pool, zero: false)
+    Slice.new(buffer.as_ptr(T), count).fill(value.values_ptr[0])
+    Arrow::PrimitiveArray(T).new(buffer, count, nil, value.data_type)
   end
 
   class PhysicalExpr
@@ -3460,92 +3474,120 @@ module Querious
 
     def evaluate(batch : Arrow::RecordBatch, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       len = batch.row_count
-      branch_vals = [] of Arrow::ColumnArray
-      row_owner = Array(Int32).new(len, -1)
-      row_pos = Array(Int32).new(len, 0)
-      remaining = Array(Int32).new(len) { |i| i }
+      # The array that has the result of every row, or -1, and where in that it is.
+      sources = [] of Arrow::ColumnArray
+      buffers = Array.new(4) { Arrow::AlignedBuffer.allocate(len.to_i64 * sizeof(Int32), pool: pool, zero: false) }
+      owners, positions, remaining, matched = buffers.map(&.as_ptr(Int32))
+      len.times do |row|
+        owners[row] = -1
+        remaining[row] = row
+      end
 
       begin
-        @branches.each do |c_expr, v_expr|
-          break if remaining.empty?
-
-          cond_batch = take_sub_batch(batch, remaining, pool)
-          matched = [] of Int32
-          next_remaining = [] of Int32
-          begin
-            c_raw = c_expr.evaluate(cond_batch, pool)
-            begin
-              c_dense = Querious.materialize_if_constant(c_raw, pool)
-              begin
-                if c_dense.is_a?(Arrow::BooleanArray)
-                  remaining.each_with_index do |orig_r, sub_i|
-                    if c_dense.valid?(sub_i) && c_dense.raw_value(sub_i)
-                      matched << orig_r
-                    else
-                      next_remaining << orig_r
-                    end
-                  end
-                else
-                  next_remaining.concat(remaining)
-                end
-              ensure
-                c_dense.release unless c_dense.same?(c_raw)
-              end
-            ensure
-              c_raw.release
-            end
-          ensure
-            cond_batch.release
-          end
-
-          unless matched.empty?
-            then_batch = take_sub_batch(batch, matched, pool)
-            begin
-              v_raw = v_expr.evaluate(then_batch, pool)
-              begin
-                v_dense = Querious.materialize_if_constant(v_raw, pool)
-                v_owned = v_dense.same?(v_raw) ? v_raw.retain : v_dense
-                b_idx = branch_vals.size
-                branch_vals << v_owned
-                matched.each_with_index do |orig_r, pos|
-                  row_owner[orig_r] = b_idx
-                  row_pos[orig_r] = pos
-                end
-              ensure
-                v_raw.release
-              end
-            ensure
-              then_batch.release
-            end
-          end
-
-          remaining = next_remaining
+        count = len
+        @branches.each do |condition, value|
+          break if count == 0
+          hits = split_matches(condition, batch, remaining, count, matched, pool)
+          count -= hits
+          assign(value, batch, matched, hits, sources, owners, positions, pool) if hits > 0
         end
-
-        if !remaining.empty? && (e = @else_expr)
-          else_batch = take_sub_batch(batch, remaining, pool)
-          begin
-            e_raw = e.evaluate(else_batch, pool)
-            begin
-              e_dense = Querious.materialize_if_constant(e_raw, pool)
-              e_owned = e_dense.same?(e_raw) ? e_raw.retain : e_dense
-              b_idx = branch_vals.size
-              branch_vals << e_owned
-              remaining.each_with_index do |orig_r, pos|
-                row_owner[orig_r] = b_idx
-                row_pos[orig_r] = pos
-              end
-            ensure
-              e_raw.release
-            end
-          ensure
-            else_batch.release
-          end
+        if count > 0 && (value = @else_expr)
+          assign(value, batch, remaining, count, sources, owners, positions, pool)
+          count = 0
         end
-
-        scatter_rows(branch_vals, row_owner, row_pos, len, pool)
+        scatter_rows(sources, owners, positions, len, count == 0, pool)
       ensure
-        branch_vals.each(&.release)
+        sources.each(&.release)
+        buffers.each(&.release)
+      end
+    end
+
+    # Moves those of the `count` rows in `rows` that `condition` is true for to
+    # `matched`, and returns their number.
+    private def split_matches(
+      condition : PhysicalExpr,
+      batch : Arrow::RecordBatch,
+      rows : Pointer(Int32),
+      count : Int32,
+      matched : Pointer(Int32),
+      pool : Arrow::MemoryPool,
+    ) : Int32
+      hits = 0
+      with_dense_result(condition, batch, rows, count, pool) do |result|
+        next unless result.is_a?(Arrow::BooleanArray)
+        kept = 0
+        count.times do |i|
+          row = rows[i]
+          if result.valid?(i) && result.raw_value(i)
+            matched[hits] = row
+            hits += 1
+          else
+            rows[kept] = row
+            kept += 1
+          end
+        end
+      end
+      hits
+    end
+
+    # Makes `value` the result of the `count` rows in `rows`.
+    private def assign(
+      value : PhysicalExpr,
+      batch : Arrow::RecordBatch,
+      rows : Pointer(Int32),
+      count : Int32,
+      sources : Array(Arrow::ColumnArray),
+      owners : Pointer(Int32),
+      positions : Pointer(Int32),
+      pool : Arrow::MemoryPool,
+    ) : Nil
+      owner = sources.size
+      column = value.is_a?(PhysicalColumn) ? batch[value.index] : nil
+      if column && !column.is_a?(Arrow::ConstantArray | Arrow::DictionaryArray)
+        # Read where it is, without copying the rows first.
+        sources << column.retain
+        selection = batch.selection
+        count.times do |i|
+          row = rows[i]
+          owners[row] = owner
+          positions[row] = selection ? selection[row].to_i32! : row
+        end
+      elsif value.is_a?(PhysicalLiteral) && (constant = value.evaluate(batch, pool)).is_a?(Arrow::ConstantArray)
+        begin
+          sources << constant.value.retain
+        ensure
+          constant.release
+        end
+        count.times do |i|
+          owners[rows[i]] = owner
+          positions[rows[i]] = 0
+        end
+      else
+        with_dense_result(value, batch, rows, count, pool) { |result| sources << result.retain }
+        count.times do |i|
+          owners[rows[i]] = owner
+          positions[rows[i]] = i
+        end
+      end
+    end
+
+    # Yields the results of `expr` for the `count` rows in `rows`.
+    private def with_dense_result(expr : PhysicalExpr, batch : Arrow::RecordBatch, rows : Pointer(Int32), count : Int32, pool : Arrow::MemoryPool, & : Arrow::ColumnArray ->) : Nil
+      input = count == batch.row_count ? batch.retain : take_rows(expr, batch, rows, count, pool)
+      begin
+        result = expr.evaluate(input, pool)
+        begin
+          dense = Querious.materialize_if_constant(result, pool)
+          begin
+            yield dense
+          ensure
+            dense.release unless dense.same?(result)
+          end
+        ensure
+          result.release
+        end
+      ensure
+        input.release
       end
     end
 
@@ -3553,54 +3595,67 @@ module Querious
       io << "CASE ..."
     end
 
-    private def take_sub_batch(
-      batch : Arrow::RecordBatch,
-      rows : Array(Int32),
-      pool : Arrow::MemoryPool,
-    ) : Arrow::RecordBatch
-      return batch.retain if rows.size == batch.row_count && !batch.filtered?
-      sel = batch.selection
-      phys_rows = sel ? rows.map { |r| sel[r].to_i32 } : rows
-      cols = Array(Arrow::ColumnArray).new(batch.column_count)
+    # Copies the columns that `expr` reads for the `count` rows in `rows`.
+    private def take_rows(expr : PhysicalExpr, batch : Arrow::RecordBatch, rows : Pointer(Int32), count : Int32, pool : Arrow::MemoryPool) : Arrow::RecordBatch
+      needed = Set(Int32).new
+      all = !Querious.collect_column_indices(expr, needed)
+      buffer = Arrow::AlignedBuffer.allocate(count.to_i64 * sizeof(UInt32), pool: pool, zero: false)
+      indices = buffer.as_ptr(UInt32)
+      selection = batch.selection
+      count.times { |i| indices[i] = selection ? selection[rows[i]] : rows[i].to_u32! }
+      taken = Arrow::SelectionVector.new(buffer, count)
+      columns = Array(Arrow::ColumnArray).new(batch.column_count)
+      fields = Array(Arrow::Field).new(batch.column_count)
       begin
-        batch.columns.each do |col|
-          cols << Arrow::Kernels.take_nullable(col, phys_rows, pool)
+        batch.columns.each_with_index do |column, i|
+          field = batch.schema[i]
+          if all || needed.includes?(i)
+            columns << Arrow::Kernels.take(column, taken, pool)
+            fields << field
+          else
+            # Keeps the indices of the other columns the same.
+            columns << Arrow::NullColumnArray.new(count)
+            fields << Arrow::Field.new(field.name, Arrow::DataType.null, nullable: true)
+          end
         end
-        Arrow::RecordBatch.new(batch.schema, cols, rows.size, nil)
+        Arrow::RecordBatch.new(Arrow::Schema.new(fields), columns, count, nil)
       rescue ex
-        cols.each(&.release)
+        columns.each(&.release)
         raise ex
+      ensure
+        taken.release
       end
     end
 
     private def scatter_rows(
       vals : Array(Arrow::ColumnArray),
-      row_owner : Array(Int32),
-      row_pos : Array(Int32),
+      row_owner : Pointer(Int32),
+      row_pos : Pointer(Int32),
       len : Int32,
+      complete : Bool,
       pool : Arrow::MemoryPool,
     ) : Arrow::ColumnArray
       case @data_type.kind
       when .int8?
-        scatter_primitive(Int8, vals, row_owner, row_pos, len, pool)
+        scatter_primitive(Int8, vals, row_owner, row_pos, len, complete, pool)
       when .int16?
-        scatter_primitive(Int16, vals, row_owner, row_pos, len, pool)
+        scatter_primitive(Int16, vals, row_owner, row_pos, len, complete, pool)
       when .int32?, .date32?
-        scatter_primitive(Int32, vals, row_owner, row_pos, len, pool)
+        scatter_primitive(Int32, vals, row_owner, row_pos, len, complete, pool)
       when .int64?, .timestamp?, .duration?
-        scatter_primitive(Int64, vals, row_owner, row_pos, len, pool)
+        scatter_primitive(Int64, vals, row_owner, row_pos, len, complete, pool)
       when .uint8?
-        scatter_primitive(UInt8, vals, row_owner, row_pos, len, pool)
+        scatter_primitive(UInt8, vals, row_owner, row_pos, len, complete, pool)
       when .uint16?
-        scatter_primitive(UInt16, vals, row_owner, row_pos, len, pool)
+        scatter_primitive(UInt16, vals, row_owner, row_pos, len, complete, pool)
       when .uint32?
-        scatter_primitive(UInt32, vals, row_owner, row_pos, len, pool)
+        scatter_primitive(UInt32, vals, row_owner, row_pos, len, complete, pool)
       when .uint64?
-        scatter_primitive(UInt64, vals, row_owner, row_pos, len, pool)
+        scatter_primitive(UInt64, vals, row_owner, row_pos, len, complete, pool)
       when .float64?
-        scatter_primitive(Float64, vals, row_owner, row_pos, len, pool)
+        scatter_primitive(Float64, vals, row_owner, row_pos, len, complete, pool)
       when .float32?
-        scatter_primitive(Float32, vals, row_owner, row_pos, len, pool)
+        scatter_primitive(Float32, vals, row_owner, row_pos, len, complete, pool)
       when .boolean?
         scatter_boolean(vals, row_owner, row_pos, len, pool)
       when .utf8_view?
@@ -3620,8 +3675,8 @@ module Querious
 
     private def scatter_binary(
       vals : Array(Arrow::ColumnArray),
-      row_owner : Array(Int32),
-      row_pos : Array(Int32),
+      row_owner : Pointer(Int32),
+      row_pos : Pointer(Int32),
       len : Int32,
       pool : Arrow::MemoryPool,
     ) : Arrow::BinaryViewArray
@@ -3650,8 +3705,8 @@ module Querious
 
     private def scatter_decimal128(
       vals : Array(Arrow::ColumnArray),
-      row_owner : Array(Int32),
-      row_pos : Array(Int32),
+      row_owner : Pointer(Int32),
+      row_pos : Pointer(Int32),
       len : Int32,
       pool : Arrow::MemoryPool,
     ) : Arrow::Decimal128Array
@@ -3680,8 +3735,8 @@ module Querious
 
     private def scatter_interval(
       vals : Array(Arrow::ColumnArray),
-      row_owner : Array(Int32),
-      row_pos : Array(Int32),
+      row_owner : Pointer(Int32),
+      row_pos : Pointer(Int32),
       len : Int32,
       pool : Arrow::MemoryPool,
     ) : Arrow::IntervalArray
@@ -3709,41 +3764,44 @@ module Querious
       end
     end
 
+    # `complete` tells that no row is without an owner.
     private def scatter_primitive(
       type : T.class,
       vals : Array(Arrow::ColumnArray),
-      row_owner : Array(Int32),
-      row_pos : Array(Int32),
+      row_owner : Pointer(Int32),
+      row_pos : Pointer(Int32),
       len : Int32,
+      complete : Bool,
       pool : Arrow::MemoryPool,
     ) : Arrow::PrimitiveArray(T) forall T
-      out_buf = Arrow::AlignedBuffer.allocate(len * sizeof(T), pool: pool, zero: true)
+      out_buf = Arrow::AlignedBuffer.allocate(len.to_i64 * sizeof(T), pool: pool, zero: true)
       out_ptr = out_buf.as_ptr(T)
-      vb = Arrow::ValidityBitmapBuilder.new(len, pool: pool)
+      arrays = vals.map(&.as?(Arrow::PrimitiveArray(T)))
+      data = arrays.map { |array| array ? array.values_ptr : Pointer(T).null }
 
+      if complete && arrays.all? { |array| array && array.null_count == 0 }
+        len.times { |r| out_ptr[r] = data.unsafe_fetch(row_owner[r])[row_pos[r]] }
+        return Arrow::PrimitiveArray(T).new(out_buf, len, nil, @data_type)
+      end
+
+      vb = Arrow::ValidityBitmapBuilder.new(len, pool: pool)
       len.times do |r|
         owner = row_owner[r]
-        if owner >= 0
-          src = vals[owner]
-          pos = row_pos[r]
-          if src.is_a?(Arrow::PrimitiveArray(T)) && src.valid?(pos)
-            out_ptr[r] = src.raw_value(pos)
-            vb.append(true)
-          else
-            vb.append(false)
-          end
+        array = owner >= 0 ? arrays[owner] : nil
+        if array && array.valid?(row_pos[r])
+          out_ptr[r] = data[owner][row_pos[r]]
+          vb.append(true)
         else
           vb.append(false)
         end
       end
-
       Arrow::PrimitiveArray(T).new(out_buf, len, vb.finish, @data_type)
     end
 
     private def scatter_boolean(
       vals : Array(Arrow::ColumnArray),
-      row_owner : Array(Int32),
-      row_pos : Array(Int32),
+      row_owner : Pointer(Int32),
+      row_pos : Pointer(Int32),
       len : Int32,
       pool : Arrow::MemoryPool,
     ) : Arrow::BooleanArray
@@ -3773,8 +3831,8 @@ module Querious
 
     private def scatter_utf8(
       vals : Array(Arrow::ColumnArray),
-      row_owner : Array(Int32),
-      row_pos : Array(Int32),
+      row_owner : Pointer(Int32),
+      row_pos : Pointer(Int32),
       len : Int32,
       pool : Arrow::MemoryPool,
     ) : Arrow::Utf8ViewArray
@@ -3803,6 +3861,71 @@ module Querious
     end
   end
 
+  # Case-sensitive `LIKE` pattern made of literal segments separated by `%`
+  # (e.g. `'%special%requests%'` or `'a%b%c'`), matched by searching for each
+  # segment in order instead of running a regex.
+  #
+  # :nodoc:
+  class LikeSegments
+    def initialize(@prefix : Bytes, @middle : Array(Bytes), @suffix : Bytes)
+    end
+
+    # Returns `nil` for patterns containing `_` or fewer than one `%`.
+    def self.parse?(pattern : String, escape : Char?) : LikeSegments?
+      parts = [String::Builder.new]
+      chars = pattern.chars
+      i = 0
+      while i < chars.size
+        ch = chars[i]
+        if escape && ch == escape && i + 1 < chars.size
+          parts.last << chars[i + 1]
+          i += 2
+          next
+        elsif ch == '_'
+          return nil
+        elsif ch == '%'
+          parts << String::Builder.new
+        else
+          parts.last << ch
+        end
+        i += 1
+      end
+      return nil if parts.size < 2
+
+      segments = parts.map(&.to_s.to_slice)
+      new(segments.first, segments[1...-1].reject(&.empty?), segments.last)
+    end
+
+    def matches?(value : Bytes) : Bool
+      return false if value.size < @prefix.size + @suffix.size
+      return false unless value[0, @prefix.size] == @prefix
+      stop = value.size - @suffix.size
+      return false unless value[stop, @suffix.size] == @suffix
+
+      pos = @prefix.size
+      @middle.each do |segment|
+        found = LikeSegments.index(value.to_unsafe + pos, stop - pos, segment)
+        return false if found < 0
+        pos += found + segment.size
+      end
+      true
+    end
+
+    # Returns the offset of the first occurrence of `needle` in `hay`, or `-1`.
+    protected def self.index(hay : Pointer(UInt8), hlen : Int32, needle : Bytes) : Int32
+      return -1 if hlen < needle.size
+      {% if flag?(:darwin) || flag?(:linux) %}
+        hit = LibC.memmem(hay.as(Void*), LibC::SizeT.new(hlen), needle.to_unsafe.as(Void*), LibC::SizeT.new(needle.size))
+        hit.null? ? -1 : (hit.as(Pointer(UInt8)) - hay).to_i32
+      {% else %}
+        (0..hlen - needle.size).each do |at|
+          return at if (hay + at).memcmp(needle.to_unsafe, needle.size) == 0
+        end
+        -1
+      {% end %}
+    end
+  end
+
   # Physical `[NOT] LIKE` / `[NOT] ILIKE` expression with cached pattern compilation
   # and zero-allocation SIMD-friendly byte-slice fast paths for common LIKE/ILIKE patterns
   # (`%literal%`, `literal%`, `%literal`, `literal`, `%`).
@@ -3827,6 +3950,7 @@ module Querious
       StartsWithAsciiCI
       EndsWithAsciiCI
       ContainsAsciiCI
+      Segments
     end
 
     # Input string expression matched against `@pattern`.
@@ -3848,6 +3972,7 @@ module Querious
     @const_regex : Regex? = nil
     @fast_kind : FastKind = FastKind::RegexFallback
     @fast_needle : Bytes = Bytes.empty
+    @segments : LikeSegments? = nil
 
     # Creates a physical `LIKE`/`ILIKE` expression, preclassifying constant
     # patterns for fast byte-slice matching or compiling a fallback `Regex`.
@@ -3862,6 +3987,10 @@ module Querious
         p = plit.value.value.as(String)
         @const_pattern = p
         @fast_kind, @fast_needle = PhysicalLike.classify_fast_pattern(p, @case_insensitive, @escape)
+        if @fast_kind.regex_fallback? && !@case_insensitive && (segs = LikeSegments.parse?(p, @escape))
+          @fast_kind = FastKind::Segments
+          @segments = segs
+        end
         if @fast_kind.regex_fallback?
           @const_regex = PhysicalLike.compile_like_regex(p, @case_insensitive, @escape)
         end
@@ -4047,6 +4176,22 @@ module Querious
             unless has_nulls && str_col.null?(phys)
               raw = str_col.raw_bytes(phys)
               matched = PhysicalLike.contains_bytes?(raw.to_unsafe, raw.size, nptr, nlen)
+              matched = !matched if neg
+              if matched
+                out_ptr[count] = i.to_u32
+                count += 1
+                break if count >= cap
+              end
+            end
+            i += 1
+          end
+        when .segments?
+          segs = @segments.not_nil!
+          i = 0
+          while i < len
+            phys = has_sel ? sel_ptr[i].to_i32 : i
+            unless has_nulls && str_col.null?(phys)
+              matched = segs.matches?(str_col.raw_bytes(phys))
               matched = !matched if neg
               if matched
                 out_ptr[count] = i.to_u32
@@ -4478,6 +4623,17 @@ module Querious
           unless has_nulls && str_col.null?(i)
             raw = str_col.raw_bytes(i)
             matched = PhysicalLike.contains_bytes?(raw.to_unsafe, raw.size, nptr, nlen)
+            matched = !matched if neg
+            val_ptr[i >> 3] |= (1_u8 << (i & 7)) if matched
+          end
+          i += 1
+        end
+      when .segments?
+        segs = @segments.not_nil!
+        i = 0
+        while i < len
+          unless has_nulls && str_col.null?(i)
+            matched = segs.matches?(str_col.raw_bytes(i))
             matched = !matched if neg
             val_ptr[i >> 3] |= (1_u8 << (i & 7)) if matched
           end
@@ -6054,6 +6210,11 @@ module Querious
               left = coerce_operand(left, target)
               right = coerce_operand(right, target)
             end
+          elsif expr.op.div? && TypeCoercion.common_type(left.data_type, right.data_type).decimal128?
+            # The kernel keeps the scale of its left operand, so widen that to the quotient's type.
+            quotient = TypeCoercion.decimal_division_type(left.data_type, right.data_type)
+            left = coerce_operand(left, quotient)
+            right = coerce_operand(right, Arrow::DataType.decimal128(20, 0)) unless right.data_type.decimal128?
           elsif left.data_type != right.data_type
             if expr.op.mul? && left.data_type.decimal128? && right.data_type.decimal128?
               # Arrow::Kernels.mul multiplies Decimal128(p1, s1) * Decimal128(p2, s2) directly

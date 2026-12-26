@@ -55,6 +55,16 @@ module Querious
         [@input] of ExecutionPlan
       end
 
+      # Returns the estimated row count of the input, which this operator keeps.
+      def estimated_row_count : Int64?
+        @input.estimated_row_count
+      end
+
+      # Returns the domain of the same column of the input.
+      def column_domain(index : Int32) : ColumnDomain?
+        @input.column_domain(index)
+      end
+
       # Rebuilds this operator with `children[0]` as its new input plan.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         RepartitionExec.new(children[0], @partitioning)
@@ -99,6 +109,94 @@ module Querious
         @input.describe(io, indent + 1)
       end
 
+      # Rows of a batch grouped by the partition their keys hash to.
+      private class PartitionedRows
+        @rows : Arrow::SelectionVector
+        # Where the rows of each partition start in `@rows`, followed by the end.
+        @starts : Array(Int32)
+
+        def initialize(keys : Array(Arrow::ColumnArray), count : Int32, partitions : Int32, pool : Arrow::MemoryPool)
+          targets = Arrow::AlignedBuffer.allocate(count.to_i64 * sizeof(UInt32), pool: pool, zero: false)
+          begin
+            assign(keys, count, partitions.to_u64, targets.as_ptr(UInt32), pool)
+            @starts, @rows = group(targets.as_ptr(UInt32), count, partitions, pool)
+          ensure
+            targets.release
+          end
+        end
+
+        def empty?(partition : Int32) : Bool
+          @starts[partition] == @starts[partition + 1]
+        end
+
+        # Returns the rows of `partition`, which the caller must release.
+        def selection(partition : Int32) : Arrow::SelectionVector
+          @rows.slice(@starts[partition], @starts[partition + 1] - @starts[partition])
+        end
+
+        def release : Nil
+          @rows.release
+        end
+
+        # Counting sort of the row numbers by partition.
+        private def group(targets : Pointer(UInt32), count : Int32, partitions : Int32, pool : Arrow::MemoryPool) : {Array(Int32), Arrow::SelectionVector}
+          starts = Array(Int32).new(partitions + 1, 0)
+          count.times { |row| starts.to_unsafe[targets[row] &+ 1] &+= 1 }
+          partitions.times { |p| starts[p + 1] += starts[p] }
+          buffer = Arrow::AlignedBuffer.allocate(count.to_i64 * sizeof(UInt32), pool: pool, zero: false)
+          rows = buffer.as_ptr(UInt32)
+          nexts = starts.dup
+          count.times do |row|
+            target = targets[row]
+            rows[nexts.to_unsafe[target]] = row.to_u32!
+            nexts.to_unsafe[target] &+= 1
+          end
+          {starts, Arrow::SelectionVector.new(buffer, count)}
+        end
+
+        private def assign(keys : Array(Arrow::ColumnArray), count : Int32, partitions : UInt64, targets : Pointer(UInt32), pool : Arrow::MemoryPool) : Nil
+          if keys.size == 1
+            case key = keys[0]
+            when Arrow::Int64Array  then return assign_integers(key, count, partitions, targets)
+            when Arrow::Int32Array  then return assign_integers(key, count, partitions, targets)
+            when Arrow::UInt64Array then return assign_integers(key, count, partitions, targets)
+            when Arrow::UInt32Array then return assign_integers(key, count, partitions, targets)
+            end
+          end
+          encoded = Arrow::RowEncoder.encode(keys, count, pool)
+          begin
+            count.times do |row|
+              hash = mix(Arrow::RowEncoder.hash_bytes(encoded.row_ptr(row), encoded.row_len(row)))
+              targets[row] = (((hash >> 32) &* partitions) >> 32).to_u32!
+            end
+          ensure
+            encoded.release
+          end
+        end
+
+        # NULLs all go to partition 0.
+        private def assign_integers(key : Arrow::PrimitiveArray(T), count : Int32, partitions : UInt64, targets : Pointer(UInt32)) : Nil forall T
+          values = key.values_ptr
+          has_nulls = key.null_count > 0
+          count.times do |row|
+            hash = mix(values[row].to_i64!.to_u64!)
+            targets[row] = has_nulls && key.null?(row) ? 0_u32 : (((hash >> 32) &* partitions) >> 32).to_u32!
+          end
+        end
+
+        # MurmurHash3's finalizer. The partition must not depend on the bits that
+        # hash tables pick the slot by: if it did, the keys of one partition would
+        # all end up in the same slots of the table built from it.
+        @[AlwaysInline]
+        private def mix(key : UInt64) : UInt64
+          key ^= key >> 33
+          key &*= 0xFF51AFD7ED558CCD_u64
+          key ^= key >> 33
+          key &*= 0xC4CEB9FE1A85EC53_u64
+          key ^ (key >> 33)
+        end
+      end
+
       # Coordinates M input fibers -> N output channels for a single query execution.
       private class RepartitionHub
         @input : ExecutionPlan
@@ -122,7 +220,11 @@ module Querious
           cancel = @context.cancellation
 
           @out_channels = Array(Channel(StreamMessage)).new(n) { Channel(StreamMessage).new(cap) }
-          @streams = Array(ChannelBatchStream).new(n) { |p| ChannelBatchStream.new(@input.schema, @out_channels[p], cancel) }
+          # Each output has its own token: one consumer stopping early must not
+          # cut off the others.
+          @streams = Array(ChannelBatchStream).new(n) do |p|
+            ChannelBatchStream.new(@input.schema, @out_channels[p], ScopedCancellationToken.new(cancel))
+          end
           @input_watermarks = Array(Int64).new(m, Int64::MIN)
         end
 
@@ -155,7 +257,7 @@ module Querious
 
           begin
             loop do
-              break if cancel.cancelled?
+              break if cancel.cancelled? || @out_channels.all?(&.closed?)
               msg = upstream.next_message
               case msg
               when EndOfStream
@@ -233,30 +335,20 @@ module Querious
               end
             end
 
-            encoded = Arrow::RowEncoder.encode(key_cols, dense.row_count, pool)
+            rows = PartitionedRows.new(key_cols, dense.row_count, num_partitions, pool)
             begin
-              buckets = Array(Array(UInt32)).new(num_partitions) { [] of UInt32 }
-              dense.row_count.times do |r|
-                ptr = encoded.row_ptr(r)
-                len = encoded.row_len(r)
-                h = Arrow::RowEncoder.hash_bytes(ptr, len)
-                p = (h % num_partitions.to_u64).to_i32
-                buckets[p] << r.to_u32
-              end
-
               num_partitions.times do |p|
-                rows = buckets[p]
-                next if rows.empty?
+                next if rows.empty?(p)
                 break if cancel.cancelled?
 
-                sel = Arrow::SelectionVector.from_indices(rows, pool: pool)
+                sel = rows.selection(p)
                 begin
                   out_cols = Array(Arrow::ColumnArray).new(dense.columns.size)
                   out_ops : Arrow::Int8Array? = nil
                   out_batch = begin
                     dense.columns.each { |c| out_cols << Arrow::Kernels.take(c, sel, pool) }
                     out_ops = dense.ops.try { |o| Arrow::Kernels.take_primitive(o, sel, pool) }
-                    Arrow::RecordBatch.new(dense.schema, out_cols, rows.size, nil, out_ops)
+                    Arrow::RecordBatch.new(dense.schema, out_cols, sel.length, nil, out_ops)
                   rescue ex
                     out_cols.each(&.release)
                     out_ops.try(&.release)
@@ -268,7 +360,7 @@ module Querious
                 end
               end
             ensure
-              encoded.release
+              rows.release
             end
           ensure
             key_cols.each(&.release)
@@ -382,6 +474,16 @@ module Querious
         [@input] of ExecutionPlan
       end
 
+      # Returns the estimated row count of the input, which this operator keeps.
+      def estimated_row_count : Int64?
+        @input.estimated_row_count
+      end
+
+      # Returns the domain of the same column of the input.
+      def column_domain(index : Int32) : ColumnDomain?
+        @input.column_domain(index)
+      end
+
       # Rebuilds this operator with `children[0]` as its new input plan.
       def with_new_children(children : Array(ExecutionPlan)) : ExecutionPlan
         CoalescePartitionsExec.new(children[0])
@@ -399,9 +501,12 @@ module Querious
         m = @input.output_partitions
         return @input.execute(0, context) if m == 1
 
+        # Closing the merged stream must stop these inputs but not the rest of
+        # the query, so they run in a scope of their own.
+        scope = context.scoped
         streams = Array(RecordBatchStream).new(m)
         begin
-          m.times { |p| streams << @input.execute(p, context) }
+          m.times { |p| streams << @input.execute(p, scope) }
         rescue ex
           streams.each(&.close)
           raise ex
@@ -415,7 +520,7 @@ module Querious
           context.execution_context.spawn do
             begin
               loop do
-                break if context.cancelled?
+                break if scope.cancelled?
                 msg = s.next_message
                 begin
                   mux.send({p, msg})
@@ -440,7 +545,7 @@ module Querious
           end
         end
 
-        ChannelBatchStream.spawn(@input.schema, context) do |sender|
+        ChannelBatchStream.spawn(@input.schema, context, cancellation: scope.cancellation) do |sender|
           aligner = BarrierAligner.new(m)
           watermarks = Array(Int64).new(m, Int64::MIN)
           emitted_wm = Int64::MIN
@@ -494,7 +599,7 @@ module Querious
             end
           ensure
             aligner.release
-            context.cancel if ended_count < m
+            scope.cancel if ended_count < m
             mux.close
             while (rem = mux.receive?)
               m_msg = rem[1]

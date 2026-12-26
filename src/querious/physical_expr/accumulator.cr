@@ -1,3 +1,4 @@
+require "./samples"
 require "querious-common"
 require "./sketches"
 
@@ -207,6 +208,96 @@ module Querious
     end
   end
 
+  # Sums rows of few groups without having each addition wait for the previous
+  # one to the same group: consecutive rows go to different copies ("lanes") of
+  # the group totals, which are added up at the end.
+  #
+  # :nodoc:
+  module GroupLanes
+    LANES      =  8
+    MAX_GROUPS = 16
+    # Fewer rows than this are not worth setting up the lanes for.
+    MIN_ROWS = 256
+
+    # Whether `add` accepts a batch.
+    @[AlwaysInline]
+    def self.applicable?(row_count : Int32, total_groups : Int32) : Bool
+      total_groups <= MAX_GROUPS && row_count >= MIN_ROWS
+    end
+
+    # Adds `values` to the `sums` of their groups, and the number of rows of each
+    # group to `counts`. Integers wrap around, except for `Int128`, which raises.
+    def self.add(values : Pointer(Src), group_ids : Pointer(Int32), row_count : Int32, total_groups : Int32, sums : Pointer(Acc), counts : Pointer(Int64)) : Nil forall Src, Acc
+      sum_lanes = uninitialized StaticArray(Acc, 128)
+      count_lanes = uninitialized StaticArray(Int64, 128)
+      sum = sum_lanes.to_unsafe
+      count = count_lanes.to_unsafe
+      sum.clear(LANES * MAX_GROUPS)
+      count.clear(LANES * MAX_GROUPS)
+
+      i = 0
+      whole = row_count - row_count % LANES
+      while i < whole
+        {% for lane in 0...8 %}
+          slot = group_ids[i + {{lane}}] + {{lane}} * MAX_GROUPS
+          sum[slot] = plus(sum[slot], Acc.new!(values[i + {{lane}}]))
+          count[slot] &+= 1_i64
+        {% end %}
+        i += LANES
+      end
+      while i < row_count
+        slot = group_ids[i]
+        sum[slot] = plus(sum[slot], Acc.new!(values[i]))
+        count[slot] &+= 1_i64
+        i += 1
+      end
+
+      total_groups.times do |group|
+        LANES.times do |lane|
+          sums[group] = plus(sums[group], sum[group + lane * MAX_GROUPS])
+          counts[group] &+= count[group + lane * MAX_GROUPS]
+        end
+      end
+    end
+
+    @[AlwaysInline]
+    private def self.plus(a : Float64, b : Float64) : Float64
+      a + b
+    end
+
+    @[AlwaysInline]
+    private def self.plus(a : Int128, b : Int128) : Int128
+      a + b
+    end
+
+    @[AlwaysInline]
+    private def self.plus(a : T, b : T) : T forall T
+      a &+ b
+    end
+
+    # Adds the number of rows of each group to `counts`.
+    def self.count(group_ids : Pointer(Int32), row_count : Int32, total_groups : Int32, counts : Pointer(Int64)) : Nil
+      count_lanes = uninitialized StaticArray(Int64, 128)
+      count = count_lanes.to_unsafe
+      count.clear(LANES * MAX_GROUPS)
+      i = 0
+      whole = row_count - row_count % LANES
+      while i < whole
+        {% for lane in 0...8 %}
+          count[group_ids[i + {{lane}}] + {{lane}} * MAX_GROUPS] &+= 1_i64
+        {% end %}
+        i += LANES
+      end
+      while i < row_count
+        count[group_ids[i]] &+= 1_i64
+        i += 1
+      end
+      total_groups.times do |group|
+        LANES.times { |lane| counts[group] &+= count[group + lane * MAX_GROUPS] }
+      end
+    end
+  end
+
   # Vectorized `COUNT(*)` and `COUNT(col)` accumulator -> `Int64` (non-null).
   #
   # ```
@@ -242,7 +333,10 @@ module Querious
       ensure_capacity(total_groups)
       c_ptr = @counts.not_nil!.as_ptr(Int64)
 
-      if @count_all || values.nil?
+      if (@count_all || values.nil? || (values.validity.nil? && !values.is_a?(Arrow::DictionaryArray))) &&
+         GroupLanes.applicable?(row_count, total_groups)
+        GroupLanes.count(group_ids, row_count, total_groups, c_ptr)
+      elsif @count_all || values.nil?
         i = 0
         while i < row_count
           c_ptr[group_ids[i]] &+= 1_i64
@@ -408,6 +502,11 @@ module Querious
           end
           i += 1
         end
+      elsif Acc != UInt64 && GroupLanes.applicable?(row_count, total_groups)
+        # Sums of UInt64 have to check for overflow.
+        counts = StaticArray(Int64, 16).new(0_i64)
+        GroupLanes.add(v_ptr, group_ids, row_count, total_groups, s_ptr, counts.to_unsafe)
+        total_groups.times { |group| seen_ptr[group] = 1_u8 if counts[group] > 0 }
       else
         i = 0
         while i < row_count
@@ -732,7 +831,9 @@ module Querious
       v_ptr = arr.values_ptr
       valid = arr.validity
 
-      if valid.nil?
+      if valid.nil? && GroupLanes.applicable?(row_count, total_groups)
+        GroupLanes.add(v_ptr, group_ids, row_count, total_groups, s_ptr, c_ptr)
+      elsif valid.nil?
         i = 0
         while i < row_count
           gid = group_ids[i]
@@ -865,7 +966,7 @@ module Querious
   class PercentileGroupsAccumulator(Src) < GroupsAccumulator
     @quantile : Float64
     @pool : Arrow::MemoryPool
-    @groups = [] of Array(Float64)
+    @groups = SampleGroups.new
 
     # Creates an exact continuous percentile accumulator for `quantile` in `0.0..1.0`.
     def initialize(@quantile : Float64 = 0.5, @pool : Arrow::MemoryPool = Arrow::MemoryPool.default)
@@ -884,7 +985,7 @@ module Querious
     ) : Nil
       return if row_count == 0
       arr = values.not_nil!.as(Arrow::PrimitiveArray(Src))
-      ensure_groups(total_groups)
+      @groups.reserve(total_groups)
       v_ptr = arr.values_ptr
       valid = arr.validity
 
@@ -892,7 +993,7 @@ module Querious
       while i < row_count
         if valid.nil? || valid.valid?(i)
           v = v_ptr[i].to_f64
-          @groups[group_ids[i]] << v unless v.nan?
+          @groups.add(group_ids[i], v)
         end
         i += 1
       end
@@ -907,7 +1008,7 @@ module Querious
     ) : Nil
       return if count == 0
       arr = values.not_nil!.as(Arrow::PrimitiveArray(Src))
-      ensure_groups(total_groups)
+      @groups.reserve(total_groups)
       v_ptr = arr.values_ptr
       valid = arr.validity
 
@@ -916,7 +1017,7 @@ module Querious
         row = row_indices[k]
         if valid.nil? || valid.valid?(row)
           v = v_ptr[row].to_f64
-          @groups[group_ids[k]] << v unless v.nan?
+          @groups.add(group_ids[k], v)
         end
         k += 1
       end
@@ -929,19 +1030,15 @@ module Querious
       q = @quantile.clamp(0.0, 1.0)
 
       total_groups.times do |g|
-        vals = g < @groups.size ? @groups[g] : nil
-        if vals && !vals.empty?
-          vals.sort!
-          n = vals.size
-          if n == 1
-            out_ptr[g] = vals[0]
-          else
-            pos = q * (n - 1).to_f64
-            lo = pos.floor.to_i32
-            hi = Math.min(lo + 1, n - 1)
-            frac = pos - lo.to_f64
-            out_ptr[g] = vals[lo] + frac * (vals[hi] - vals[lo])
+        if vals = @groups[g]?
+          pos = q * (vals.size - 1)
+          lo = pos.floor.to_i32
+          value = SampleGroups.select(vals, lo)
+          if pos > lo
+            following = Slice.new(vals.to_unsafe + lo + 1, vals.size - lo - 1).min
+            value += (pos - lo) * (following - value)
           end
+          out_ptr[g] = value
           vb.append(true)
         else
           vb.append(false)
@@ -953,23 +1050,7 @@ module Querious
 
     # Serializes exact samples per group as binary Float64 slices for Partial -> Final merge.
     def state(total_groups : Int32, pool : Arrow::MemoryPool) : Array(Arrow::ColumnArray)
-      builder = Arrow::Utf8ViewArrayBuilder.new(total_groups, pool: pool)
-      begin
-        total_groups.times do |g|
-          vals = g < @groups.size ? @groups[g] : nil
-          if vals && !vals.empty?
-            io = IO::Memory.new(vals.size * 8)
-            vals.each { |v| io.write_bytes(v, IO::ByteFormat::LittleEndian) }
-            builder.append_bytes(io.to_slice)
-          else
-            builder.append_null
-          end
-        end
-        [builder.finish] of Arrow::ColumnArray
-      rescue ex
-        builder.release
-        raise ex
-      end
+      [@groups.serialize(total_groups, pool)] of Arrow::ColumnArray
     end
 
     def merge_batch(
@@ -979,26 +1060,11 @@ module Querious
       total_groups : Int32,
     ) : Nil
       return if row_count == 0
-      arr = states[0].as(Arrow::Utf8ViewArray)
-      ensure_groups(total_groups)
-      row_count.times do |i|
-        next if arr.null?(i)
-        raw = arr.raw_bytes(i)
-        n = raw.size // 8
-        io = IO::Memory.new(raw, writable: false)
-        target = @groups[group_ids[i]]
-        n.times { target << io.read_bytes(Float64, IO::ByteFormat::LittleEndian) }
-      end
+      @groups.merge(states[0].as(Arrow::Utf8ViewArray), group_ids, row_count, total_groups)
     end
 
     def release : Nil
       @groups.clear
-    end
-
-    private def ensure_groups(needed : Int32) : Nil
-      while @groups.size < needed
-        @groups << [] of Float64
-      end
     end
   end
 
@@ -1807,18 +1873,20 @@ module Querious
 
     private def encode_key(arr : Arrow::ColumnArray, row : Int32) : String
       case arr
-      when Arrow::Utf8ViewArray then String.new(arr.raw_bytes(row))
-      when Arrow::Int64Array    then arr.raw_value(row).to_s
-      when Arrow::Int32Array    then arr.raw_value(row).to_s
-      when Arrow::Int16Array    then arr.raw_value(row).to_s
-      when Arrow::Int8Array     then arr.raw_value(row).to_s
-      when Arrow::UInt64Array   then arr.raw_value(row).to_s
-      when Arrow::UInt32Array   then arr.raw_value(row).to_s
-      when Arrow::UInt16Array   then arr.raw_value(row).to_s
-      when Arrow::UInt8Array    then arr.raw_value(row).to_s
-      when Arrow::Float64Array  then arr.raw_value(row).to_s
-      when Arrow::Float32Array  then arr.raw_value(row).to_s
-      when Arrow::BooleanArray  then arr.raw_value(row) ? "t" : "f"
+      when Arrow::Utf8ViewArray   then String.new(arr.raw_bytes(row))
+      when Arrow::Int64Array      then arr.raw_value(row).to_s
+      when Arrow::Int32Array      then arr.raw_value(row).to_s
+      when Arrow::Int16Array      then arr.raw_value(row).to_s
+      when Arrow::Int8Array       then arr.raw_value(row).to_s
+      when Arrow::UInt64Array     then arr.raw_value(row).to_s
+      when Arrow::UInt32Array     then arr.raw_value(row).to_s
+      when Arrow::UInt16Array     then arr.raw_value(row).to_s
+      when Arrow::UInt8Array      then arr.raw_value(row).to_s
+      when Arrow::Float64Array    then arr.raw_value(row).to_s
+      when Arrow::Float32Array    then arr.raw_value(row).to_s
+      when Arrow::BooleanArray    then arr.raw_value(row) ? "t" : "f"
+      when Arrow::Decimal128Array then arr.raw_value(row).to_s
+      when Arrow::BinaryViewArray then String.new(arr.raw_bytes(row))
       else
         raise UnsupportedError.new("COUNT(DISTINCT) not supported for #{arr.data_type}")
       end
@@ -2417,6 +2485,9 @@ module Querious
     @mode : ExtremumGroupsAccumulator::Mode
     @pool : Arrow::MemoryPool
     @vals = [] of String?
+    # The row of the current batch that replaces the value of each group, or -1.
+    @rows = [] of Int32
+    @changed = [] of Int32
 
     # Creates a UTF-8 string extremum accumulator for `mode`.
     def initialize(@mode : ExtremumGroupsAccumulator::Mode, @pool : Arrow::MemoryPool = Arrow::MemoryPool.default)
@@ -2438,8 +2509,9 @@ module Querious
       ensure_groups(total_groups)
       row_count.times do |i|
         next if arr.null?(i)
-        update_one(group_ids[i], String.new(arr.raw_bytes(i)))
+        update_one(group_ids[i], arr, i)
       end
+      store_changed(arr)
     end
 
     def update_batch_indexed(
@@ -2455,8 +2527,9 @@ module Querious
       count.times do |k|
         row = row_indices[k]
         next if arr.null?(row)
-        update_one(group_ids[k], String.new(arr.raw_bytes(row)))
+        update_one(group_ids[k], arr, row)
       end
+      store_changed(arr)
     end
 
     def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
@@ -2478,26 +2551,39 @@ module Querious
 
     def release : Nil
       @vals.clear
+      @rows.clear
     end
 
     private def ensure_groups(needed : Int32) : Nil
       while @vals.size < needed
         @vals << nil
+        @rows << -1
       end
     end
 
-    private def update_one(gid : Int32, val : String) : Nil
-      cur = @vals[gid]
-      if cur.nil?
-        @vals[gid] = val
-        return
+    private def update_one(gid : Int32, arr : Arrow::Utf8ViewArray, row : Int32) : Nil
+      best = @rows.unsafe_fetch(gid)
+      current = best >= 0 ? arr.raw_bytes(best) : @vals.unsafe_fetch(gid).try(&.to_slice)
+      if current
+        replaces = case @mode
+                   in .min?   then (arr.raw_bytes(row) <=> current) < 0
+                   in .max?   then (arr.raw_bytes(row) <=> current) > 0
+                   in .last?  then true
+                   in .first? then false
+                   end
+        return unless replaces
       end
-      case @mode
-      when .min?  then @vals[gid] = val if val < cur
-      when .max?  then @vals[gid] = val if val > cur
-      when .last? then @vals[gid] = val
-      when .first?
+      @changed << gid if best < 0
+      @rows.unsafe_put(gid, row)
+    end
+
+    # Copies the strings found in a batch, which is only valid until it is released.
+    private def store_changed(arr : Arrow::Utf8ViewArray) : Nil
+      @changed.each do |gid|
+        @vals[gid] = String.new(arr.raw_bytes(@rows[gid]))
+        @rows[gid] = -1
       end
+      @changed.clear
     end
   end
 
@@ -2562,6 +2648,24 @@ module Querious
         u.return_type(args)
       else
         raise UnsupportedError.new("Unknown aggregate function: #{func}")
+      end
+    end
+
+    # Returns `true` if `func` is a statistical aggregate computed in floating
+    # point, whose decimal arguments are converted to `Float64` first.
+    #
+    # ```
+    # Querious::AccumulatorFactory.float_input?(Querious::AggregateFunc::Avg) # => true
+    # Querious::AccumulatorFactory.float_input?(Querious::AggregateFunc::Sum) # => false
+    # ```
+    def float_input?(func : AggregateFunc) : Bool
+      case func
+      when .avg?, .avg_distinct?, .percentile?, .percentile_disc?, .approx_percentile?,
+           .stddev_pop?, .stddev_samp?, .variance_pop?, .variance_samp?,
+           .corr?, .covar_pop?, .covar_samp?
+        true
+      else
+        false
       end
     end
 

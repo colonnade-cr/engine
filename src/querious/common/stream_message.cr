@@ -122,4 +122,50 @@ module Querious
   # Thread-safe cooperative cancellation token shared across a query pipeline,
   # supporting optional wall-clock timeout deadlines.
   alias CancellationToken = Arrow::CancellationToken
+
+  # Cancellation token for one part of a query.
+  #
+  # Cancelling it stops only the work holding this token, while cancelling (or
+  # timing out) `parent` stops it too. This lets an operator that needs no more
+  # input, such as a `LIMIT` in a subquery, stop its own producers without
+  # cancelling the rest of the query.
+  #
+  # ```
+  # query = Querious::CancellationToken.new
+  # scope = Querious::ScopedCancellationToken.new(query)
+  # scope.cancel
+  # scope.cancelled? # => true
+  # query.cancelled? # => false
+  # ```
+  class ScopedCancellationToken < CancellationToken
+    # Token of the enclosing scope.
+    getter parent : CancellationToken
+
+    # Creates a token that is also cancelled whenever `parent` is.
+    def initialize(@parent : CancellationToken)
+      super()
+    end
+
+    # Returns `true` if this scope or any enclosing one was cancelled or timed out.
+    def cancelled? : Bool
+      super || @parent.cancelled?
+    end
+
+    # Returns `true` if the deadline of this scope or any enclosing one has elapsed.
+    def timed_out? : Bool
+      super || @parent.timed_out?
+    end
+
+    # Returns the reason given when this scope, or else an enclosing one, was cancelled.
+    def reason : String?
+      super || @parent.reason
+    end
+
+    # Raises `QueryTimeoutError` or `QueryCancelledError` if this scope or any
+    # enclosing one has stopped. The enclosing scope's error takes precedence.
+    def check! : Nil
+      @parent.check!
+      super
+    end
+  end
 end

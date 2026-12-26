@@ -1,15 +1,78 @@
 require "sync"
 require "./execution_plan"
+require "./runtime_filter"
 require "../expr/stateful_plans"
 require "querious-common"
 
 module Querious
   module Physical
+    # Residual (non-equality) predicate of a `HashJoinExec`, evaluated on every
+    # pair of rows whose join keys match.
+    #
+    # ```
+    # # SELECT ... FROM l LEFT JOIN r ON l.id = r.id AND l.qty < r.qty
+    # schema = Arrow::Schema.new([left_schema[1], right_schema[1]])
+    # filter = Querious::Physical::JoinFilter.new(qty_less_than, [1], [1], schema)
+    # ```
+    struct JoinFilter
+      # Boolean predicate compiled against `schema`.
+      getter predicate : PhysicalExpr
+
+      # Columns of the left input that `predicate` reads, in `schema` order.
+      getter left_indices : Array(Int32)
+
+      # Columns of the right input that `predicate` reads, following the left ones in `schema`.
+      getter right_indices : Array(Int32)
+
+      # Schema of the candidate pairs passed to `predicate`.
+      getter schema : Arrow::Schema
+
+      # Compiles the filter of `join` for inputs with schemas `left` and `right`,
+      # or returns `nil` if the join has none.
+      #
+      # ```
+      # Querious::Physical::JoinFilter.for(join_plan, left_exec.schema, right_exec.schema)
+      # ```
+      def self.for(join : Plan::Join, left : Arrow::Schema, right : Arrow::Schema) : JoinFilter?
+        filter = join.filter
+        return nil unless filter
+        right_names = join.right_filter_names
+        left_indices = [] of Int32
+        right_indices = [] of Int32
+        left_fields = [] of Arrow::Field
+        right_fields = [] of Arrow::Field
+        filter.referenced_columns.to_set.each do |name|
+          if idx = left.index_of?(name)
+            left_indices << idx
+            left_fields << left[idx]
+          elsif idx = right_names.index(name)
+            right_indices << idx
+            right_fields << Arrow::Field.new(name, right[idx].data_type, nullable: right[idx].nullable?)
+          else
+            raise SchemaError.new("Join filter column #{name.inspect} not found in either input")
+          end
+        end
+        schema = Arrow::Schema.new(left_fields + right_fields)
+        new(PhysicalExprCompiler.compile(filter, schema), left_indices, right_indices, schema)
+      end
+
+      # Creates a `JoinFilter`.
+      def initialize(
+        @predicate : PhysicalExpr,
+        @left_indices : Array(Int32),
+        @right_indices : Array(Int32),
+        @schema : Arrow::Schema,
+      )
+      end
+    end
+
     # Streaming Build-Probe Hash Join operator.
     #
-    # Builds an off-GC `FlatGroupTable` from the smaller bounded build side
-    # (`right` by default, or `left` when `build_left` is true for `Inner` joins),
-    # then streams probe batches one-by-one without concatenating the probe side.
+    # Builds a hash table from the smaller bounded build side (`right` by default,
+    # or `left` when `build_left` is true), then streams probe batches one-by-one
+    # without concatenating the probe side. Joins that must report which build rows
+    # matched, such as a `LeftSemi` join with `build_left`, emit those rows once
+    # every probe partition has finished.
     # Uses zero-copy single-key probing (bypassing `RowEncoder`) and zero-copy
     # probe column retention when every probe row matches 1:1 in order.
     #
@@ -56,6 +119,12 @@ module Querious
       # Optional list of column indices into `full_schema` fused into join output materialization.
       getter output_projection : Array(Int32)?
 
+      # Residual predicate that key matches must also satisfy to count as a match.
+      getter filter : JoinFilter?
+
+      # Join keys whose build side values are published to scans of the probe side.
+      getter runtime_filters : Array(RuntimeFilterSource)
+
       @build_mutex = Sync::Mutex.new
       @shared_builds = {} of UInt64 => SharedBuildCoordinator
 
@@ -73,6 +142,8 @@ module Querious
         @build_left : Bool = false,
         @preserve_dictionary : Bool = false,
         @output_projection : Array(Int32)? = nil,
+        @filter : JoinFilter? = nil,
+        @runtime_filters : Array(RuntimeFilterSource) = [] of RuntimeFilterSource,
       )
         if proj = @output_projection
           max_idx = (@join_type.left_semi? || @join_type.left_anti?) ? @left.schema.size : (@left.schema.size + @right.schema.size)
@@ -93,9 +164,115 @@ module Querious
         @build_left ? @right.boundedness : @left.boundedness
       end
 
-      # Returns the output partitioning inherited from the probe side.
+      # Returns the output partitioning, with as many partitions as the probe side.
+      # Hash partitioning of the probe side carries over only while its columns
+      # keep their positions and no build rows are emitted on their own.
       def output_partitioning : Partitioning
-        @build_left ? @right.output_partitioning : @left.output_partitioning
+        probe = @build_left ? @right.output_partitioning : @left.output_partitioning
+        return probe unless probe.is_a?(Partitioning::Hash)
+        return probe if !@build_left && @output_projection.nil? && !tracks_build_rows?
+        Partitioning::Unknown.new(probe.partition_count)
+      end
+
+      # Returns a copy that publishes its build side keys and reads `probe`, whose
+      # scans use them, in place of its probe side.
+      #
+      # ```
+      # source = Querious::Physical::RuntimeFilterSource.new(key: 0)
+      # join.with_runtime_filters([source], filtered_probe)
+      # ```
+      def with_runtime_filters(sources : Array(RuntimeFilterSource), probe : ExecutionPlan) : HashJoinExec
+        HashJoinExec.new(
+          @build_left ? @left : probe,
+          @build_left ? probe : @right,
+          @left_key_indices,
+          @right_key_indices,
+          @join_type,
+          @full_schema,
+          @build_left,
+          preserve_dictionary: @preserve_dictionary,
+          output_projection: @output_projection,
+          filter: @filter,
+          runtime_filters: @runtime_filters + sources
+        )
+      end
+
+      # Whether probe rows without a match leave no trace in the output, so they
+      # may be dropped early.
+      #
+      # ```
+      # join.discards_unmatched_probe_rows? # => true for an inner join
+      # ```
+      def discards_unmatched_probe_rows? : Bool
+        case @join_type
+        when .inner?, .left_semi? then true
+        when .left_anti?, .left?  then @build_left
+        when .right?              then !@build_left
+        else                           false
+        end
+      end
+
+      # Whether the join must know which build rows matched any probe row: to emit
+      # those that did not (outer and anti joins) or only those that did (semi joins).
+      def tracks_build_rows? : Bool
+        if @build_left
+          @join_type.left? || @join_type.full? || @join_type.left_semi? || @join_type.left_anti?
+        else
+          @join_type.right? || @join_type.full?
+        end
+      end
+
+      # Estimates output cardinality so enclosing joins and aggregates can be
+      # planned, assuming that key values are spread evenly and that filters on
+      # either input are independent of them. Without statistics for the keys, the
+      # larger input decides. Returns `nil` when either input is unknown.
+      def estimated_row_count : Int64?
+        if st = statistics
+          return st.row_count if st.row_count
+        end
+        l = @left.estimated_row_count
+        r = @right.estimated_row_count
+        semi = @join_type.left_semi? || @join_type.left_anti?
+        return semi ? l : nil unless l && r
+
+        keys = join_size
+        if semi
+          return l unless keys && keys > 0
+          kept = l.to_f64 * Math.min(1.0, r / keys)
+          kept = Math.max(l - kept, l * 0.1) if @join_type.left_anti?
+          return kept.ceil.to_i64
+        end
+
+        matches = keys && keys > 0 ? (l.to_f64 * r / keys).clamp(0.0, 1e18).ceil.to_i64 : Math.max(l, r)
+        case @join_type
+        when .left?  then Math.max(l, matches)
+        when .right? then Math.max(r, matches)
+        when .full?  then keys ? Math.max(l + r - matches, matches) : l + r
+        else              matches
+        end
+      end
+
+      # Estimates how many distinct key values the joined tables hold, ignoring filters.
+      private def join_size : Int64?
+        size = 1.0
+        rows : Int64? = nil
+        @left_key_indices.each_with_index do |left_key, i|
+          l = @left.column_domain(left_key)
+          r = @right.column_domain(@right_key_indices[i])
+          return nil unless l && r
+          size *= l.join_size(r)
+          rows = Math.min(rows || Int64::MAX, Math.min(l.rows, r.rows))
+        end
+        # Several key columns together identify a row at best.
+        rows = nil if @left_key_indices.size == 1
+        Math.min(size, (rows || Int64::MAX).to_f64).clamp(0.0, 1e18).to_i64
+      end
+
+      # Returns the domain of the input column behind output column `index`.
+      def column_domain(index : Int32) : ColumnDomain?
+        source = (proj = @output_projection) ? proj[index] : index
+        width = @left.schema.size
+        source < width ? @left.column_domain(source) : @right.column_domain(source - width)
       end
 
       # Requires the build side to be collected into a single partition while
@@ -121,7 +298,9 @@ module Querious
           @full_schema,
           @build_left,
           preserve_dictionary: @preserve_dictionary,
-          output_projection: @output_projection
+          output_projection: @output_projection,
+          filter: @filter,
+          runtime_filters: @runtime_filters
         )
       end
 
@@ -135,7 +314,8 @@ module Querious
         # DictionaryArrays directly.
         probe_plan = @build_left ? @right : @left
         probe_keys = @build_left ? @right_key_indices : @left_key_indices
-        probe_keys_safe = probe_keys.all? do |ki|
+        plain_columns = (f = @filter) ? probe_keys + (@build_left ? f.right_indices : f.left_indices) : probe_keys
+        probe_keys_safe = plain_columns.all? do |ki|
           k = probe_plan.schema[ki].data_type.kind
           !k.utf8_view? && !k.binary_view? && !k.dictionary?
         end
@@ -163,7 +343,9 @@ module Querious
           @full_schema,
           @build_left,
           preserve_dictionary: enabled,
-          output_projection: @output_projection
+          output_projection: @output_projection,
+          filter: @filter,
+          runtime_filters: @runtime_filters
         )
       end
 
@@ -193,7 +375,9 @@ module Querious
           raise ArgumentError.new("HashJoinExec partition #{partition} out of range 0...#{probe_parts}")
         end
 
-        if probe_parts > 1 && build_parts == 1
+        # Runtime filters need the build to run on its own, ahead of the probe side.
+        share_build = probe_parts > 1 || (!@runtime_filters.empty? && context.disk_manager.nil?)
+        if share_build && build_parts == 1
           coord = @build_mutex.synchronize do
             key = context.object_id
             c = @shared_builds[key] ||= SharedBuildCoordinator.new(
@@ -201,10 +385,10 @@ module Querious
               @build_left ? @left_key_indices : @right_key_indices,
               probe_plan.schema,
               @build_left ? @right_key_indices : @left_key_indices,
-              @join_type,
-              @build_left,
+              tracks_build_rows?,
               probe_parts,
               context,
+              @runtime_filters,
               -> { @build_mutex.synchronize { @shared_builds.delete(key); nil } }
             )
             c.register_attempt!
@@ -212,7 +396,7 @@ module Querious
           end
 
           begin
-            probe_stream = probe_plan.execute(partition, context)
+            probe_stream = probe_plan.execute(partition, coord.probe_context)
             stream = HashJoinStream.new(
               @build_left ? nil : probe_stream,
               @build_left ? probe_stream : nil,
@@ -229,9 +413,11 @@ module Querious
               context.spill_memory_budget,
               shared_build: coord,
               preserve_dictionary: @preserve_dictionary,
-              output_projection: @output_projection
+              output_projection: @output_projection,
+              filter: @filter
             )
             coord.register_started!
+            coord.start_build!
             stream
           rescue ex
             coord.abort_startup!
@@ -261,7 +447,8 @@ module Querious
             context.disk_manager,
             context.spill_memory_budget,
             preserve_dictionary: @preserve_dictionary,
-            output_projection: @output_projection
+            output_projection: @output_projection,
+            filter: @filter
           )
         end
       end
@@ -278,18 +465,22 @@ module Querious
                     else
                       ""
                     end
-        write_line(io, indent, "HashJoinExec: type=#{@join_type}#{side}#{dict_flag}#{proj_flag} on=[#{pairs.join(" AND ")}]")
+        filter_flag = (f = @filter) ? " filter=#{f.predicate}" : ""
+        write_line(io, indent, "HashJoinExec: type=#{@join_type}#{side}#{dict_flag}#{proj_flag} on=[#{pairs.join(" AND ")}]#{filter_flag}")
         @left.describe(io, indent + 1)
         @right.describe(io, indent + 1)
       end
 
       # Direct-indexed O(1) join table for single integer equi-join keys whose
-      # build-side value span `(max_key - min_key) <= 65_536`.
+      # build-side value span `(max_key - min_key)` is at most `MIN_SPAN_LIMIT`
+      # or `SPAN_PER_ROW` slots per build row, whichever is larger.
       # Replaces hashing + open-addressed probing with a single bounds check and
       # direct array load (`head[key - min_key]`), chaining duplicate build rows
       # through `next_row` in ascending build-row order.
       private class DenseIntJoinIndex
-        MAX_SPAN = 65_536_u64
+        MIN_SPAN_LIMIT =      65_536_u64
+        MAX_SPAN_LIMIT = 268_435_456_u64
+        SPAN_PER_ROW   =           8_u64
 
         getter min_key : UInt64
         getter span : UInt64
@@ -326,18 +517,18 @@ module Querious
           v.to_u64
         end
 
-        def self.try_build(col : Arrow::ColumnArray, row_count : Int32) : DenseIntJoinIndex?
+        def self.try_build(col : Arrow::ColumnArray, row_count : Int32, & : Int64 -> _) : DenseIntJoinIndex?
           return nil if row_count <= 0
           case col
-          when Arrow::Int64Array  then try_build_typed(col, row_count)
-          when Arrow::Int32Array  then try_build_typed(col, row_count)
-          when Arrow::UInt64Array then try_build_typed(col, row_count)
-          when Arrow::UInt32Array then try_build_typed(col, row_count)
+          when Arrow::Int64Array  then try_build_typed(col, row_count) { |bytes| yield bytes }
+          when Arrow::Int32Array  then try_build_typed(col, row_count) { |bytes| yield bytes }
+          when Arrow::UInt64Array then try_build_typed(col, row_count) { |bytes| yield bytes }
+          when Arrow::UInt32Array then try_build_typed(col, row_count) { |bytes| yield bytes }
           else                         nil
           end
         end
 
-        private def self.try_build_typed(col : Arrow::PrimitiveArray(T), row_count : Int32) : DenseIntJoinIndex? forall T
+        private def self.try_build_typed(col : Arrow::PrimitiveArray(T), row_count : Int32, & : Int64 -> _) : DenseIntJoinIndex? forall T
           ptr = col.values_ptr
           has_nulls = col.null_count > 0
           has_any = false
@@ -364,8 +555,9 @@ module Querious
           min_u = to_u64_key(min_v)
           max_u = to_u64_key(max_v)
           span = max_u &- min_u
-          return nil if span > MAX_SPAN
+          return nil if span > (row_count.to_u64 * SPAN_PER_ROW).clamp(MIN_SPAN_LIMIT, MAX_SPAN_LIMIT)
 
+          yield (span.to_i64 + 1 + row_count) * sizeof(Int32)
           head = Array(Int32).new((span + 1).to_i32, -1)
           next_row = Array(Int32).new(row_count, -1)
           head_ptr = head.to_unsafe
@@ -389,15 +581,15 @@ module Querious
         end
       end
 
-      # L1-resident open-addressed flat hash table for single integer equi-join
-      # keys when `build.row_count <= 256` and keys are too sparse for
-      # `DenseIntJoinIndex` (e.g. hashed `resource_id : UInt32` or `metric_id : UInt64`).
-      # Uses Fibonacci multiply-shift hashing with power-of-2 capacity `<= 1024`
+      # Open-addressed flat hash table for single integer equi-join keys too sparse
+      # for `DenseIntJoinIndex` (e.g. hashed `resource_id : UInt32` or `metric_id : UInt64`).
+      # Uses Fibonacci multiply-shift hashing with power-of-2 capacity (L1-resident
+      # at <= 25% load for up to `L1_ROWS` rows, <= 50% load beyond that)
       # and chains duplicate build rows in ascending build-row order via `next_row`.
-      private class SmallIntJoinIndex
-        MAX_ROWS     =                      256
-        MAX_CAPACITY =                     1024
-        FIB_MULT     = 11400714819323198485_u64
+      private class FlatIntJoinIndex
+        L1_ROWS  =                      256
+        MAX_ROWS =              268_435_456
+        FIB_MULT = 11400714819323198485_u64
 
         getter keys : Array(UInt64)
         getter heads : Array(Int32)
@@ -416,10 +608,6 @@ module Querious
         )
         end
 
-        def capacity : Int32
-          @heads.size
-        end
-
         @[AlwaysInline]
         def find_head(k : UInt64) : Int32
           keys_ptr = @keys.to_unsafe
@@ -434,31 +622,31 @@ module Querious
           end
         end
 
-        def self.try_build(col : Arrow::ColumnArray, row_count : Int32) : SmallIntJoinIndex?
+        def self.try_build(col : Arrow::ColumnArray, row_count : Int32, & : Int64 -> _) : FlatIntJoinIndex?
           return nil if row_count <= 0 || row_count > MAX_ROWS
           case col
-          when Arrow::Int64Array  then try_build_typed(col, row_count)
-          when Arrow::Int32Array  then try_build_typed(col, row_count)
-          when Arrow::UInt64Array then try_build_typed(col, row_count)
-          when Arrow::UInt32Array then try_build_typed(col, row_count)
+          when Arrow::Int64Array  then try_build_typed(col, row_count) { |bytes| yield bytes }
+          when Arrow::Int32Array  then try_build_typed(col, row_count) { |bytes| yield bytes }
+          when Arrow::UInt64Array then try_build_typed(col, row_count) { |bytes| yield bytes }
+          when Arrow::UInt32Array then try_build_typed(col, row_count) { |bytes| yield bytes }
           else                         nil
           end
         end
 
-        private def self.try_build_typed(col : Arrow::PrimitiveArray(T), row_count : Int32) : SmallIntJoinIndex? forall T
+        private def self.try_build_typed(col : Arrow::PrimitiveArray(T), row_count : Int32, & : Int64 -> _) : FlatIntJoinIndex? forall T
           ptr = col.values_ptr
           has_nulls = col.null_count > 0
           non_null_count = row_count - col.null_count
           return nil if non_null_count <= 0
 
-          # Target <= 25% load factor (<= 50% at 256 rows -> 512/1024 slots, <= 12 KiB in L1)
+          target = non_null_count <= L1_ROWS ? non_null_count * 4 : non_null_count * 2
           cap = 16
           bits = 4
-          target = Math.min(MAX_CAPACITY, non_null_count * 4)
-          while cap < target && cap < MAX_CAPACITY
+          while cap < target
             cap <<= 1
             bits += 1
           end
+          yield cap.to_i64 * (sizeof(UInt64) + sizeof(Int32)) + row_count.to_i64 * sizeof(Int32)
           shift = 64 - bits
           mask = cap - 1
 
@@ -498,6 +686,311 @@ module Querious
         end
       end
 
+      # Maps a multi-column integer join key onto one integer, so such joins can
+      # use the integer indexes rather than hashing encoded rows.
+      #
+      # Each column contributes its offset from the smallest build value, and the
+      # offsets are combined like digits of a mixed-radix number.
+      private class PackedJoinKeys
+        # Marks probe rows that cannot match. Packed keys are never negative.
+        NO_MATCH = -1_i64
+
+        private record Column, min : UInt64, span : UInt64
+
+        def initialize(@columns : Array(Column))
+        end
+
+        def self.supported?(kind : Arrow::TypeKind) : Bool
+          kind.int64? || kind.uint64? || kind.int32? || kind.uint32? || kind.timestamp? || kind.duration? || kind.date32?
+        end
+
+        # Returns `nil` when the value ranges of `cols` are too wide to combine.
+        def self.try_new(cols : Array(Arrow::ColumnArray), row_count : Int32) : PackedJoinKeys?
+          combinations = 1_u64
+          columns = cols.map do |col|
+            range = value_range(col, row_count) || return nil
+            return nil if range.span >= Int64::MAX.to_u64 // combinations
+            combinations *= range.span + 1
+            range
+          end
+          new(columns)
+        end
+
+        # Packs `cols`, turning rows with a NULL into nulls.
+        def pack_build(cols : Array(Arrow::ColumnArray), row_count : Int32, pool : Arrow::MemoryPool) : Arrow::Int64Array
+          buffer = pack(cols, row_count, pool)
+          return Arrow::Int64Array.new(buffer, row_count, nil) if cols.none? { |col| col.null_count > 0 }
+          keys = buffer.as_ptr(Int64)
+          valid = Arrow::ValidityBitmap.from_bools(Array(Bool).new(row_count) { |i| keys[i] != NO_MATCH }, pool: pool)
+          Arrow::Int64Array.new(buffer, row_count, valid)
+        end
+
+        # Packs `cols`, writing `NO_MATCH` for rows with a NULL or a value outside the build range.
+        def pack_probe(cols : Array(Arrow::ColumnArray), row_count : Int32, pool : Arrow::MemoryPool) : Arrow::Int64Array
+          Arrow::Int64Array.new(pack(cols, row_count, pool), row_count, nil)
+        end
+
+        private def pack(cols : Array(Arrow::ColumnArray), row_count : Int32, pool : Arrow::MemoryPool) : Arrow::AlignedBuffer
+          buffer = Arrow::AlignedBuffer.allocate(row_count.to_i64 * sizeof(Int64), pool: pool, zero: true)
+          begin
+            keys = buffer.as_ptr(Int64)
+            cols.each_with_index do |col, i|
+              dense = Querious.materialize_if_constant(col, pool)
+              begin
+                case dense
+                when Arrow::Int64Array  then append_digit(dense, row_count, @columns[i], keys)
+                when Arrow::Int32Array  then append_digit(dense, row_count, @columns[i], keys)
+                when Arrow::UInt64Array then append_digit(dense, row_count, @columns[i], keys)
+                when Arrow::UInt32Array then append_digit(dense, row_count, @columns[i], keys)
+                else                         raise UnsupportedError.new("Cannot join on #{col.class} as an integer key")
+                end
+              ensure
+                dense.release unless dense.same?(col)
+              end
+            end
+            buffer
+          rescue ex
+            buffer.release
+            raise ex
+          end
+        end
+
+        private def self.value_range(col : Arrow::ColumnArray, row_count : Int32) : Column?
+          case col
+          when Arrow::Int64Array  then value_range_typed(col, row_count)
+          when Arrow::Int32Array  then value_range_typed(col, row_count)
+          when Arrow::UInt64Array then value_range_typed(col, row_count)
+          when Arrow::UInt32Array then value_range_typed(col, row_count)
+          end
+        end
+
+        private def self.value_range_typed(col : Arrow::PrimitiveArray(T), row_count : Int32) : Column? forall T
+          values = col.values_ptr
+          has_nulls = col.null_count > 0
+          min = T::MAX
+          max = T::MIN
+          row_count.times do |i|
+            next if has_nulls && col.null?(i)
+            value = values[i]
+            min = value if value < min
+            max = value if value > max
+          end
+          return nil if min > max
+          low = DenseIntJoinIndex.to_u64_key(min)
+          Column.new(low, DenseIntJoinIndex.to_u64_key(max) &- low)
+        end
+
+        private def append_digit(col : Arrow::PrimitiveArray(T), row_count : Int32, column : Column, keys : Pointer(Int64)) : Nil forall T
+          values = col.values_ptr
+          has_nulls = col.null_count > 0
+          min = column.min
+          span = column.span
+          radix = (span + 1).to_i64
+          row_count.times do |i|
+            digit = DenseIntJoinIndex.to_u64_key(values[i]) &- min
+            if digit > span || keys[i] == NO_MATCH || (has_nulls && col.null?(i))
+              keys[i] = NO_MATCH
+            else
+              keys[i] = keys[i] &* radix &+ digit.to_i64!
+            end
+          end
+        end
+      end
+
+      # Hash table for join keys compared by their bytes: a string column, or encoded
+      # rows. It reads the keys where they are instead of keeping a copy of them,
+      # and chains the build rows of equal keys in ascending order.
+      private class BytesJoinIndex
+        getter? unique_keys = true
+
+        @keys : Arrow::Utf8ViewArray | Arrow::EncodedRows
+        # The upper half of the hash of a key, and one more than its first row; 0 if free.
+        @slots : Arrow::AlignedBuffer
+        # The next row with the same key as each row, or -1.
+        @next_rows : Arrow::AlignedBuffer
+        @mask : UInt64
+
+        # Owns `keys` if they are encoded rows, and otherwise needs the column to
+        # outlive it. The block returns whether a row has a NULL key.
+        def initialize(@keys, row_count : Int32, pool : Arrow::MemoryPool, & : Int32 -> Bool)
+          capacity = Math.pw2ceil(Math.max(row_count.to_i64 * 2, 16_i64))
+          @mask = capacity.to_u64 - 1
+          @slots = Arrow::AlignedBuffer.allocate(capacity * sizeof(UInt64), pool: pool, zero: true)
+          @next_rows = begin
+            Arrow::AlignedBuffer.allocate(row_count.to_i64 * sizeof(Int32), pool: pool, zero: false)
+          rescue ex
+            @slots.release
+            raise ex
+          end
+          # In reverse, so that a chain begins with its first row.
+          (row_count - 1).downto(0) { |row| insert(row) unless yield row }
+        end
+
+        # Bytes that `row_count` rows need besides their keys.
+        def self.size_bytes(row_count : Int32) : Int64
+          Math.pw2ceil(Math.max(row_count.to_i64 * 2, 16_i64)) * sizeof(UInt64) + row_count.to_i64 * sizeof(Int32)
+        end
+
+        # Returns the first build row with the key `bytes`, or -1.
+        @[AlwaysInline]
+        def find(bytes : Bytes) : Int32
+          hash = Arrow::RowEncoder.hash_bytes(bytes.to_unsafe, bytes.size)
+          slots = @slots.as_ptr(UInt64)
+          position = hash & @mask
+          while (slot = slots[position]) != 0
+            row = (slot.to_u32! &- 1).to_i32!
+            return row if (slot ^ hash) >> 32 == 0 && key(row) == bytes
+            position = (position &+ 1) & @mask
+          end
+          -1
+        end
+
+        # Returns the next build row with the same key as `row`, or -1.
+        @[AlwaysInline]
+        def next_row(row : Int32) : Int32
+          @next_rows.as_ptr(Int32)[row]
+        end
+
+        def release : Nil
+          @slots.release
+          @next_rows.release
+          keys = @keys
+          keys.release if keys.is_a?(Arrow::EncodedRows)
+        end
+
+        private def insert(row : Int32) : Nil
+          bytes = key(row)
+          hash = Arrow::RowEncoder.hash_bytes(bytes.to_unsafe, bytes.size)
+          slots = @slots.as_ptr(UInt64)
+          position = hash & @mask
+          following = -1
+          while (slot = slots[position]) != 0
+            other = (slot.to_u32! &- 1).to_i32!
+            if (slot ^ hash) >> 32 == 0 && key(other) == bytes
+              following = other
+              @unique_keys = false
+              break
+            end
+            position = (position &+ 1) & @mask
+          end
+          @next_rows.as_ptr(Int32)[row] = following
+          slots[position] = (hash & 0xFFFF_FFFF_0000_0000_u64) | (row.to_u64! &+ 1)
+        end
+
+        @[AlwaysInline]
+        private def key(row : Int32) : Bytes
+          case keys = @keys
+          in Arrow::Utf8ViewArray then keys.raw_bytes(row)
+          in Arrow::EncodedRows   then keys.row_bytes(row)
+          end
+        end
+      end
+
+      # Lookup structure from join key to build rows, choosing the cheapest
+      # representation the keys allow. Exactly one of `dense`, `flat`, and
+      # `bytes` is set.
+      private class JoinIndex
+        getter dense : DenseIntJoinIndex? = nil
+        getter flat : FlatIntJoinIndex? = nil
+        getter bytes : BytesJoinIndex? = nil
+        getter? unique_keys = true
+        # Whether `bytes` holds the bytes of a single string key rather than encoded rows.
+        getter? raw_key = false
+
+        @packed : PackedJoinKeys? = nil
+
+        def self.build(
+          batch : Arrow::RecordBatch,
+          keys : Array(Int32),
+          probe_kinds : Array(Arrow::TypeKind),
+          reservation : Arrow::MemoryReservation,
+          pool : Arrow::MemoryPool,
+        ) : JoinIndex
+          index = new
+          index.build(keys.map { |idx| batch[idx] }, batch.row_count, probe_kinds, reservation, pool)
+          index
+        end
+
+        protected def build(
+          cols : Array(Arrow::ColumnArray),
+          row_count : Int32,
+          probe_kinds : Array(Arrow::TypeKind),
+          reservation : Arrow::MemoryReservation,
+          pool : Arrow::MemoryPool,
+        ) : Nil
+          kinds = cols.map(&.data_type.kind)
+          same_kinds = kinds == probe_kinds
+          if same_kinds && cols.size == 1
+            return if build_integer(cols[0], row_count, reservation)
+            @raw_key = kinds[0].utf8_view?
+          elsif same_kinds && kinds.all? { |kind| PackedJoinKeys.supported?(kind) } && (packed = PackedJoinKeys.try_new(cols, row_count))
+            packed_col = packed.pack_build(cols, row_count, pool)
+            begin
+              if build_integer(packed_col, row_count, reservation)
+                @packed = packed
+                return
+              end
+            ensure
+              packed_col.release
+            end
+          end
+          build_bytes(cols, row_count, reservation, pool)
+        end
+
+        # Yields the column to look up in `dense` or `flat` for the rows of `probe`.
+        def with_probe_keys(probe : Arrow::RecordBatch, keys : Array(Int32), pool : Arrow::MemoryPool, &)
+          packed = @packed
+          return yield probe[keys[0]] unless packed
+          packed_col = packed.pack_probe(keys.map { |idx| probe[idx] }, probe.row_count, pool)
+          begin
+            yield packed_col
+          ensure
+            packed_col.release
+          end
+        end
+
+        def release : Nil
+          @bytes.try(&.release)
+          @bytes = nil
+          @dense = nil
+          @flat = nil
+        end
+
+        private def build_integer(col : Arrow::ColumnArray, row_count : Int32, reservation : Arrow::MemoryReservation) : Bool
+          if dense = DenseIntJoinIndex.try_build(col, row_count) { |bytes| reservation.grow(bytes) }
+            @dense = dense
+            @unique_keys = dense.unique_keys?
+            true
+          elsif flat = FlatIntJoinIndex.try_build(col, row_count) { |bytes| reservation.grow(bytes) }
+            @flat = flat
+            @unique_keys = flat.unique_keys?
+            true
+          else
+            false
+          end
+        end
+
+        private def build_bytes(
+          cols : Array(Arrow::ColumnArray),
+          row_count : Int32,
+          reservation : Arrow::MemoryReservation,
+          pool : Arrow::MemoryPool,
+        ) : Nil
+          first = cols[0]
+          keys = raw_key? && first.is_a?(Arrow::Utf8ViewArray) ? first : Arrow::RowEncoder.encode(cols, row_count, pool)
+          begin
+            reservation.grow(BytesJoinIndex.size_bytes(row_count))
+            nullable = cols.select { |col| col.null_count > 0 }
+            index = BytesJoinIndex.new(keys, row_count, pool) { |row| nullable.any?(&.null?(row)) }
+          rescue ex
+            keys.release if keys.is_a?(Arrow::EncodedRows)
+            raise ex
+          end
+          @bytes = index
+          @unique_keys = index.unique_keys?
+        end
+      end
+
       # Coordinates a single-partition build side shared safely across `P > 1`
       # probe partitions. Executes `build_plan.execute(0, context)` exactly ONCE
       # under `@build_mutex`, exposes the read-only hash table & retained build
@@ -505,31 +998,30 @@ module Querious
       # resources when the final probe partition finishes or closes.
       private class SharedBuildCoordinator
         getter build_batch : Arrow::RecordBatch? = nil
-        getter table : Querious::FlatGroupTable? = nil
-        getter dense_index : DenseIntJoinIndex? = nil
-        getter small_index : SmallIntJoinIndex? = nil
-        getter build_rows_by_group = [] of Array(Int32)
-        getter single_build_rows = [] of UInt32
-        getter? unique_build_keys = true
+        getter index : JoinIndex? = nil
         getter? spilled_mode = false
         getter build_part_spills : Array(Array(SpillFile))
-        getter right_matched : Array(Bool)? = nil
+        # Whether each build row matched any probe row. Shared by all probe
+        # partitions, which only ever set entries, so it needs no lock.
+        getter build_matched : Array(Bool)? = nil
+        # Context to execute the probe side with. The same for all of its
+        # partitions, as operators identify a run by it.
+        getter probe_context : TaskContext
 
+        @runtime_filters : Array({RuntimeFilterSource, RuntimeFilterSlot})
         @build_plan : ExecutionPlan
         @build_keys : Array(Int32)
-        @join_type : JoinType
-        @build_left : Bool
+        @track_build_rows : Bool
         @context : TaskContext
         @pool : Arrow::MemoryPool
         @cancellation : CancellationToken
         @disk : DiskManager?
         @spill_budget : Int64?
         @on_cleanup : Proc(Nil)
-        @single_raw_key : Bool = false
+        @probe_kinds : Array(Arrow::TypeKind)
         @reservation : Arrow::MemoryReservation
 
         @build_mutex = Sync::Mutex.new
-        @matched_mutex = Sync::Mutex.new
         @state_mutex = Sync::Mutex.new
         @built = false
         @build_error : Exception? = nil
@@ -539,18 +1031,25 @@ module Querious
         @finished_streams : Int32 = 0
         @startup_failed : Bool = false
         @released = Atomic(Bool).new(false)
+        @build_started = Atomic(Bool).new(false)
 
         def initialize(
           @build_plan,
           @build_keys,
           probe_schema : Arrow::Schema,
           probe_keys : Array(Int32),
-          @join_type,
-          @build_left,
+          @track_build_rows,
           total_probe_partitions : Int32,
           @context,
+          runtime_filters : Array(RuntimeFilterSource),
           @on_cleanup,
         )
+          @runtime_filters = runtime_filters.map { |source| {source, RuntimeFilterSlot.new} }
+          @probe_context = if @runtime_filters.empty?
+                             @context
+                           else
+                             @context.with_runtime_filters(@runtime_filters.to_h { |(source, slot)| {source.id, slot} })
+                           end
           @pool = @context.memory_pool
           @cancellation = @context.cancellation
           @disk = @context.disk_manager
@@ -559,11 +1058,7 @@ module Querious
           @total_partitions = total_probe_partitions
           @build_part_spills = Array(Array(SpillFile)).new(HashJoinStream::SPILL_PARTITIONS) { [] of SpillFile }
 
-          if @build_keys.size == 1 && probe_keys.size == 1
-            bt = @build_plan.schema[@build_keys[0]].data_type
-            pt = probe_schema[probe_keys[0]].data_type
-            @single_raw_key = (bt.kind == pt.kind) && HashJoinStream.raw_key_supported?(bt)
-          end
+          @probe_kinds = probe_keys.map { |idx| probe_schema[idx].data_type.kind }
         end
 
         def register_attempt! : Nil
@@ -588,6 +1083,18 @@ module Querious
           release_all! if should_release
         end
 
+        # Begins building in the background, so the builds of a chain of joins
+        # overlap instead of each waiting for the join above it to ask for rows.
+        def start_build! : Nil
+          return if @build_started.swap(true)
+          @context.spawn_work do
+            ensure_built!
+            Workers.wake(@total_partitions)
+          rescue
+            # Kept in `@build_error` and raised to every probe partition.
+          end
+        end
+
         def ensure_built! : Nil
           @build_mutex.synchronize do
             if err = @build_error
@@ -601,20 +1108,27 @@ module Querious
               @build_error = ex
               release_build_resources!
               raise ex
+            ensure
+              skip_runtime_filters
             end
           end
         end
 
-        def mark_right_matched(build_indices : Array(Int32)) : Nil
-          return unless rm = @right_matched
-          @matched_mutex.synchronize do
-            build_indices.each do |br|
-              rm[br] = true if br >= 0
-            end
+        # Publishes the keys of the build side, or those of none if `batch` is `nil`.
+        private def publish_runtime_filters(batch : Arrow::RecordBatch?) : Nil
+          @runtime_filters.each do |source, slot|
+            filter = batch ? RuntimeFilter.build(batch[@build_keys[source.key]]) : RuntimeFilter.none
+            filter.try { |f| @reservation.grow(f.size_bytes) }
+            slot.resolve(filter)
           end
         end
 
-        def finish_partition(emit_unmatched : Bool, &block : Arrow::RecordBatch, Array(Bool) -> Nil) : Nil
+        # Lets scans that still wait for a filter go on without one.
+        private def skip_runtime_filters : Nil
+          @runtime_filters.each { |(_, slot)| slot.resolve(nil) }
+        end
+
+        def finish_partition(emit_build_rows : Bool, &block : Arrow::RecordBatch, Array(Bool) -> Nil) : Nil
           is_normal_last = false
           should_release = false
           @state_mutex.synchronize do
@@ -629,8 +1143,8 @@ module Querious
 
           if should_release
             begin
-              if is_normal_last && emit_unmatched && (bb = @build_batch) && (rm = @right_matched)
-                yield bb, rm
+              if is_normal_last && emit_build_rows && (bb = @build_batch) && (matched = @build_matched)
+                yield bb, matched
               end
             ensure
               release_all!
@@ -650,9 +1164,9 @@ module Querious
           chunks = [] of Arrow::RecordBatch
           build_bytes = 0_i64
           budget = @spill_budget
-          # Multi-partition Grace spill is supported for joins that do not need
-          # cross-partition unmatched-right tracking.
-          allow_spill = !@disk.nil? && !budget.nil? && !(!@build_left && (@join_type.right? || @join_type.full?))
+          # Multi-partition Grace spill is supported for joins that do not need to
+          # track matched build rows across partitions.
+          allow_spill = !@disk.nil? && !budget.nil? && !@track_build_rows
 
           begin
             bstream.each_batch do |b|
@@ -660,6 +1174,10 @@ module Querious
               if b.empty?
                 b.release
                 next
+              end
+              if @released.get
+                b.release
+                return
               end
 
               if @spilled_mode
@@ -684,7 +1202,7 @@ module Querious
             end
 
             return if @spilled_mode
-            return if chunks.empty?
+            return publish_runtime_filters(nil) if chunks.empty?
 
             dense = if chunks.size == 1 && !chunks[0].filtered?
                       chunks[0].retain
@@ -700,105 +1218,17 @@ module Querious
 
         private def build_index_from_batch!(dense : Arrow::RecordBatch) : Nil
           @build_batch = dense
-          if !@build_left && (@join_type.right? || @join_type.full?)
-            @right_matched = Array(Bool).new(dense.row_count, false)
-          end
-
-          if @single_raw_key && (dense_idx = DenseIntJoinIndex.try_build(dense[@build_keys[0]], dense.row_count))
-            meta_bytes = ((dense_idx.span + 1).to_i64 + dense.row_count.to_i64) * sizeof(Int32)
-            @reservation.grow(meta_bytes) if meta_bytes > 0
-            @dense_index = dense_idx
-            @unique_build_keys = dense_idx.unique_keys?
-            @table = nil
-            return
-          end
-
-          if @single_raw_key && (small_idx = SmallIntJoinIndex.try_build(dense[@build_keys[0]], dense.row_count))
-            meta_bytes = small_idx.capacity.to_i64 * (sizeof(UInt64) + sizeof(Int32)) + dense.row_count.to_i64 * sizeof(Int32)
-            @reservation.grow(meta_bytes) if meta_bytes > 0
-            @small_index = small_idx
-            @unique_build_keys = small_idx.unique_keys?
-            @table = nil
-            return
-          end
-
-          meta_bytes = dense.row_count.to_i64 * 16_i64
-          @reservation.grow(meta_bytes) if meta_bytes > 0
-
-          tbl = Querious::FlatGroupTable.new(Math.max(64, dense.row_count * 2), pool: @pool)
-          @table = tbl
-
-          if @single_raw_key
-            build_single_raw(dense[@build_keys[0]], dense.row_count, tbl)
-          else
-            key_cols = @build_keys.map { |idx| dense[idx] }
-            encoded = Arrow::RowEncoder.encode(key_cols, dense.row_count, @pool)
-            begin
-              dense.row_count.times do |r|
-                next if key_cols.any? { |c| c.null?(r) }
-                ptr = encoded.row_ptr(r)
-                len = encoded.row_len(r)
-                h = Arrow::RowEncoder.hash_bytes(ptr, len)
-                gid, inserted = tbl.find_or_insert(ptr, len, h)
-                record_build_row(gid, inserted, r)
-              end
-            ensure
-              encoded.release
-            end
-          end
-        end
-
-        private def build_single_raw(col : Arrow::ColumnArray, row_count : Int32, tbl : Querious::FlatGroupTable) : Nil
-          has_nulls = col.null_count > 0
-          case col
-          when Arrow::Utf8ViewArray
-            row_count.times do |r|
-              next if has_nulls && col.null?(r)
-              raw = col.raw_bytes(r)
-              h = Arrow::RowEncoder.hash_bytes(raw.to_unsafe, raw.size)
-              gid, inserted = tbl.find_or_insert(raw.to_unsafe, raw.size, h)
-              record_build_row(gid, inserted, r)
-            end
-          when Arrow::Int64Array  then insert_prim_keys(col, row_count, tbl, has_nulls)
-          when Arrow::UInt64Array then insert_prim_keys(col, row_count, tbl, has_nulls)
-          when Arrow::Int32Array  then insert_prim_keys(col, row_count, tbl, has_nulls)
-          when Arrow::UInt32Array then insert_prim_keys(col, row_count, tbl, has_nulls)
-          end
-        end
-
-        private def insert_prim_keys(col : Arrow::PrimitiveArray(T), row_count : Int32, tbl : Querious::FlatGroupTable, has_nulls : Bool) : Nil forall T
-          ptr = col.values_ptr
-          row_count.times do |r|
-            next if has_nulls && col.null?(r)
-            p = (ptr + r).as(Pointer(UInt8))
-            h = HashJoinStream.hash_prim(ptr[r])
-            gid, inserted = tbl.find_or_insert(p, sizeof(T), h)
-            record_build_row(gid, inserted, r)
-          end
-        end
-
-        @[AlwaysInline]
-        private def record_build_row(gid : Int32, inserted : Bool, row : Int32) : Nil
-          if inserted
-            @build_rows_by_group << [row]
-            @single_build_rows << row.to_u32
-          else
-            @unique_build_keys = false
-            @build_rows_by_group[gid] << row
-          end
+          publish_runtime_filters(dense)
+          @build_matched = Array(Bool).new(dense.row_count, false) if @track_build_rows
+          @index = JoinIndex.build(dense, @build_keys, @probe_kinds, @reservation, @pool)
         end
 
         private def release_build_resources! : Nil
           @build_batch.try(&.release)
           @build_batch = nil
-          @table.try(&.release)
-          @table = nil
-          @dense_index = nil
-          @small_index = nil
-          @build_rows_by_group.clear
-          @single_build_rows.clear
-          @unique_build_keys = true
-          @right_matched = nil
+          @index.try(&.release)
+          @index = nil
+          @build_matched = nil
           @reservation.release
           if disk = @disk
             @build_part_spills.each do |list|
@@ -810,7 +1240,13 @@ module Querious
 
         private def release_all! : Nil
           return if @released.swap(true)
-          release_build_resources!
+          skip_runtime_filters
+          # Taking the mutex waits for a build that is still running, which stops
+          # at its next batch, and keeps one that has not begun from starting.
+          @build_mutex.synchronize do
+            @built = true
+            release_build_resources!
+          end
           @on_cleanup.call
         end
       end
@@ -835,12 +1271,20 @@ module Querious
         @shared_build : SharedBuildCoordinator?
         @preserve_dictionary : Bool
         @output_projection : Array(Int32)?
+        @filter : JoinFilter?
+        # The join type as seen from the probe side: `Left` keeps unmatched probe
+        # rows and `Right` unmatched build rows, whichever input each one is.
+        @view : JoinType
+        # What probing itself has to do; the rest happens in `finish_probe`.
+        @probe_type : JoinType
+        @track_build_rows : Bool
+        # Whether only build rows are emitted, once probing has finished.
+        @emit_build_only : Bool
         @out_is_build : Array(Bool)
         @out_col_idx : Array(Int32)
         @has_projected_build_cols : Bool
         @shared_released = Atomic(Bool).new(false)
         @reservation : Arrow::MemoryReservation
-        @single_raw_key : Bool = false
 
         @built = false
         @spilled_mode = false
@@ -849,13 +1293,8 @@ module Querious
         @probe_part_spills = Array(Array(SpillFile)).new(SPILL_PARTITIONS) { [] of SpillFile }
         @closed = Atomic(Bool).new(false)
         @build_batch : Arrow::RecordBatch? = nil
-        @table : Querious::FlatGroupTable? = nil
-        @dense_index : DenseIntJoinIndex? = nil
-        @small_index : SmallIntJoinIndex? = nil
-        @build_rows_by_group = [] of Array(Int32)
-        @single_build_rows = [] of UInt32
-        @unique_build_keys = true
-        @right_matched : Array(Bool)? = nil
+        @index : JoinIndex? = nil
+        @build_matched : Array(Bool)? = nil
         @ready = Deque(StreamMessage).new
 
         def initialize(
@@ -875,14 +1314,21 @@ module Querious
           @shared_build = nil,
           @preserve_dictionary = false,
           @output_projection = nil,
+          @filter = nil,
         )
+          # With a filter, probing yields every key match and `apply_filter` then
+          # applies the actual join semantics.
+          @view = if @build_left && @join_type.left?
+                    JoinType::Right
+                  elsif @build_left && @join_type.right?
+                    JoinType::Left
+                  else
+                    @join_type
+                  end
+          @emit_build_only = @build_left && (@join_type.left_semi? || @join_type.left_anti?)
+          @track_build_rows = @emit_build_only || @view.right? || @view.full?
+          @probe_type = @filter || @emit_build_only ? JoinType::Inner : @view
           @reservation = Arrow::MemoryReservation.new(@pool)
-          if @left_keys.size == 1 && @right_keys.size == 1
-            lt = @left_schema[@left_keys[0]].data_type
-            rt = @right_schema[@right_keys[0]].data_type
-            @single_raw_key = (lt.kind == rt.kind) && HashJoinStream.raw_key_supported?(lt)
-          end
-
           left_width = @left_schema.size
           if proj = @output_projection
             @out_is_build = Array(Bool).new(proj.size)
@@ -912,25 +1358,6 @@ module Querious
             end
           end
           @has_projected_build_cols = @out_is_build.any?
-        end
-
-        def self.raw_key_supported?(dt : Arrow::DataType) : Bool
-          case dt.kind
-          when .utf8_view?, .int64?, .uint64?, .int32?, .uint32?, .timestamp?, .duration?, .date32?
-            true
-          else
-            false
-          end
-        end
-
-        @[AlwaysInline]
-        def self.hash_prim(v : T) : UInt64 forall T
-          h = v.to_u64! ^ 0x9e3779b97f4a7c15_u64
-          h ^= h >> 30
-          h &*= 0xbf58476d1ce4e5b9_u64
-          h ^= h >> 27
-          h &*= 0x94d049bb133111eb_u64
-          h ^ (h >> 31)
         end
 
         def self.partition_batch_to_disk(
@@ -1043,10 +1470,9 @@ module Querious
             case msg
             when EndOfStream
               if coord = @shared_build
-                want_unmatched = !@build_left && (@join_type.right? || @join_type.full?)
-                release_shared_partition!(emit_unmatched: want_unmatched)
+                release_shared_partition!(emit_build_rows: @track_build_rows)
               else
-                emit_unmatched_right if !@build_left && (@join_type.right? || @join_type.full?)
+                emit_tracked_build_rows
                 release_build_state
               end
               @ready << EndOfStream.new
@@ -1071,7 +1497,7 @@ module Querious
           return if @closed.swap(true)
           release_build_state
           cleanup_grace_spills
-          release_shared_partition!(emit_unmatched: false)
+          release_shared_partition!(emit_build_rows: false)
           until @ready.empty?
             msg = @ready.shift
             msg.release if msg.is_a?(Arrow::RecordBatch)
@@ -1080,17 +1506,16 @@ module Querious
           @right_stream.try(&.close)
         end
 
-        private def release_shared_partition!(emit_unmatched : Bool) : Nil
+        private def release_shared_partition!(emit_build_rows : Bool) : Nil
           if coord = @shared_build
             return if @shared_released.swap(true)
             unless @spilled_mode
               @build_batch = nil
-              @table = nil
-              @dense_index = nil
-              @small_index = nil
+              @index = nil
+              @build_matched = nil
             end
-            coord.finish_partition(emit_unmatched) do |bb, rm|
-              emit_unmatched_right_from(bb, rm)
+            coord.finish_partition(emit_build_rows) do |bb, matched|
+              emit_build_rows(bb, matched)
             end
           end
         end
@@ -1114,12 +1539,8 @@ module Querious
               end
             else
               @build_batch = coord.build_batch
-              @table = coord.table
-              @dense_index = coord.dense_index
-              @small_index = coord.small_index
-              @build_rows_by_group = coord.build_rows_by_group
-              @single_build_rows = coord.single_build_rows
-              @unique_build_keys = coord.unique_build_keys?
+              @index = coord.index
+              @build_matched = coord.build_matched
             end
             return
           end
@@ -1190,55 +1611,10 @@ module Querious
         end
 
         private def build_index_from_batch!(dense : Arrow::RecordBatch) : Nil
-          bkeys = build_keys
           @build_batch = dense
-          if !@build_left && (@join_type.right? || @join_type.full?)
-            @right_matched = Array(Bool).new(dense.row_count, false)
-          end
-
-          if @single_raw_key && (dense_idx = DenseIntJoinIndex.try_build(dense[bkeys[0]], dense.row_count))
-            meta_bytes = ((dense_idx.span + 1).to_i64 + dense.row_count.to_i64) * sizeof(Int32)
-            @reservation.grow(meta_bytes) if meta_bytes > 0
-            @dense_index = dense_idx
-            @unique_build_keys = dense_idx.unique_keys?
-            @table = nil
-            return
-          end
-
-          if @single_raw_key && (small_idx = SmallIntJoinIndex.try_build(dense[bkeys[0]], dense.row_count))
-            meta_bytes = small_idx.capacity.to_i64 * (sizeof(UInt64) + sizeof(Int32)) + dense.row_count.to_i64 * sizeof(Int32)
-            @reservation.grow(meta_bytes) if meta_bytes > 0
-            @small_index = small_idx
-            @unique_build_keys = small_idx.unique_keys?
-            @table = nil
-            return
-          end
-
-          # Reserve estimated hash table metadata overhead against MemoryPool
-          meta_bytes = dense.row_count.to_i64 * 16_i64
-          @reservation.grow(meta_bytes) if meta_bytes > 0
-
-          tbl = Querious::FlatGroupTable.new(Math.max(64, dense.row_count * 2), pool: @pool)
-          @table = tbl
-
-          if @single_raw_key
-            build_single_raw(dense[bkeys[0]], dense.row_count, tbl)
-          else
-            key_cols = bkeys.map { |idx| dense[idx] }
-            encoded = Arrow::RowEncoder.encode(key_cols, dense.row_count, @pool)
-            begin
-              dense.row_count.times do |r|
-                next if any_null?(key_cols, r)
-                ptr = encoded.row_ptr(r)
-                len = encoded.row_len(r)
-                h = Arrow::RowEncoder.hash_bytes(ptr, len)
-                gid, inserted = tbl.find_or_insert(ptr, len, h)
-                record_build_row(gid, inserted, r)
-              end
-            ensure
-              encoded.release
-            end
-          end
+          @build_matched = Array(Bool).new(dense.row_count, false) if @track_build_rows
+          probe_kinds = probe_keys.map { |idx| probe_schema[idx].data_type.kind }
+          @index = JoinIndex.build(dense, build_keys, probe_kinds, @reservation, @pool)
         end
 
         private def partition_batch_to_disk(
@@ -1308,7 +1684,7 @@ module Querious
                 end
               end
 
-              emit_unmatched_right if !@build_left && (@join_type.right? || @join_type.full?)
+              emit_tracked_build_rows
             ensure
               release_build_state
             end
@@ -1316,7 +1692,7 @@ module Querious
 
           if @ready.empty?
             cleanup_grace_spills
-            release_shared_partition!(emit_unmatched: false)
+            release_shared_partition!(emit_build_rows: false)
             return EndOfStream.new
           end
           @ready.shift
@@ -1337,164 +1713,74 @@ module Querious
           end
         end
 
-        private def build_single_raw(col : Arrow::ColumnArray, row_count : Int32, tbl : Querious::FlatGroupTable) : Nil
-          has_nulls = col.null_count > 0
-          case col
-          when Arrow::Utf8ViewArray
-            row_count.times do |r|
-              next if has_nulls && col.null?(r)
-              raw = col.raw_bytes(r)
-              h = Arrow::RowEncoder.hash_bytes(raw.to_unsafe, raw.size)
-              gid, inserted = tbl.find_or_insert(raw.to_unsafe, raw.size, h)
-              record_build_row(gid, inserted, r)
-            end
-          when Arrow::Int64Array
-            insert_prim_keys(col, row_count, tbl, has_nulls)
-          when Arrow::UInt64Array
-            insert_prim_keys(col, row_count, tbl, has_nulls)
-          when Arrow::Int32Array
-            insert_prim_keys(col, row_count, tbl, has_nulls)
-          when Arrow::UInt32Array
-            insert_prim_keys(col, row_count, tbl, has_nulls)
-          end
-        end
-
-        private def insert_prim_keys(col : Arrow::PrimitiveArray(T), row_count : Int32, tbl : Querious::FlatGroupTable, has_nulls : Bool) : Nil forall T
-          ptr = col.values_ptr
-          row_count.times do |r|
-            next if has_nulls && col.null?(r)
-            p = (ptr + r).as(Pointer(UInt8))
-            h = hash_prim(ptr[r])
-            gid, inserted = tbl.find_or_insert(p, sizeof(T), h)
-            record_build_row(gid, inserted, r)
-          end
-        end
-
-        @[AlwaysInline]
-        private def record_build_row(gid : Int32, inserted : Bool, row : Int32) : Nil
-          if inserted
-            @build_rows_by_group << [row]
-            @single_build_rows << row.to_u32
-          else
-            @unique_build_keys = false
-            @build_rows_by_group[gid] << row
-          end
-        end
-
-        @[AlwaysInline]
-        private def hash_prim(v : T) : UInt64 forall T
-          h = v.to_u64! ^ 0x9e3779b97f4a7c15_u64
-          h ^= h >> 30
-          h &*= 0xbf58476d1ce4e5b9_u64
-          h ^= h >> 27
-          h &*= 0x94d049bb133111eb_u64
-          h ^ (h >> 31)
-        end
-
         private def probe_batch(raw_probe : Arrow::RecordBatch) : Arrow::RecordBatch?
           probe = raw_probe.filtered? ? Arrow::Kernels.compact(raw_probe, @pool) : raw_probe.retain
           begin
             row_count = probe.row_count
             pkeys = probe_keys
+            unique_inner = @join_type.inner? && @filter.nil?
 
-            # Direct-indexed O(1) fast path for dense integer keys (span <= 65_536):
+            # Direct-indexed O(1) fast path for dense integer keys:
             # zero hashing, zero FlatGroupTable probing!
-            if dense_idx = @dense_index
-              if @join_type.inner? && dense_idx.unique_keys?
-                return probe_inner_unique_dense(probe, probe[pkeys[0]], row_count, dense_idx)
+            index = @index
+            if index && (dense_idx = index.dense)
+              if unique_inner && dense_idx.unique_keys?
+                return index.with_probe_keys(probe, pkeys, @pool) do |keys|
+                  probe_inner_unique_dense(probe, keys, row_count, dense_idx)
+                end
               end
 
               probe_indices = Array(Int32).new(row_count)
               build_indices = Array(Int32).new(row_count)
-              probe_is_identity = probe_dense_general(probe[pkeys[0]], row_count, dense_idx, probe_indices, build_indices)
-              return nil if probe_indices.empty?
-              if (coord = @shared_build) && !@spilled_mode && !@build_left && (@join_type.right? || @join_type.full?)
-                coord.mark_right_matched(build_indices)
+              probe_is_identity = index.with_probe_keys(probe, pkeys, @pool) do |keys|
+                probe_dense_general(keys, row_count, dense_idx, probe_indices, build_indices)
               end
-              probe_is_identity = false unless probe_indices.size == row_count
-              return materialize_join_output(probe, @build_batch, probe_indices, build_indices, probe_is_identity)
+              return finish_probe(probe, probe_indices, build_indices, probe_is_identity)
             end
 
-            # L1-resident open-addressed flat hash table for sparse small integer keys (<= 256 build rows):
-            # 1 multiply-shift hash + L1 flat probe, bypassing FlatGroupTable completely!
-            if small_idx = @small_index
-              if @join_type.inner? && small_idx.unique_keys?
-                return probe_inner_unique_small(probe, probe[pkeys[0]], row_count, small_idx)
+            # Open-addressed flat hash table for sparse integer keys:
+            # 1 multiply-shift hash + flat probe, bypassing FlatGroupTable completely!
+            if index && (flat_idx = index.flat)
+              if unique_inner && flat_idx.unique_keys?
+                return index.with_probe_keys(probe, pkeys, @pool) do |keys|
+                  probe_inner_unique_flat(probe, keys, row_count, flat_idx)
+                end
               end
 
               probe_indices = Array(Int32).new(row_count)
               build_indices = Array(Int32).new(row_count)
-              probe_is_identity = probe_small_general(probe[pkeys[0]], row_count, small_idx, probe_indices, build_indices)
-              return nil if probe_indices.empty?
-              if (coord = @shared_build) && !@spilled_mode && !@build_left && (@join_type.right? || @join_type.full?)
-                coord.mark_right_matched(build_indices)
+              probe_is_identity = index.with_probe_keys(probe, pkeys, @pool) do |keys|
+                probe_flat_general(keys, row_count, flat_idx, probe_indices, build_indices)
               end
-              probe_is_identity = false unless probe_indices.size == row_count
-              return materialize_join_output(probe, @build_batch, probe_indices, build_indices, probe_is_identity)
+              return finish_probe(probe, probe_indices, build_indices, probe_is_identity)
             end
 
-            # Fast zero-GC path for INNER JOIN with unique build keys & single raw key:
+            # Fast zero-GC path for INNER JOIN with unique build keys & single string key:
             # writes directly into off-GC SelectionVector buffers (zero GC Array(Int32)#push,
             # zero nested Array derefs, uses Kernels.take without ValidityBitmapBuilder!).
-            if @join_type.inner? && @unique_build_keys && @single_raw_key
-              tbl = @table
-              return nil if tbl.nil? || tbl.empty?
-              return probe_inner_unique_fast(probe, probe[pkeys[0]], row_count, tbl)
+            if unique_inner && (index.nil? || (index.unique_keys? && index.raw_key?))
+              return nil unless bytes_idx = index.try(&.bytes)
+              return probe_inner_unique_utf8(probe, probe[pkeys[0]].as(Arrow::Utf8ViewArray), row_count, bytes_idx)
             end
 
             probe_indices = Array(Int32).new(row_count)
             build_indices = Array(Int32).new(row_count)
             probe_is_identity = true
 
-            if (tbl = @table) && !tbl.empty?
-              if @single_raw_key
-                probe_is_identity = probe_single_raw(probe[pkeys[0]], row_count, tbl, probe_indices, build_indices)
+            if index && (bytes_idx = index.bytes)
+              if index.raw_key?
+                keys = probe[pkeys[0]].as(Arrow::Utf8ViewArray)
+                has_nulls = keys.null_count > 0
+                probe_is_identity = probe_bytes_general(row_count, bytes_idx, probe_indices, build_indices) do |pr|
+                  has_nulls && keys.null?(pr) ? nil : keys.raw_bytes(pr)
+                end
               else
                 key_cols = pkeys.map { |idx| probe[idx] }
+                nullable = key_cols.select { |col| col.null_count > 0 }
                 encoded = Arrow::RowEncoder.encode(key_cols, row_count, @pool)
                 begin
-                  row_count.times do |pr|
-                    if any_null?(key_cols, pr)
-                      probe_is_identity = false
-                      if !@build_left && (@join_type.left? || @join_type.full?)
-                        probe_indices << pr
-                        build_indices << -1
-                      elsif !@build_left && @join_type.left_anti?
-                        probe_indices << pr
-                      end
-                      next
-                    end
-
-                    ptr = encoded.row_ptr(pr)
-                    len = encoded.row_len(pr)
-                    h = Arrow::RowEncoder.hash_bytes(ptr, len)
-
-                    if gid = tbl.find(ptr, len, h)
-                      matches = @build_rows_by_group[gid]
-                      probe_is_identity = false if matches.size != 1
-                      case @join_type
-                      when .left_semi?
-                        probe_indices << pr
-                      when .left_anti?
-                        probe_is_identity = false
-                      else
-                        matches.each do |br|
-                          probe_indices << pr
-                          build_indices << br
-                          if rm = @right_matched
-                            rm[br] = true
-                          end
-                        end
-                      end
-                    else
-                      probe_is_identity = false
-                      if !@build_left && (@join_type.left? || @join_type.full?)
-                        probe_indices << pr
-                        build_indices << -1
-                      elsif !@build_left && @join_type.left_anti?
-                        probe_indices << pr
-                      end
-                    end
+                  probe_is_identity = probe_bytes_general(row_count, bytes_idx, probe_indices, build_indices) do |pr|
+                    nullable.any?(&.null?(pr)) ? nil : encoded.row_bytes(pr)
                   end
                 ensure
                   encoded.release
@@ -1502,26 +1788,124 @@ module Querious
               end
             else
               probe_is_identity = false
-              if !@build_left && (@join_type.left? || @join_type.full?)
+              if @probe_type.left? || @probe_type.full?
                 row_count.times do |pr|
                   probe_indices << pr
                   build_indices << -1
                 end
                 probe_is_identity = true
-              elsif !@build_left && @join_type.left_anti?
+              elsif @probe_type.left_anti?
                 row_count.times { |pr| probe_indices << pr }
                 probe_is_identity = true
               end
             end
 
-            return nil if probe_indices.empty?
-            if (coord = @shared_build) && !@spilled_mode && !@build_left && (@join_type.right? || @join_type.full?)
-              coord.mark_right_matched(build_indices)
-            end
-            probe_is_identity = false unless probe_indices.size == row_count
-            materialize_join_output(probe, @build_batch, probe_indices, build_indices, probe_is_identity)
+            finish_probe(probe, probe_indices, build_indices, probe_is_identity)
           ensure
             probe.release
+          end
+        end
+
+        # Applies the residual filter, records matched build rows, and gathers output columns.
+        private def finish_probe(
+          probe : Arrow::RecordBatch,
+          probe_indices : Array(Int32),
+          build_indices : Array(Int32),
+          probe_is_identity : Bool,
+        ) : Arrow::RecordBatch?
+          if filter = @filter
+            probe_indices, build_indices = apply_filter(filter, probe, probe_indices, build_indices)
+            # Unless probe rows can repeat while others are missing, having as many
+            # output rows as probe rows means each appears exactly once.
+            probe_is_identity = !(@view.right? || @view.inner?)
+          end
+          if @emit_build_only
+            if matched = @build_matched
+              build_indices.each { |br| matched[br] = true }
+            end
+            return nil
+          end
+          return nil if probe_indices.empty?
+          probe_is_identity = false unless probe_indices.size == probe.row_count
+          materialize_join_output(probe, @build_batch, probe_indices, build_indices, probe_is_identity)
+        end
+
+        # Reduces key matches (grouped by ascending probe row) to those passing
+        # `filter`, recording the build rows among them if needed, then adds or
+        # drops probe rows as the join type requires.
+        private def apply_filter(
+          filter : JoinFilter,
+          probe : Arrow::RecordBatch,
+          probe_indices : Array(Int32),
+          build_indices : Array(Int32),
+        ) : {Array(Int32), Array(Int32)}
+          passed = probe_indices.empty? ? [] of Bool : evaluate_filter(filter, probe, probe_indices, build_indices)
+          semi = @view.left_semi? && !@emit_build_only
+          anti = @view.left_anti? && !@emit_build_only
+          keep_unmatched = @view.left? || @view.full?
+          out_probe = Array(Int32).new(probe.row_count)
+          out_build = Array(Int32).new(semi || anti ? 0 : probe.row_count)
+          pair = 0
+          probe.row_count.times do |pr|
+            matched = false
+            while pair < probe_indices.size && probe_indices.unsafe_fetch(pair) == pr
+              if passed.unsafe_fetch(pair)
+                matched = true
+                unless semi || anti
+                  br = build_indices.unsafe_fetch(pair)
+                  out_probe << pr
+                  out_build << br
+                  @build_matched.try { |matched_rows| matched_rows[br] = true }
+                end
+              end
+              pair += 1
+            end
+            if semi ? matched : (anti && !matched)
+              out_probe << pr
+            elsif keep_unmatched && !matched
+              out_probe << pr
+              out_build << -1
+            end
+          end
+          {out_probe, out_build}
+        end
+
+        # Returns whether each candidate pair satisfies `filter` (NULL counts as false).
+        private def evaluate_filter(
+          filter : JoinFilter,
+          probe : Arrow::RecordBatch,
+          probe_indices : Array(Int32),
+          build_indices : Array(Int32),
+        ) : Array(Bool)
+          build = @build_batch.not_nil!
+          pairs = probe_indices.size
+          cols = Array(Arrow::ColumnArray).new(filter.schema.size)
+          begin
+            left, left_rows, right, right_rows = probe, probe_indices, build, build_indices
+            left, left_rows, right, right_rows = right, right_rows, left, left_rows if @build_left
+            filter.left_indices.each { |ci| cols << Arrow::Kernels.take_nullable(left[ci], left_rows, @pool) }
+            filter.right_indices.each { |ci| cols << Arrow::Kernels.take_nullable(right[ci], right_rows, @pool) }
+            candidates = Arrow::RecordBatch.new(filter.schema, cols, pairs, nil)
+          rescue ex
+            cols.each(&.release)
+            raise ex
+          end
+
+          begin
+            raw = filter.predicate.evaluate(candidates, @pool)
+            begin
+              dense = Querious.materialize_if_constant(raw, @pool)
+              begin
+                mask = dense.as(Arrow::BooleanArray)
+                Array(Bool).new(pairs) { |i| mask.valid?(i) && mask.raw_value(i) }
+              ensure
+                dense.release unless dense.same?(raw)
+              end
+            ensure
+              raw.release
+            end
+          ensure
+            candidates.release
           end
         end
 
@@ -1587,11 +1971,11 @@ module Querious
           end
         end
 
-        private def probe_inner_unique_small(
+        private def probe_inner_unique_flat(
           probe : Arrow::RecordBatch,
           col : Arrow::ColumnArray,
           row_count : Int32,
-          small_idx : SmallIntJoinIndex,
+          flat_idx : FlatIntJoinIndex,
         ) : Arrow::RecordBatch?
           probe_sel_buf = Arrow::AlignedBuffer.allocate(row_count * sizeof(UInt32), pool: @pool, zero: false)
           build_sel_buf = Arrow::AlignedBuffer.allocate(row_count * sizeof(UInt32), pool: @pool, zero: false)
@@ -1604,13 +1988,13 @@ module Querious
           begin
             out_n = case col
                     when Arrow::Int64Array
-                      probe_inner_unique_small_typed(col, row_count, small_idx, p_ptr, b_ptr, has_nulls)
+                      probe_inner_unique_flat_typed(col, row_count, flat_idx, p_ptr, b_ptr, has_nulls)
                     when Arrow::Int32Array
-                      probe_inner_unique_small_typed(col, row_count, small_idx, p_ptr, b_ptr, has_nulls)
+                      probe_inner_unique_flat_typed(col, row_count, flat_idx, p_ptr, b_ptr, has_nulls)
                     when Arrow::UInt64Array
-                      probe_inner_unique_small_typed(col, row_count, small_idx, p_ptr, b_ptr, has_nulls)
+                      probe_inner_unique_flat_typed(col, row_count, flat_idx, p_ptr, b_ptr, has_nulls)
                     when Arrow::UInt32Array
-                      probe_inner_unique_small_typed(col, row_count, small_idx, p_ptr, b_ptr, has_nulls)
+                      probe_inner_unique_flat_typed(col, row_count, flat_idx, p_ptr, b_ptr, has_nulls)
                     else
                       0
                     end
@@ -1649,19 +2033,19 @@ module Querious
           end
         end
 
-        private def probe_inner_unique_small_typed(
+        private def probe_inner_unique_flat_typed(
           col : Arrow::PrimitiveArray(T),
           row_count : Int32,
-          small_idx : SmallIntJoinIndex,
+          flat_idx : FlatIntJoinIndex,
           p_ptr : Pointer(UInt32),
           b_ptr : Pointer(UInt32),
           has_nulls : Bool,
         ) : Int32 forall T
           ptr = col.values_ptr
-          keys_ptr = small_idx.keys.to_unsafe
-          heads_ptr = small_idx.heads.to_unsafe
-          mask = small_idx.mask
-          shift = small_idx.shift
+          keys_ptr = flat_idx.keys.to_unsafe
+          heads_ptr = flat_idx.heads.to_unsafe
+          mask = flat_idx.mask
+          shift = flat_idx.shift
           out_n = 0
 
           if has_nulls
@@ -1669,7 +2053,7 @@ module Querious
             while pr < row_count
               unless col.null?(pr)
                 k = DenseIntJoinIndex.to_u64_key(ptr[pr])
-                slot = ((k &* SmallIntJoinIndex::FIB_MULT) >> shift).to_i32
+                slot = ((k &* FlatIntJoinIndex::FIB_MULT) >> shift).to_i32
                 loop do
                   br = heads_ptr[slot]
                   break if br < 0
@@ -1688,7 +2072,7 @@ module Querious
             pr = 0
             while pr < row_count
               k = DenseIntJoinIndex.to_u64_key(ptr[pr])
-              slot = ((k &* SmallIntJoinIndex::FIB_MULT) >> shift).to_i32
+              slot = ((k &* FlatIntJoinIndex::FIB_MULT) >> shift).to_i32
               loop do
                 br = heads_ptr[slot]
                 break if br < 0
@@ -1707,43 +2091,43 @@ module Querious
           out_n
         end
 
-        private def probe_small_general(
+        private def probe_flat_general(
           col : Arrow::ColumnArray,
           row_count : Int32,
-          small_idx : SmallIntJoinIndex,
+          flat_idx : FlatIntJoinIndex,
           probe_indices : Array(Int32),
           build_indices : Array(Int32),
         ) : Bool
           has_nulls = col.null_count > 0
           case col
           when Arrow::Int64Array
-            probe_small_general_typed(col, row_count, small_idx, probe_indices, build_indices, has_nulls)
+            probe_flat_general_typed(col, row_count, flat_idx, probe_indices, build_indices, has_nulls)
           when Arrow::Int32Array
-            probe_small_general_typed(col, row_count, small_idx, probe_indices, build_indices, has_nulls)
+            probe_flat_general_typed(col, row_count, flat_idx, probe_indices, build_indices, has_nulls)
           when Arrow::UInt64Array
-            probe_small_general_typed(col, row_count, small_idx, probe_indices, build_indices, has_nulls)
+            probe_flat_general_typed(col, row_count, flat_idx, probe_indices, build_indices, has_nulls)
           when Arrow::UInt32Array
-            probe_small_general_typed(col, row_count, small_idx, probe_indices, build_indices, has_nulls)
+            probe_flat_general_typed(col, row_count, flat_idx, probe_indices, build_indices, has_nulls)
           else
             false
           end
         end
 
-        private def probe_small_general_typed(
+        private def probe_flat_general_typed(
           col : Arrow::PrimitiveArray(T),
           row_count : Int32,
-          small_idx : SmallIntJoinIndex,
+          flat_idx : FlatIntJoinIndex,
           probe_indices : Array(Int32),
           build_indices : Array(Int32),
           has_nulls : Bool,
         ) : Bool forall T
           ident = true
-          is_inner = @join_type.inner?
-          is_left_or_full = !@build_left && (@join_type.left? || @join_type.full?)
-          is_left_anti = !@build_left && @join_type.left_anti?
+          is_inner = @probe_type.inner?
+          is_left_or_full = @probe_type.left? || @probe_type.full?
+          is_left_anti = @probe_type.left_anti?
           ptr = col.values_ptr
-          next_ptr = small_idx.next_row.to_unsafe
-          rm = @right_matched
+          next_ptr = flat_idx.next_row.to_unsafe
+          rm = @build_matched
 
           pr = 0
           while pr < row_count
@@ -1760,7 +2144,7 @@ module Querious
               next
             end
 
-            br = small_idx.find_head(DenseIntJoinIndex.to_u64_key(ptr[pr]))
+            br = flat_idx.find_head(DenseIntJoinIndex.to_u64_key(ptr[pr]))
             if br >= 0
               if is_inner
                 nxt = next_ptr[br]
@@ -1776,7 +2160,7 @@ module Querious
                   end
                 end
               else
-                case @join_type
+                case @probe_type
                 when .left_semi?
                   probe_indices << pr
                 when .left_anti?
@@ -1980,15 +2364,15 @@ module Querious
           has_nulls : Bool,
         ) : Bool forall T
           ident = true
-          is_inner = @join_type.inner?
-          is_left_or_full = !@build_left && (@join_type.left? || @join_type.full?)
-          is_left_anti = !@build_left && @join_type.left_anti?
+          is_inner = @probe_type.inner?
+          is_left_or_full = @probe_type.left? || @probe_type.full?
+          is_left_anti = @probe_type.left_anti?
           ptr = col.values_ptr
           head_ptr = dense_idx.head.to_unsafe
           next_ptr = dense_idx.next_row.to_unsafe
           min_k = dense_idx.min_key
           span_u = dense_idx.span
-          rm = @right_matched
+          rm = @build_matched
 
           pr = 0
           while pr < row_count
@@ -2022,7 +2406,7 @@ module Querious
                   end
                 end
               else
-                case @join_type
+                case @probe_type
                 when .left_semi?
                   probe_indices << pr
                 when .left_anti?
@@ -2053,11 +2437,11 @@ module Querious
           ident
         end
 
-        private def probe_inner_unique_fast(
+        private def probe_inner_unique_utf8(
           probe : Arrow::RecordBatch,
-          col : Arrow::ColumnArray,
+          col : Arrow::Utf8ViewArray,
           row_count : Int32,
-          tbl : Querious::FlatGroupTable,
+          index : BytesJoinIndex,
         ) : Arrow::RecordBatch?
           probe_sel_buf = Arrow::AlignedBuffer.allocate(row_count * sizeof(UInt32), pool: @pool, zero: false)
           build_sel_buf = Arrow::AlignedBuffer.allocate(row_count * sizeof(UInt32), pool: @pool, zero: false)
@@ -2065,54 +2449,41 @@ module Querious
           build_buf_owned = true
           p_ptr = probe_sel_buf.as_ptr(UInt32)
           b_ptr = build_sel_buf.as_ptr(UInt32)
-          single_ptr = @single_build_rows.to_unsafe
           has_nulls = col.null_count > 0
           out_n = 0
 
           begin
-            case col
-            when Arrow::Utf8ViewArray
-              vptr = col.views_ptr
-              has_last = false
-              last_v = Arrow::StringView.new
-              last_found = false
-              last_br = 0_u32
-              row_count.times do |pr|
-                next if has_nulls && col.null?(pr)
-                sv = vptr[pr]
-                if has_last && sv.length == last_v.length && sv.prefix == last_v.prefix && sv.word_a == last_v.word_a && sv.word_b == last_v.word_b
-                  if last_found
-                    p_ptr[out_n] = pr.to_u32
-                    b_ptr[out_n] = last_br
-                    out_n += 1
-                  end
-                  next
-                end
-                raw = col.raw_bytes(pr)
-                h = Arrow::RowEncoder.hash_bytes(raw.to_unsafe, raw.size)
-                if gid = tbl.find(raw.to_unsafe, raw.size, h)
-                  br = single_ptr[gid]
+            vptr = col.views_ptr
+            has_last = false
+            last_v = Arrow::StringView.new
+            last_found = false
+            last_br = 0_u32
+            row_count.times do |pr|
+              next if has_nulls && col.null?(pr)
+              sv = vptr[pr]
+              if has_last && sv.length == last_v.length && sv.prefix == last_v.prefix && sv.word_a == last_v.word_a && sv.word_b == last_v.word_b
+                if last_found
                   p_ptr[out_n] = pr.to_u32
-                  b_ptr[out_n] = br
+                  b_ptr[out_n] = last_br
                   out_n += 1
-                  has_last = true
-                  last_v = sv
-                  last_found = true
-                  last_br = br
-                else
-                  has_last = true
-                  last_v = sv
-                  last_found = false
                 end
+                next
               end
-            when Arrow::Int64Array
-              out_n = probe_inner_unique_prim(col, row_count, tbl, single_ptr, p_ptr, b_ptr, has_nulls)
-            when Arrow::UInt64Array
-              out_n = probe_inner_unique_prim(col, row_count, tbl, single_ptr, p_ptr, b_ptr, has_nulls)
-            when Arrow::Int32Array
-              out_n = probe_inner_unique_prim(col, row_count, tbl, single_ptr, p_ptr, b_ptr, has_nulls)
-            when Arrow::UInt32Array
-              out_n = probe_inner_unique_prim(col, row_count, tbl, single_ptr, p_ptr, b_ptr, has_nulls)
+              found = index.find(col.raw_bytes(pr))
+              if found >= 0
+                br = found.to_u32!
+                p_ptr[out_n] = pr.to_u32
+                b_ptr[out_n] = br
+                out_n += 1
+                has_last = true
+                last_v = sv
+                last_found = true
+                last_br = br
+              else
+                has_last = true
+                last_v = sv
+                last_found = false
+              end
             end
 
             if out_n == 0
@@ -2149,222 +2520,64 @@ module Querious
           end
         end
 
-        private def probe_inner_unique_prim(
-          col : Arrow::PrimitiveArray(T),
+        # Looks up the key the block returns for every probe row, `nil` if it is NULL.
+        private def probe_bytes_general(
           row_count : Int32,
-          tbl : Querious::FlatGroupTable,
-          single_ptr : Pointer(UInt32),
-          p_ptr : Pointer(UInt32),
-          b_ptr : Pointer(UInt32),
-          has_nulls : Bool,
-        ) : Int32 forall T
-          ptr = col.values_ptr
-          out_n = 0
-          if has_nulls
-            row_count.times do |pr|
-              next if col.null?(pr)
-              p = (ptr + pr).as(Pointer(UInt8))
-              h = hash_prim(ptr[pr])
-              if gid = tbl.find(p, sizeof(T), h)
-                p_ptr[out_n] = pr.to_u32
-                b_ptr[out_n] = single_ptr[gid]
-                out_n += 1
-              end
-            end
-          else
-            row_count.times do |pr|
-              p = (ptr + pr).as(Pointer(UInt8))
-              h = hash_prim(ptr[pr])
-              if gid = tbl.find(p, sizeof(T), h)
-                p_ptr[out_n] = pr.to_u32
-                b_ptr[out_n] = single_ptr[gid]
-                out_n += 1
-              end
-            end
-          end
-          out_n
-        end
-
-        private def probe_single_raw(
-          col : Arrow::ColumnArray,
-          row_count : Int32,
-          tbl : Querious::FlatGroupTable,
+          index : BytesJoinIndex,
           probe_indices : Array(Int32),
           build_indices : Array(Int32),
-        ) : Bool
-          has_nulls = col.null_count > 0
-          case col
-          when Arrow::Utf8ViewArray
-            probe_utf8_raw(col, row_count, tbl, probe_indices, build_indices, has_nulls)
-          when Arrow::Int64Array
-            probe_prim_raw(col, row_count, tbl, probe_indices, build_indices, has_nulls)
-          when Arrow::UInt64Array
-            probe_prim_raw(col, row_count, tbl, probe_indices, build_indices, has_nulls)
-          when Arrow::Int32Array
-            probe_prim_raw(col, row_count, tbl, probe_indices, build_indices, has_nulls)
-          when Arrow::UInt32Array
-            probe_prim_raw(col, row_count, tbl, probe_indices, build_indices, has_nulls)
-          else
-            false
-          end
-        end
-
-        private def probe_utf8_raw(
-          col : Arrow::Utf8ViewArray,
-          row_count : Int32,
-          tbl : Querious::FlatGroupTable,
-          probe_indices : Array(Int32),
-          build_indices : Array(Int32),
-          has_nulls : Bool,
+          & : Int32 -> Bytes?
         ) : Bool
           ident = true
-          is_inner = @join_type.inner?
+          matched = @filter.nil? ? @build_matched : nil
+          semi = @probe_type.left_semi?
+          anti = @probe_type.left_anti?
+          outer = @probe_type.left? || @probe_type.full?
           row_count.times do |pr|
-            if has_nulls && col.null?(pr)
-              ident = false
-              unless is_inner
-                if !@build_left && (@join_type.left? || @join_type.full?)
-                  probe_indices << pr
-                  build_indices << -1
-                elsif !@build_left && @join_type.left_anti?
-                  probe_indices << pr
-                end
-              end
-              next
-            end
-
-            raw = col.raw_bytes(pr)
-            h = Arrow::RowEncoder.hash_bytes(raw.to_unsafe, raw.size)
-            if gid = tbl.find(raw.to_unsafe, raw.size, h)
-              matches = @build_rows_by_group[gid]
-              if is_inner
-                if matches.size == 1
-                  probe_indices << pr
-                  build_indices << matches[0]
-                else
-                  ident = false
-                  matches.each do |br|
-                    probe_indices << pr
-                    build_indices << br
-                  end
-                end
+            key = yield pr
+            br = key ? index.find(key) : -1
+            if br < 0
+              if outer
+                probe_indices << pr
+                build_indices << -1
+              elsif anti
+                probe_indices << pr
               else
-                ident = false if matches.size != 1
-                case @join_type
-                when .left_semi?
-                  probe_indices << pr
-                when .left_anti?
-                  ident = false
-                else
-                  matches.each do |br|
-                    probe_indices << pr
-                    build_indices << br
-                    if rm = @right_matched
-                      rm[br] = true
-                    end
-                  end
-                end
+                ident = false
               end
-            else
+            elsif semi
+              probe_indices << pr
+            elsif anti
               ident = false
-              unless is_inner
-                if !@build_left && (@join_type.left? || @join_type.full?)
-                  probe_indices << pr
-                  build_indices << -1
-                elsif !@build_left && @join_type.left_anti?
-                  probe_indices << pr
-                end
+            else
+              ident = false if index.next_row(br) >= 0
+              while br >= 0
+                probe_indices << pr
+                build_indices << br
+                matched[br] = true if matched
+                br = index.next_row(br)
               end
             end
           end
           ident
         end
 
-        private def probe_prim_raw(
-          col : Arrow::PrimitiveArray(T),
-          row_count : Int32,
-          tbl : Querious::FlatGroupTable,
-          probe_indices : Array(Int32),
-          build_indices : Array(Int32),
-          has_nulls : Bool,
-        ) : Bool forall T
-          ident = true
-          is_inner = @join_type.inner?
-          ptr = col.values_ptr
-          row_count.times do |pr|
-            if has_nulls && col.null?(pr)
-              ident = false
-              unless is_inner
-                if !@build_left && (@join_type.left? || @join_type.full?)
-                  probe_indices << pr
-                  build_indices << -1
-                elsif !@build_left && @join_type.left_anti?
-                  probe_indices << pr
-                end
-              end
-              next
-            end
-
-            p = (ptr + pr).as(Pointer(UInt8))
-            h = hash_prim(ptr[pr])
-            if gid = tbl.find(p, sizeof(T), h)
-              matches = @build_rows_by_group[gid]
-              if is_inner
-                if matches.size == 1
-                  probe_indices << pr
-                  build_indices << matches[0]
-                else
-                  ident = false
-                  matches.each do |br|
-                    probe_indices << pr
-                    build_indices << br
-                  end
-                end
-              else
-                ident = false if matches.size != 1
-                case @join_type
-                when .left_semi?
-                  probe_indices << pr
-                when .left_anti?
-                  ident = false
-                else
-                  matches.each do |br|
-                    probe_indices << pr
-                    build_indices << br
-                    if rm = @right_matched
-                      rm[br] = true
-                    end
-                  end
-                end
-              end
-            else
-              ident = false
-              unless is_inner
-                if !@build_left && (@join_type.left? || @join_type.full?)
-                  probe_indices << pr
-                  build_indices << -1
-                elsif !@build_left && @join_type.left_anti?
-                  probe_indices << pr
-                end
-              end
-            end
-          end
-          ident
-        end
-
-        private def emit_unmatched_right : Nil
+        # Emits the build rows this join still owes when it does not share its build
+        # side with other partitions.
+        private def emit_tracked_build_rows : Nil
+          return unless @track_build_rows
           build = @build_batch
-          rm = @right_matched
-          return unless build && rm
-          emit_unmatched_right_from(build, rm)
+          matched = @build_matched
+          emit_build_rows(build, matched) if build && matched
         end
 
-        private def emit_unmatched_right_from(build : Arrow::RecordBatch, rm : Array(Bool)) : Nil
-          right_indices = [] of Int32
-          rm.each_with_index do |matched, rr|
-            right_indices << rr unless matched
-          end
-          return if right_indices.empty?
+        # Emits the matched rows of `build` for a semi join, or the unmatched ones
+        # otherwise, with NULLs for any probe columns.
+        private def emit_build_rows(build : Arrow::RecordBatch, matched : Array(Bool)) : Nil
+          wanted = @join_type.left_semi?
+          rows = [] of Int32
+          matched.each_with_index { |flag, row| rows << row if flag == wanted }
+          return if rows.empty?
 
           out_n_cols = @out_is_build.size
           cols = Array(Arrow::ColumnArray).new(out_n_cols)
@@ -2373,13 +2586,13 @@ module Querious
             while i < out_n_cols
               ci = @out_col_idx.unsafe_fetch(i)
               if @out_is_build.unsafe_fetch(i)
-                cols << Arrow::Kernels.take_nullable(build.columns.unsafe_fetch(ci), right_indices, @pool)
+                cols << Arrow::Kernels.take_nullable(build.columns.unsafe_fetch(ci), rows, @pool)
               else
-                cols << null_array_for(@left_schema[ci].data_type, right_indices.size)
+                cols << null_array_for(probe_schema[ci].data_type, rows.size)
               end
               i += 1
             end
-            @ready << Arrow::RecordBatch.new(@schema, cols, right_indices.size, nil)
+            @ready << Arrow::RecordBatch.new(@schema, cols, rows.size, nil)
           rescue ex
             cols.each(&.release)
             raise ex
@@ -2400,7 +2613,7 @@ module Querious
           can_dict_build = false
           if @preserve_dictionary && @has_projected_build_cols && (b = build) && b.row_count > 0 && b.row_count <= 4096 && out_len >= b.row_count * 4
             if !(@join_type.left_semi? || @join_type.left_anti?) &&
-               (@join_type.inner? || @join_type.right? || !build_indices.includes?(-1))
+               (@view.inner? || @view.right? || !build_indices.includes?(-1))
               has_dict_col = false
               i = 0
               while i < out_n_cols
@@ -2463,24 +2676,15 @@ module Querious
         end
 
         @[AlwaysInline]
-        private def any_null?(cols : Array(Arrow::ColumnArray), row : Int32) : Bool
-          cols.any? { |c| c.null?(row) }
-        end
-
         private def release_build_state : Nil
           if @shared_build.nil? || @spilled_mode
             @build_batch.try(&.release)
-            @table.try(&.release)
-            @build_rows_by_group.clear
-            @single_build_rows.clear
+            @index.try(&.release)
             @reservation.release
           end
           @build_batch = nil
-          @table = nil
-          @dense_index = nil
-          @small_index = nil
-          @unique_build_keys = true
-          @right_matched = nil
+          @index = nil
+          @build_matched = nil
         end
       end
     end
