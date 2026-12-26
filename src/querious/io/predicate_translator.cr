@@ -249,7 +249,7 @@ module Querious
         when .float64?
           lit.cast_to(Arrow::DataType.float64).value.as(Float64)
         when .decimal128?
-          lit.cast_to(dt).value.as(Int128)
+          decimal_predicate_value(lit, dt)
         when .boolean?
           lit.value.as?(Bool)
         when .utf8_view?
@@ -261,6 +261,28 @@ module Querious
         end
       rescue CastError | OverflowError
         nil
+      end
+
+      # Largest precision at which distinct decimals always stay distinct as `Float64`.
+      private MAX_FLOAT_SAFE_PRECISION = 15
+
+      # Returns `lit` as an unscaled value of the decimal type `dt`, or `nil`
+      # unless the conversion is exact: rounding the literal could skip row
+      # groups that contain matching rows.
+      private def decimal_predicate_value(lit : ScalarValue, dt : Arrow::DataType) : Int128?
+        value = lit.value
+        if value.is_a?(Float32 | Float64)
+          # The filter itself compares these as `Float64`.
+          float = value.to_f64
+          scale = dt.decimal_scale.to_i32
+          return nil if scale < 0 || dt.decimal_precision > MAX_FLOAT_SAFE_PRECISION
+          power = 10.0 ** scale
+          unscaled = (float * power).round
+          return nil unless unscaled.abs <= 1e15 && unscaled / power == float
+          return unscaled.to_i128
+        end
+        converted = lit.cast_to(dt)
+        converted.value.as?(Int128) if converted.cast_to(lit.data_type).value == value
       end
     end
 

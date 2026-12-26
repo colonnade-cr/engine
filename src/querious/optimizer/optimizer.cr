@@ -25,6 +25,13 @@ module Querious
 
     # Rewrites `plan` into an equivalent (ideally more efficient) `LogicalPlan`.
     abstract def rewrite(plan : LogicalPlan) : LogicalPlan
+
+    # Whether to run this rule only on the optimizer's first pass. Rules that add
+    # to the plan instead of simplifying it need this, or they would add the same
+    # thing again on every pass.
+    def once? : Bool
+      false
+    end
   end
 
   # Fixed-point rule-based logical optimizer.
@@ -50,6 +57,9 @@ module Querious
         OptimizerRules::UnwrapCastInComparison.new,
         OptimizerRules::EliminateDuplicatedExpr.new,
         OptimizerRules::EliminateOuterJoin.new,
+        OptimizerRules::PushJoinFilter.new,
+        OptimizerRules::DeriveDisjunctFilters.new,
+        OptimizerRules::ReorderCrossJoins.new,
         OptimizerRules::EliminateCrossJoin.new,
         OptimizerRules::FilterPushdown.new,
         OptimizerRules::CommonSubexprEliminate.new,
@@ -74,6 +84,7 @@ module Querious
       @max_passes.times do |pass|
         prev = current
         @rules.each do |rule|
+          next if pass > 0 && rule.once?
           current = rule.rewrite(current)
         end
         break if current.same?(prev)

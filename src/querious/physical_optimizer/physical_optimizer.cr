@@ -30,12 +30,16 @@ module Querious
     # Target row count per batch used by `CoalesceBatchesExec`.
     getter batch_size : Int32
 
+    # Returns `true` when operators may spill to disk to stay within a memory budget.
+    getter? spill : Bool
+
     # Creates a `PhysicalOptimizerConfig` with `target_partitions` (>= 1),
-    # optional `coalesce_batches`, and `batch_size` (>= 1).
+    # optional `coalesce_batches`, `batch_size` (>= 1), and whether to plan for `spill`.
     def initialize(
       @target_partitions : Int32 = 1,
       @coalesce_batches : Bool = false,
       @batch_size : Int32 = 8_192,
+      @spill : Bool = false,
     )
       raise ArgumentError.new("target_partitions must be >= 1") if @target_partitions < 1
       raise ArgumentError.new("batch_size must be >= 1") if @batch_size < 1
@@ -83,7 +87,8 @@ module Querious
 
     # Builds a `PhysicalOptimizer` pre-populated with Querious's standard rule
     # suite (validation, projection/limit/join pushdowns, two-phase aggregation,
-    # distribution/sorting enforcement, batch coalescing, and dictionary preservation).
+    # distribution/sorting enforcement, batch coalescing, dictionary preservation,
+    # and filtering inside scans).
     def self.default : PhysicalOptimizer
       new([
         PhysicalOptimizerRules::StreamingPlanValidator.new,
@@ -98,6 +103,8 @@ module Querious
         PhysicalOptimizerRules::EnforceSorting.new,
         PhysicalOptimizerRules::CoalesceBatches.new,
         PhysicalOptimizerRules::PushDictionaryPreservation.new,
+        PhysicalOptimizerRules::PushFilterIntoScan.new,
+        PhysicalOptimizerRules::PushRuntimeJoinFilters.new,
       ] of PhysicalOptimizerRule)
     end
 
@@ -346,7 +353,7 @@ module Querious
       end
     end
 
-    # Builds the hash table on the smaller input of an `Inner` `HashJoinExec`
+    # Builds the hash table on the smaller input of a `HashJoinExec`
     # based on `TableStatistics` / `estimated_row_count` while preserving output
     # column order.
     struct OptimizeJoinBuildSide
@@ -361,13 +368,13 @@ module Querious
         "optimize_join_build_side"
       end
 
-      # Rewrites `plan` bottom-up, flipping `Inner` hash joins to `build_left: true`
+      # Rewrites `plan` bottom-up, flipping hash joins to `build_left: true`
       # whenever the left input has a lower estimated build cost than the right.
       def optimize(plan : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
-        rewrite(plan)
+        rewrite(plan, config)
       end
 
-      private def rewrite(node : ExecutionPlan) : ExecutionPlan
+      private def rewrite(node : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
         kids = node.children
         current = if kids.empty?
                     node
@@ -375,7 +382,7 @@ module Querious
                     changed = false
                     new_kids = Array(ExecutionPlan).new(kids.size)
                     kids.each do |c|
-                      opt_c = rewrite(c)
+                      opt_c = rewrite(c, config)
                       changed = true unless opt_c.same?(c)
                       new_kids << opt_c
                     end
@@ -383,39 +390,42 @@ module Querious
                   end
 
         if current.is_a?(Physical::HashJoinExec) &&
-           current.join_type.inner? &&
            !current.build_left? &&
-           current.left.boundedness.bounded?
-          left_cost = estimate_build_cost(current.left)
-          right_cost = estimate_build_cost(current.right)
-          if left_cost && right_cost && left_cost < right_cost
-            return Physical::HashJoinExec.new(
-              current.left,
-              current.right,
-              current.left_key_indices,
-              current.right_key_indices,
-              current.join_type,
-              current.full_schema,
-              build_left: true,
-              preserve_dictionary: current.preserve_dictionary?,
-              output_projection: current.output_projection,
-            )
-          end
+           current.left.boundedness.bounded? &&
+           cheaper_build?(current.left, current.right)
+          flipped = Physical::HashJoinExec.new(
+            current.left,
+            current.right,
+            current.left_key_indices,
+            current.right_key_indices,
+            current.join_type,
+            current.full_schema,
+            build_left: true,
+            preserve_dictionary: current.preserve_dictionary?,
+            output_projection: current.output_projection,
+            filter: current.filter,
+          )
+          # Joins that track which build rows matched cannot spill, so when memory
+          # is limited keep whatever the join could do before.
+          return flipped unless config.spill? && flipped.tracks_build_rows? && !current.tracks_build_rows?
         end
 
         current
       end
 
-      private def estimate_build_cost(plan : ExecutionPlan) : Int64?
-        if st = plan.statistics
-          if bytes = st.total_byte_size
-            return bytes
-          end
-          if rows = st.row_count
-            return rows
-          end
-        end
-        plan.estimated_row_count
+      # Compares byte sizes when both inputs report them, and row counts otherwise.
+      private def cheaper_build?(candidate : ExecutionPlan, current : ExecutionPlan) : Bool
+        candidate_bytes = candidate.statistics.try(&.total_byte_size)
+        current_bytes = current.statistics.try(&.total_byte_size)
+        return candidate_bytes < current_bytes if candidate_bytes && current_bytes
+
+        candidate_rows = estimate_rows(candidate)
+        current_rows = estimate_rows(current)
+        !candidate_rows.nil? && !current_rows.nil? && candidate_rows < current_rows
+      end
+
+      private def estimate_rows(plan : ExecutionPlan) : Int64?
+        plan.statistics.try(&.row_count) || plan.estimated_row_count
       end
     end
 
@@ -630,6 +640,7 @@ module Querious
           build_left: join.build_left?,
           preserve_dictionary: join.preserve_dictionary?,
           output_projection: composed,
+          filter: join.filter,
         )
       end
 
@@ -830,11 +841,9 @@ module Querious
 
         reqs = node.required_input_distribution
         changed = false
-        new_kids = Array(ExecutionPlan).new(kids.size)
-
+        opt_kids = Array(ExecutionPlan).new(kids.size)
         kids.each_with_index do |child, idx|
-          req = reqs[idx]
-          child_single_hint = case req
+          child_single_hint = case reqs[idx]
                               when Distribution::SinglePartition
                                 true
                               when Distribution::Unspecified
@@ -842,8 +851,14 @@ module Querious
                               else
                                 false
                               end
-          opt_child = enforce(child, config, single_partition_hint: child_single_hint)
+          opt_kids << enforce(child, config, single_partition_hint: child_single_hint)
+        end
 
+        max_partitions = opt_kids.max_of(&.output_partitions)
+        new_kids = Array(ExecutionPlan).new(kids.size)
+        kids.each_with_index do |child, idx|
+          req = reqs[idx]
+          opt_child = opt_kids[idx]
           adjusted = case req
                      when Distribution::SinglePartition
                        if opt_child.output_partitions > 1
@@ -872,9 +887,13 @@ module Querious
                          # partitions (e.g. 3 Vortex chunks -> 18 Final aggregate partitions,
                          # or a 1-partition bounded scan -> 18 partitions for a single-input
                          # HashAggregateExec where all keys already live on partition 0).
-                         eff_hash_parts = if opt_child.output_partitions > 1
+                         # Several inputs need the same partitions, or equal keys
+                         # would not meet.
+                         eff_hash_parts = if kids.size > 1
+                                            Math.min(config.target_partitions, max_partitions)
+                                          elsif opt_child.output_partitions > 1
                                             Math.min(config.target_partitions, opt_child.output_partitions)
-                                          elsif kids.size == 1 && opt_child.boundedness.bounded?
+                                          elsif opt_child.boundedness.bounded?
                                             1
                                           else
                                             config.target_partitions
@@ -884,6 +903,8 @@ module Querious
                              opt_child,
                              Partitioning::Hash.new(req.exprs, eff_hash_parts)
                            )
+                         elsif eff_hash_parts == 1 && opt_child.output_partitions > 1
+                           Physical::CoalescePartitionsExec.new(opt_child)
                          else
                            opt_child
                          end

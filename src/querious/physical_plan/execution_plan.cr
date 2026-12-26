@@ -351,12 +351,16 @@ module Querious
     # Builds a multi-core `RuntimeEnv` sized to `System.cpu_count`, using
     # `Fiber::ExecutionContext::Parallel` when compiled with `-Dexecution_context`.
     #
+    # Unless a `memory_pool` is given, creates one that keeps up to 32 MiB of
+    # released buffers per partition for reuse, as asking the operating system
+    # for them again is slow.
+    #
     # ```
     # env = Querious::RuntimeEnv.default_parallel(target_partitions: 8)
     # env.target_partitions # => 8
     # ```
     def self.default_parallel(
-      memory_pool : Arrow::MemoryPool = Arrow::MemoryPool.new,
+      memory_pool : Arrow::MemoryPool? = nil,
       target_partitions : Int32? = nil,
       disk_manager : DiskManager? = nil,
       spill_memory_budget : Int64? = nil,
@@ -371,7 +375,7 @@ module Querious
               Fiber::ExecutionContext.default
             {% end %}
       new(
-        memory_pool: memory_pool,
+        memory_pool: memory_pool || Arrow::MemoryPool.new(max_cache_bytes: parts.to_i64 * 32 * 1024 * 1024),
         execution_context: ctx,
         default_channel_capacity: default_channel_capacity,
         default_batch_size: default_batch_size,
@@ -423,6 +427,8 @@ module Querious
     @state_store : StateStore?
     @scanned_bytes = Atomic(Int64).new(0_i64)
     @query_memory_pool : Arrow::MemoryPool?
+    @root : TaskContext?
+    @runtime_filters : Hash(UInt64, Physical::RuntimeFilterSlot)?
 
     # Creates a `TaskContext` backed by `runtime_env` with optional per-query
     # cancellation, resource budgets, spill manager, and checkpoint state.
@@ -454,6 +460,75 @@ module Querious
                            else
                              nil
                            end
+    end
+
+    # Returns a context for running part of this query, whose `#cancellation` can
+    # be cancelled without stopping the rest. Everything else, including memory
+    # and scan accounting, is shared with this context.
+    #
+    # ```
+    # ctx = Querious::TaskContext.new
+    # scope = ctx.scoped
+    # scope.cancel
+    # ctx.cancelled?                 # => false
+    # scope.query_id == ctx.query_id # => true
+    # ```
+    def scoped : TaskContext
+      TaskContext.new(self, ScopedCancellationToken.new(@cancellation), @runtime_filters)
+    end
+
+    # Returns a context for running the probe side of a join, whose scans can
+    # look up the filters in `slots` by `Physical::RuntimeFilterSource#id`.
+    # Everything else is shared with this context, including `#cancellation`.
+    #
+    # ```
+    # slot = Querious::Physical::RuntimeFilterSlot.new
+    # probe = ctx.with_runtime_filters({1_u64 => slot})
+    # probe.runtime_filter(1_u64) # => slot
+    # ctx.runtime_filter(1_u64)   # => nil
+    # ```
+    def with_runtime_filters(slots : Hash(UInt64, Physical::RuntimeFilterSlot)) : TaskContext
+      known = @runtime_filters
+      TaskContext.new(self, @cancellation, known ? known.merge(slots) : slots)
+    end
+
+    # Returns the slot of runtime filter `id`, or `nil` if no enclosing join provides it.
+    #
+    # ```
+    # ctx.runtime_filter(1_u64) # => nil
+    # ```
+    def runtime_filter(id : UInt64) : Physical::RuntimeFilterSlot?
+      @runtime_filters.try(&.[id]?)
+    end
+
+    # :nodoc:
+    protected def initialize(
+      parent : TaskContext,
+      @cancellation : CancellationToken,
+      @runtime_filters : Hash(UInt64, Physical::RuntimeFilterSlot)?,
+    )
+      @root = parent.root
+      @runtime_env = parent.runtime_env
+      @max_groups = parent.max_groups
+      @query_timeout = parent.query_timeout
+      @disk_manager = parent.disk_manager
+      @spill_memory_budget = parent.spill_memory_budget
+      @scan_bytes_limit = parent.scan_bytes_limit
+      @memory_limit_bytes = parent.memory_limit_bytes
+      @state_store = parent.state_store
+      @restore_epoch = parent.restore_epoch
+      @query_memory_pool = parent.@query_memory_pool
+    end
+
+    # :nodoc:
+    protected def root : TaskContext
+      @root || self
+    end
+
+    # Identifies the query this context belongs to. Contexts from `#scoped` share
+    # the identifier of the context they were created from.
+    def query_id : UInt64
+      root.object_id
     end
 
     # Returns the query-scoped `Arrow::MemoryPool` if `memory_limit_bytes` was
@@ -499,12 +574,15 @@ module Querious
 
     # Returns the cumulative number of bytes scanned so far by this query.
     def scanned_bytes : Int64
-      @scanned_bytes.get
+      root.@scanned_bytes.get
     end
 
     # Atomically adds `bytes` to this query's scanned-byte total and raises
     # `ScanLimitError` if `scan_bytes_limit` is exceeded.
     def record_scan_bytes!(bytes : Int64) : Int64
+      if parent = @root
+        return parent.record_scan_bytes!(bytes)
+      end
       return @scanned_bytes.get if bytes <= 0_i64
       total = @scanned_bytes.add(bytes) + bytes
       if (limit = @scan_bytes_limit) && total > limit
@@ -524,7 +602,8 @@ module Querious
       end
     end
 
-    # Requests cooperative cancellation of this query with an optional `reason`.
+    # Requests cooperative cancellation of the work using this context, with an
+    # optional `reason`. For a context from `#scoped` that is only part of the query.
     def cancel(reason : String? = nil) : Nil
       @cancellation.cancel(reason)
     end
@@ -538,6 +617,73 @@ module Querious
     @[AlwaysInline]
     def check_cancelled! : Nil
       @cancellation.check!
+    end
+  end
+
+  # Size of a table column that a plan's output column comes from, ignoring any
+  # filters applied on the way.
+  #
+  # ```
+  # orders_key = Querious::ColumnDomain.new(rows: 1_500_i64, distinct: 1_500_i64)
+  # orders_key.unique? # => true
+  # ```
+  struct ColumnDomain
+    # Number of rows in the table.
+    getter rows : Int64
+
+    # Upper bound for the number of distinct values in the column.
+    getter distinct : Int64
+
+    # Creates a `ColumnDomain`.
+    def initialize(@rows : Int64, @distinct : Int64)
+    end
+
+    # Builds the domain of a column of a table with `rows` rows from its
+    # statistics, or returns `nil` if they do not bound its distinct values.
+    #
+    # ```
+    # stats = Querious::ColumnStatistics.new(distinct_count: 25_i64)
+    # Querious::ColumnDomain.from_statistics(10_000_i64, stats).try(&.distinct) # => 25
+    # ```
+    def self.from_statistics(rows : Int64, column : ColumnStatistics?) : ColumnDomain?
+      return nil unless column
+      distinct = column.distinct_count
+      if distinct.nil? && (min = integer(column.min_value)) && (max = integer(column.max_value)) && max >= min
+        distinct = Math.min(max - min, Int64::MAX.to_i128 - 1).to_i64 + 1
+      end
+      distinct ? new(rows, Math.min(distinct, rows)) : nil
+    end
+
+    private def self.integer(value : ScalarValue?) : Int128?
+      case v = value.try(&.value)
+      when Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64 then v.to_i128
+      end
+    end
+
+    # Whether the column looks like a key, with a different value in every row.
+    def unique? : Bool
+      @distinct >= @rows - @rows // 10
+    end
+
+    # Estimates the number of distinct keys to divide by when joining a column
+    # with this domain to one with `other`: the size of the referenced table if
+    # either looks like a key, or the larger number of distinct values otherwise.
+    #
+    # ```
+    # orders = Querious::ColumnDomain.new(1_500_i64, 1_500_i64)
+    # lineitem = Querious::ColumnDomain.new(6_000_i64, 1_500_i64)
+    # orders.join_size(lineitem) # => 1500
+    # ```
+    def join_size(other : ColumnDomain) : Int64
+      if unique? && other.unique?
+        Math.min(@rows, other.rows)
+      elsif unique?
+        @rows
+      elsif other.unique?
+        other.rows
+      else
+        Math.max(@distinct, other.distinct)
+      end
     end
   end
 
@@ -617,6 +763,17 @@ module Querious
       statistics.try(&.row_count)
     end
 
+    # Describes the table column that output column `index` comes from, before any
+    # filtering, or returns `nil` if that is unknown. Used to estimate how many
+    # rows a join on that column matches.
+    def column_domain(index : Int32) : ColumnDomain?
+      return nil unless children.empty?
+      stats = statistics
+      rows = stats.try(&.row_count)
+      return nil unless stats && rows
+      ColumnDomain.from_statistics(rows, stats.column(schema[index].name))
+    end
+
     # Hook for leaf scan operators to shard themselves across `target_partitions`.
     def with_target_partitions(target_partitions : Int32) : ExecutionPlan
       self
@@ -693,6 +850,28 @@ module Querious
         end
       end
       Arrow::Schema.new(fields)
+    end
+
+    # Hook for leaf scan operators to evaluate `predicate`, compiled against
+    # `#schema`, themselves. Returns a scan that emits only rows for which it is
+    # true, or `nil` if a separate filter is needed.
+    #
+    # Scans that can skip decoding the other columns of filtered rows override this.
+    #
+    # ```
+    # scan.with_row_filter(predicate) || Querious::Physical::FilterExec.new(scan, predicate)
+    # ```
+    def with_row_filter(predicate : PhysicalExpr) : ExecutionPlan?
+    end
+
+    # Hook for leaf scan operators to skip rows that cannot match a join above
+    # them. Returns a scan applying `target` too, or `nil` if it cannot.
+    #
+    # ```
+    # target = Querious::Physical::RuntimeFilterTarget.new(id, column: 0, selectivity: 0.1)
+    # scan.with_runtime_filter(target)
+    # ```
+    def with_runtime_filter(target : Physical::RuntimeFilterTarget) : ExecutionPlan?
     end
 
     # Returns a copy of this operator with its child plans replaced by `children`.

@@ -43,9 +43,29 @@ module Querious
         (@left.boundedness.unbounded? || @right.boundedness.unbounded?) ? Boundedness::Unbounded : Boundedness::Bounded
       end
 
-      # Requires a single partition for both left and right inputs.
+      # Accepts any partitioning for a bounded `UNION ALL`, and otherwise requires
+      # a single partition for both inputs.
       def required_input_distribution : Array(Distribution)
-        [Distribution::SinglePartition.new, Distribution::SinglePartition.new] of Distribution
+        Array(Distribution).new(2) { parallel? ? Distribution::Unspecified.new : Distribution::SinglePartition.new }
+      end
+
+      # Returns as many partitions as the input with the most has for a bounded
+      # `UNION ALL`, and otherwise one.
+      def output_partitioning : Partitioning
+        Partitioning::Unknown.new(parallel? ? Math.max(@left.output_partitions, @right.output_partitions) : 1)
+      end
+
+      # Returns the sum of the estimated input row counts for `UNION ALL`, or `nil`
+      # for `UNION` or if either is unknown.
+      def estimated_row_count : Int64?
+        return nil unless @all
+        left = @left.estimated_row_count
+        right = @right.estimated_row_count
+        left + right if left && right
+      end
+
+      private def parallel? : Bool
+        @all && boundedness.bounded?
       end
 
       # Returns the left and right child plans.
@@ -69,12 +89,12 @@ module Querious
         UnionExec.new(new_left, new_right, @schema, @all, enabled)
       end
 
-      # Executes the union on `partition`, streaming `#left` then `#right` and
-      # deduplicating rows when `#all?` is `false`.
+      # Executes the union on `partition`, streaming that partition of `#left` and
+      # then of `#right`, as far as they have it, and deduplicating rows when
+      # `#all?` is `false`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         UnionStream.new(
-          @left.execute(partition, context),
-          @right.execute(partition, context),
+          children.select { |input| partition < input.output_partitions }.map(&.execute(partition, context)),
           @schema,
           @all,
           context.memory_pool,
@@ -92,38 +112,33 @@ module Querious
 
       private class UnionStream < RecordBatchStream
         getter schema : Arrow::Schema
-        @left : RecordBatchStream
-        @right : RecordBatchStream
+        @inputs : Array(RecordBatchStream)
         @all : Bool
         @pool : Arrow::MemoryPool
         @cancellation : CancellationToken
         @preserve_dictionary : Bool
-        @phase = 0 # 0=left, 1=right, 2=done
+        # Index of the input being read.
+        @current = 0
         @seen : Querious::FlatGroupTable? = nil
         @closed = false
 
-        def initialize(@left, @right, @schema, @all, @pool, @cancellation, @preserve_dictionary = false)
+        def initialize(@inputs, @schema, @all, @pool, @cancellation, @preserve_dictionary = false)
           @seen = @all ? nil : Querious::FlatGroupTable.new(64, pool: @pool)
         end
 
         def next_message : StreamMessage
-          return EndOfStream.new if @closed || @phase == 2
-          @cancellation.check!
+          return EndOfStream.new if @closed
 
           loop do
             @cancellation.check!
-            stream = @phase == 0 ? @left : @right
+            unless stream = @inputs[@current]?
+              release_seen
+              return EndOfStream.new
+            end
             msg = stream.next_message
             case msg
             when EndOfStream
-              if @phase == 0
-                @phase = 1
-                next
-              else
-                @phase = 2
-                release_seen
-                return EndOfStream.new
-              end
+              @current += 1
             when Watermark
               next # emit only at very end or skip intermediate
             when Arrow::RecordBatch
@@ -153,8 +168,7 @@ module Querious
           return if @closed
           @closed = true
           release_seen
-          @left.close
-          @right.close
+          @inputs.each(&.close)
         end
 
         private def release_seen : Nil
@@ -201,9 +215,15 @@ module Querious
         Boundedness::Bounded
       end
 
-      # Requires a single partition for both left and right inputs.
+      # Requires equal rows of both inputs in the same partition: hash partitioning
+      # by all columns, or a single partition if the inputs need casts.
       def required_input_distribution : Array(Distribution)
-        [Distribution::SinglePartition.new, Distribution::SinglePartition.new] of Distribution
+        SetOpHelper.required_distribution(@left, @right, @schema)
+      end
+
+      # Returns the partitioning of the inputs.
+      def output_partitioning : Partitioning
+        SetOpHelper.output_partitioning(@left, @right)
       end
 
       # Returns the left and right child plans.
@@ -219,13 +239,14 @@ module Querious
       # Executes the hash intersection on `partition`, building a hash table over
       # `#right` and probing batches from `#left`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
-        IntersectStream.new(
+        SetMembershipStream.new(
           @left.execute(partition, context),
           @right.execute(partition, context),
           @schema,
           @all,
           context.memory_pool,
-          context.cancellation
+          context.cancellation,
+          except: false
         )
       end
 
@@ -234,150 +255,6 @@ module Querious
         write_line(io, indent, @all ? "IntersectExec(ALL)" : "IntersectExec(DISTINCT)")
         @left.describe(io, indent + 1)
         @right.describe(io, indent + 1)
-      end
-
-      private class IntersectStream < RecordBatchStream
-        getter schema : Arrow::Schema
-        @left : RecordBatchStream
-        @right : RecordBatchStream
-        @all : Bool
-        @pool : Arrow::MemoryPool
-        @cancellation : CancellationToken
-        @built = false
-        @right_tbl : Querious::FlatGroupTable? = nil
-        @right_counts = [] of Int64
-        @emitted_tbl : Querious::FlatGroupTable? = nil
-        @closed = false
-        @done = false
-
-        def initialize(@left, @right, @schema, @all, @pool, @cancellation)
-        end
-
-        def next_message : StreamMessage
-          return EndOfStream.new if @closed || @done
-          @cancellation.check!
-          build_right unless @built
-
-          loop do
-            @cancellation.check!
-            msg = @left.next_message
-            case msg
-            when EndOfStream
-              @done = true
-              release_state
-              return EndOfStream.new
-            when Watermark
-              next
-            when Arrow::RecordBatch
-              begin
-                next if msg.empty?
-                coerced = SetOpHelper.coerce_batch(msg, @schema, @pool)
-                begin
-                  if result = filter_intersect(coerced)
-                    return result
-                  end
-                ensure
-                  coerced.release
-                end
-              ensure
-                msg.release
-              end
-            else
-              return msg
-            end
-          end
-        end
-
-        def close : Nil
-          return if @closed
-          @closed = true
-          release_state
-          @left.close
-          @right.close
-        end
-
-        private def build_right : Nil
-          @built = true
-          tbl = Querious::FlatGroupTable.new(64, pool: @pool)
-          @right_tbl = tbl
-          @emitted_tbl = Querious::FlatGroupTable.new(64, pool: @pool) unless @all
-
-          @right.each_batch do |b|
-            @cancellation.check!
-            begin
-              next if b.empty?
-              coerced = SetOpHelper.coerce_batch(b, @schema, @pool)
-              begin
-                encoded = Arrow::RowEncoder.encode(coerced.columns, coerced.row_count, @pool)
-                begin
-                  coerced.row_count.times do |r|
-                    ptr = encoded.row_ptr(r)
-                    len = encoded.row_len(r)
-                    h = Arrow::RowEncoder.hash_bytes(ptr, len)
-                    gid, inserted = tbl.find_or_insert(ptr, len, h)
-                    if inserted
-                      @right_counts << 1_i64
-                    else
-                      @right_counts[gid] += 1_i64
-                    end
-                  end
-                ensure
-                  encoded.release
-                end
-              ensure
-                coerced.release
-              end
-            ensure
-              b.release
-            end
-          end
-        end
-
-        private def filter_intersect(batch : Arrow::RecordBatch) : Arrow::RecordBatch?
-          rtbl = @right_tbl
-          return nil if rtbl.nil? || rtbl.empty?
-
-          encoded = Arrow::RowEncoder.encode(batch.columns, batch.row_count, @pool)
-          keep = [] of UInt32
-          begin
-            batch.row_count.times do |r|
-              ptr = encoded.row_ptr(r)
-              len = encoded.row_len(r)
-              h = Arrow::RowEncoder.hash_bytes(ptr, len)
-              if gid = rtbl.find(ptr, len, h)
-                if @all
-                  if @right_counts[gid] > 0_i64
-                    @right_counts[gid] -= 1_i64
-                    keep << r.to_u32
-                  end
-                else
-                  if etbl = @emitted_tbl
-                    _, inserted = etbl.find_or_insert(ptr, len, h)
-                    keep << r.to_u32 if inserted
-                  end
-                end
-              end
-            end
-          ensure
-            encoded.release
-          end
-
-          return nil if keep.empty?
-          sel = Arrow::SelectionVector.from_indices(keep, pool: @pool)
-          begin
-            cols = batch.columns.map { |c| Arrow::Kernels.take(c, sel, @pool) }
-            Arrow::RecordBatch.new(@schema, cols, keep.size, nil)
-          ensure
-            sel.release
-          end
-        end
-
-        private def release_state : Nil
-          @right_tbl.try(&.release)
-          @right_tbl = nil
-          @emitted_tbl.try(&.release)
-          @emitted_tbl = nil
-        end
       end
     end
 
@@ -418,9 +295,15 @@ module Querious
         Boundedness::Bounded
       end
 
-      # Requires a single partition for both left and right inputs.
+      # Requires equal rows of both inputs in the same partition: hash partitioning
+      # by all columns, or a single partition if the inputs need casts.
       def required_input_distribution : Array(Distribution)
-        [Distribution::SinglePartition.new, Distribution::SinglePartition.new] of Distribution
+        SetOpHelper.required_distribution(@left, @right, @schema)
+      end
+
+      # Returns the partitioning of the inputs.
+      def output_partitioning : Partitioning
+        SetOpHelper.output_partitioning(@left, @right)
       end
 
       # Returns the left and right child plans.
@@ -436,13 +319,14 @@ module Querious
       # Executes the hash set difference on `partition`, materializing `#right`
       # and emitting unmatched rows from `#left`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
-        ExceptStream.new(
+        SetMembershipStream.new(
           @left.execute(partition, context),
           @right.execute(partition, context),
           @schema,
           @all,
           context.memory_pool,
-          context.cancellation
+          context.cancellation,
+          except: true
         )
       end
 
@@ -452,149 +336,6 @@ module Querious
         @left.describe(io, indent + 1)
         @right.describe(io, indent + 1)
       end
-
-      private class ExceptStream < RecordBatchStream
-        getter schema : Arrow::Schema
-        @left : RecordBatchStream
-        @right : RecordBatchStream
-        @all : Bool
-        @pool : Arrow::MemoryPool
-        @cancellation : CancellationToken
-        @built = false
-        @right_tbl : Querious::FlatGroupTable? = nil
-        @right_counts = [] of Int64
-        @emitted_tbl : Querious::FlatGroupTable? = nil
-        @closed = false
-        @done = false
-
-        def initialize(@left, @right, @schema, @all, @pool, @cancellation)
-        end
-
-        def next_message : StreamMessage
-          return EndOfStream.new if @closed || @done
-          @cancellation.check!
-          build_right unless @built
-
-          loop do
-            @cancellation.check!
-            msg = @left.next_message
-            case msg
-            when EndOfStream
-              @done = true
-              release_state
-              return EndOfStream.new
-            when Watermark
-              next
-            when Arrow::RecordBatch
-              begin
-                next if msg.empty?
-                coerced = SetOpHelper.coerce_batch(msg, @schema, @pool)
-                begin
-                  if result = filter_except(coerced)
-                    return result
-                  end
-                ensure
-                  coerced.release
-                end
-              ensure
-                msg.release
-              end
-            else
-              return msg
-            end
-          end
-        end
-
-        def close : Nil
-          return if @closed
-          @closed = true
-          release_state
-          @left.close
-          @right.close
-        end
-
-        private def build_right : Nil
-          @built = true
-          tbl = Querious::FlatGroupTable.new(64, pool: @pool)
-          @right_tbl = tbl
-          @emitted_tbl = Querious::FlatGroupTable.new(64, pool: @pool) unless @all
-
-          @right.each_batch do |b|
-            @cancellation.check!
-            begin
-              next if b.empty?
-              coerced = SetOpHelper.coerce_batch(b, @schema, @pool)
-              begin
-                encoded = Arrow::RowEncoder.encode(coerced.columns, coerced.row_count, @pool)
-                begin
-                  coerced.row_count.times do |r|
-                    ptr = encoded.row_ptr(r)
-                    len = encoded.row_len(r)
-                    h = Arrow::RowEncoder.hash_bytes(ptr, len)
-                    gid, inserted = tbl.find_or_insert(ptr, len, h)
-                    if inserted
-                      @right_counts << 1_i64
-                    else
-                      @right_counts[gid] += 1_i64
-                    end
-                  end
-                ensure
-                  encoded.release
-                end
-              ensure
-                coerced.release
-              end
-            ensure
-              b.release
-            end
-          end
-        end
-
-        private def filter_except(batch : Arrow::RecordBatch) : Arrow::RecordBatch?
-          rtbl = @right_tbl
-          encoded = Arrow::RowEncoder.encode(batch.columns, batch.row_count, @pool)
-          keep = [] of UInt32
-          begin
-            batch.row_count.times do |r|
-              ptr = encoded.row_ptr(r)
-              len = encoded.row_len(r)
-              h = Arrow::RowEncoder.hash_bytes(ptr, len)
-              if rtbl && (gid = rtbl.find(ptr, len, h))
-                if @all && @right_counts[gid] > 0_i64
-                  @right_counts[gid] -= 1_i64
-                  next
-                elsif !@all
-                  next
-                end
-              end
-              if @all
-                keep << r.to_u32
-              elsif etbl = @emitted_tbl
-                _, inserted = etbl.find_or_insert(ptr, len, h)
-                keep << r.to_u32 if inserted
-              end
-            end
-          ensure
-            encoded.release
-          end
-
-          return nil if keep.empty?
-          sel = Arrow::SelectionVector.from_indices(keep, pool: @pool)
-          begin
-            cols = batch.columns.map { |c| Arrow::Kernels.take(c, sel, @pool) }
-            Arrow::RecordBatch.new(@schema, cols, keep.size, nil)
-          ensure
-            sel.release
-          end
-        end
-
-        private def release_state : Nil
-          @right_tbl.try(&.release)
-          @right_tbl = nil
-          @emitted_tbl.try(&.release)
-          @emitted_tbl = nil
-        end
-      end
     end
 
     # Factory facade for physical set operations (`UNION`, `INTERSECT`, `EXCEPT`).
@@ -603,7 +344,7 @@ module Querious
     # plan = Querious::Physical::SetOpExec.create(
     #   left_plan,
     #   right_plan,
-    #   Querious::SqlParser::SetOpKind::Union,
+    #   SqlParser::SetOpKind::Union,
     #   output_schema,
     #   all: true,
     # )
@@ -618,7 +359,7 @@ module Querious
       # plan = Querious::Physical::SetOpExec.create(
       #   left_plan,
       #   right_plan,
-      #   Querious::SqlParser::SetOpKind::Except,
+      #   SqlParser::SetOpKind::Except,
       #   output_schema,
       # )
       # ```
@@ -630,16 +371,203 @@ module Querious
         all : Bool = false,
       ) : ExecutionPlan
         case kind
-        when .union?     then UnionExec.new(left, right, schema, all: all)
+        when .union?     then create_union(left, right, schema, all)
         when .intersect? then IntersectExec.new(left, right, schema, all: all)
         when .except?    then ExceptExec.new(left, right, schema, all: all)
         else                  raise UnsupportedError.new("Unsupported SetOpKind #{kind}")
         end
       end
+
+      # A bounded `UNION` is a `UNION ALL` with its rows grouped, which can run in
+      # parallel. An unbounded one has to emit rows as they come.
+      private def self.create_union(left : ExecutionPlan, right : ExecutionPlan, schema : Arrow::Schema, all : Bool) : ExecutionPlan
+        union = UnionExec.new(left, right, schema, all: all)
+        return union if all || schema.size == 0 || union.boundedness.unbounded?
+        HashAggregateExec.new(
+          UnionExec.new(left, right, schema, all: true),
+          SetOpHelper.columns(schema),
+          [] of PhysicalAggregateSpec,
+          schema
+        )
+      end
     end
 
-    # Shared helpers for set operation type coercion and deduplication.
+    # Rows of `left` that also are (`INTERSECT`), or are not (`EXCEPT`), in `right`.
+    private class SetMembershipStream < RecordBatchStream
+      getter schema : Arrow::Schema
+      @left : RecordBatchStream
+      @right : RecordBatchStream
+      @all : Bool
+      @pool : Arrow::MemoryPool
+      @cancellation : CancellationToken
+      @except : Bool
+      # The distinct rows of `right`, and for a distinct `EXCEPT` those emitted.
+      @table : Querious::FlatGroupTable? = nil
+      # How often each row of `table` can still be matched.
+      @counts = [] of Int64
+      @closed = false
+      @done = false
+
+      def initialize(@left, @right, @schema, @all, @pool, @cancellation, *, @except)
+      end
+
+      def next_message : StreamMessage
+        return EndOfStream.new if @closed || @done
+        table = @table || build_right
+
+        loop do
+          @cancellation.check!
+          msg = @left.next_message
+          case msg
+          when EndOfStream
+            @done = true
+            release_table
+            return msg
+          when Watermark
+            next
+          when Arrow::RecordBatch
+            result = each_coerced(msg) { |batch| filter(batch, table) }
+            return result if result
+          else
+            return msg
+          end
+        end
+      end
+
+      def close : Nil
+        return if @closed
+        @closed = true
+        release_table
+        @left.close
+        @right.close
+      end
+
+      private def build_right : Querious::FlatGroupTable
+        table = Querious::FlatGroupTable.new(64, pool: @pool)
+        @table = table
+        counted = @all || !@except
+        @right.each_batch do |raw|
+          @cancellation.check!
+          each_coerced(raw) do |batch|
+            SetOpHelper.each_row(batch, @pool) do |_, bytes, size, hash|
+              group, inserted = table.find_or_insert(bytes, size, hash)
+              next unless counted
+              if inserted
+                @counts << 1_i64
+              elsif @all
+                @counts[group] += 1_i64
+              end
+            end
+          end
+        end
+        table
+      end
+
+      # Yields `raw`, which it releases, with the types of `schema`.
+      private def each_coerced(raw : Arrow::RecordBatch, &)
+        return if raw.empty?
+        batch = SetOpHelper.coerce_batch(raw, @schema, @pool)
+        begin
+          yield batch
+        ensure
+          batch.release
+        end
+      ensure
+        raw.release
+      end
+
+      private def filter(batch : Arrow::RecordBatch, table : Querious::FlatGroupTable) : Arrow::RecordBatch?
+        return nil if table.empty? && !@except
+        SetOpHelper.select_rows(batch, @pool) do |bytes, size, hash|
+          if @except && !@all
+            table.find_or_insert(bytes, size, hash)[1]
+          else
+            group = table.find(bytes, size, hash)
+            matched = !group.nil? && @counts[group] > 0
+            @counts[group] -= 1_i64 if group && matched
+            matched != @except
+          end
+        end
+      end
+
+      private def release_table : Nil
+        @table.try(&.release)
+        @table = nil
+      end
+    end
+
+    # Shared helpers for set operation partitioning, type coercion and deduplication.
     private module SetOpHelper
+      def self.columns(schema : Arrow::Schema) : Array(PhysicalExpr)
+        Array(PhysicalExpr).new(schema.size) do |i|
+          field = schema[i]
+          PhysicalColumn.new(field.name, i, field.data_type, field.nullable?)
+        end
+      end
+
+      def self.required_distribution(left : ExecutionPlan, right : ExecutionPlan, schema : Arrow::Schema) : Array(Distribution)
+        inputs = {left, right}
+        # Equal values of different types have different hashes.
+        same_types = schema.size > 0 && inputs.all? do |input|
+          (0...schema.size).all? { |i| input.schema[i].data_type == schema[i].data_type }
+        end
+        inputs.map do |input|
+          (same_types ? Distribution::HashPartitioned.new(columns(input.schema)) : Distribution::SinglePartition.new).as(Distribution)
+        end.to_a
+      end
+
+      def self.output_partitioning(left : ExecutionPlan, right : ExecutionPlan) : Partitioning
+        partitioning = left.output_partitioning
+        return partitioning if partitioning.is_a?(Partitioning::Hash) && right.output_partitions == partitioning.partition_count
+        Partitioning::Unknown.new(Math.max(left.output_partitions, right.output_partitions))
+      end
+
+      # Yields the number, encoded bytes, their size, and the hash of every row.
+      def self.each_row(batch : Arrow::RecordBatch, pool : Arrow::MemoryPool, & : Int32, Pointer(UInt8), Int32, UInt64 ->) : Nil
+        encoded = Arrow::RowEncoder.encode(batch.columns, batch.row_count, pool)
+        begin
+          batch.row_count.times do |row|
+            bytes = encoded.row_ptr(row)
+            size = encoded.row_len(row)
+            yield row, bytes, size, Arrow::RowEncoder.hash_bytes(bytes, size)
+          end
+        ensure
+          encoded.release
+        end
+      end
+
+      # Returns the rows that the block, given their encoded bytes, size, and
+      # hash, is true for, or `nil` if there are none.
+      def self.select_rows(batch : Arrow::RecordBatch, pool : Arrow::MemoryPool, & : Pointer(UInt8), Int32, UInt64 -> Bool) : Arrow::RecordBatch?
+        count = 0
+        buffer = Arrow::AlignedBuffer.allocate(batch.row_count.to_i64 * sizeof(UInt32), pool: pool, zero: false)
+        begin
+          rows = buffer.as_ptr(UInt32)
+          each_row(batch, pool) do |row, bytes, size, hash|
+            next unless yield bytes, size, hash
+            rows[count] = row.to_u32!
+            count += 1
+          end
+        rescue ex
+          buffer.release
+          raise ex
+        end
+
+        selection = Arrow::SelectionVector.new(buffer, count)
+        columns = Array(Arrow::ColumnArray).new(batch.column_count)
+        begin
+          return nil if count == 0
+          return batch.retain if count == batch.row_count
+          batch.columns.each { |column| columns << Arrow::Kernels.take(column, selection, pool) }
+          Arrow::RecordBatch.new(batch.schema, columns, count, nil)
+        rescue ex
+          columns.each(&.release)
+          raise ex
+        ensure
+          selection.release
+        end
+      end
+
       def self.coerce_batch(
         raw : Arrow::RecordBatch,
         target_schema : Arrow::Schema,
@@ -680,29 +608,7 @@ module Querious
         tbl : Querious::FlatGroupTable,
         pool : Arrow::MemoryPool,
       ) : Arrow::RecordBatch?
-        encoded = Arrow::RowEncoder.encode(batch.columns, batch.row_count, pool)
-        keep = [] of UInt32
-        begin
-          batch.row_count.times do |r|
-            ptr = encoded.row_ptr(r)
-            len = encoded.row_len(r)
-            h = Arrow::RowEncoder.hash_bytes(ptr, len)
-            _, inserted = tbl.find_or_insert(ptr, len, h)
-            keep << r.to_u32 if inserted
-          end
-        ensure
-          encoded.release
-        end
-
-        return nil if keep.empty?
-        return batch.retain if keep.size == batch.row_count
-        sel = Arrow::SelectionVector.from_indices(keep, pool: pool)
-        begin
-          cols = batch.columns.map { |c| Arrow::Kernels.take(c, sel, pool) }
-          Arrow::RecordBatch.new(batch.schema, cols, keep.size, nil)
-        ensure
-          sel.release
-        end
+        select_rows(batch, pool) { |bytes, size, hash| tbl.find_or_insert(bytes, size, hash)[1] }
       end
     end
 
@@ -739,9 +645,9 @@ module Querious
         (l && r) ? (l &* r) : nil
       end
 
-      # Allows arbitrary partitioning on `#left` and requires a single partition on `#right`.
+      # Requires single-partition inputs, matching this operator's single output partition.
       def required_input_distribution : Array(Distribution)
-        [Distribution::Unspecified.new, Distribution::SinglePartition.new] of Distribution
+        [Distribution::SinglePartition.new, Distribution::SinglePartition.new] of Distribution
       end
 
       # Returns the left and right child plans.
@@ -956,7 +862,7 @@ module Querious
       # Executes the shared CTE, materializing `#input` on the first consumer in
       # `context` and replaying retained batches to subsequent consumers.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
-        cache_key = {context.object_id, @cte_id}
+        cache_key = {context.query_id, @cte_id}
         batches = @@cache_mutex.read do
           if entry = @@cache[cache_key]?
             entry.batches.map(&.retain)

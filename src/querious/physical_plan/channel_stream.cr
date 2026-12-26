@@ -1,4 +1,5 @@
 require "./execution_plan"
+require "../common/workers"
 
 module Querious
   # Producer-side handle for writing `StreamMessage`s into a bounded channel
@@ -26,6 +27,11 @@ module Querious
       @cancellation.cancelled?
     end
 
+    # Stops this producer and any work sharing its `#cancellation` token.
+    def cancel(reason : String? = nil) : Nil
+      @cancellation.cancel(reason)
+    end
+
     # Sends `msg` downstream, blocking if the bounded channel is full
     # (backpressure). If the consumer closed or cancelled early, releases any
     # `RecordBatch` payload and returns `false` so the producer can stop cleanly.
@@ -37,6 +43,7 @@ module Querious
 
       begin
         @channel.send(msg)
+        Workers.wake
         true
       rescue Channel::ClosedError
         msg.release if msg.is_a?(Arrow::RecordBatch)
@@ -74,14 +81,20 @@ module Querious
     #
     # Automatically emits `EndOfStream` on normal completion, forwards uncaught
     # exceptions as `StreamError`, and closes the channel on exit.
+    #
+    # Closing the stream cancels `cancellation`, by default a token of its own so
+    # that the rest of the query keeps running. A producer that reads other
+    # streams should run them in a `TaskContext#scoped` context and pass that
+    # context's token, so they stop as well.
     def self.spawn(
       schema : Arrow::Schema,
       context : TaskContext,
       capacity : Int32 = context.channel_capacity,
+      cancellation : CancellationToken = ScopedCancellationToken.new(context.cancellation),
       &producer : StreamSender -> Nil
     ) : ChannelBatchStream
       ch = Channel(StreamMessage).new(capacity)
-      cancel = context.cancellation
+      cancel = cancellation
       sender = StreamSender.new(ch, cancel)
       stream = new(schema, ch, cancel)
 
@@ -101,6 +114,7 @@ module Querious
           ch.close
         end
       end
+      Workers.wake
 
       stream
     end
@@ -118,7 +132,13 @@ module Querious
       return EndOfStream.new if @closed.get
 
       msg = @channel.receive?
-      return EndOfStream.new if msg.nil?
+      Workers.wake
+      if msg.nil?
+        # The producer always sends `EndOfStream` unless it was cancelled, so
+        # ending quietly here would pass off partial results as complete.
+        @cancellation.check! unless @closed.get
+        return EndOfStream.new
+      end
 
       if msg.is_a?(StreamError)
         close
@@ -132,7 +152,7 @@ module Querious
       msg
     end
 
-    # Closes the channel, cancels upstream work, and drains/releases any
+    # Closes the channel, cancels this stream's token, and drains/releases any
     # already-buffered `RecordBatch`es so no off-GC memory is leaked.
     def close : Nil
       prev = @closed.swap(true)

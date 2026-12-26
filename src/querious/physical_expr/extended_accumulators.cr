@@ -374,8 +374,9 @@ module Querious
   class Decimal128SumGroupsAccumulator < GroupsAccumulator
     @data_type : Arrow::DataType
     @pool : Arrow::MemoryPool
-    @sums = [] of Int128
-    @seen = [] of Bool
+    @sums : Arrow::AlignedBuffer? = nil # Int128[cap]
+    @seen : Arrow::AlignedBuffer? = nil # UInt8[cap] (1 if group saw >= 1 non-null)
+    @cap : Int32 = 0
 
     # Creates a decimal sum accumulator widening precision to 38 while preserving
     # `src_type`'s decimal scale.
@@ -396,12 +397,35 @@ module Querious
     ) : Nil
       return if row_count == 0
       arr = values.not_nil!.as(Arrow::Decimal128Array)
-      ensure_groups(total_groups)
-      row_count.times do |i|
-        next if arr.null?(i)
-        gid = group_ids[i]
-        @sums[gid] = @sums[gid] + arr.raw_value(i)
-        @seen[gid] = true
+      ensure_capacity(total_groups)
+      sums = @sums.not_nil!.as_ptr(Int128)
+      seen = @seen.not_nil!.data_ptr
+      raw = arr.values.as_ptr(Int128)
+
+      checked do
+        if valid = arr.validity
+          i = 0
+          while i < row_count
+            if valid.valid?(i)
+              gid = group_ids[i]
+              sums[gid] = sums[gid] + raw[i]
+              seen[gid] = 1_u8
+            end
+            i += 1
+          end
+        elsif GroupLanes.applicable?(row_count, total_groups)
+          counts = StaticArray(Int64, 16).new(0_i64)
+          GroupLanes.add(raw, group_ids, row_count, total_groups, sums, counts.to_unsafe)
+          total_groups.times { |group| seen[group] = 1_u8 if counts[group] > 0 }
+        else
+          i = 0
+          while i < row_count
+            gid = group_ids[i]
+            sums[gid] = sums[gid] + raw[i]
+            seen[gid] = 1_u8
+            i += 1
+          end
+        end
       end
     end
 
@@ -414,22 +438,27 @@ module Querious
     ) : Nil
       return if count == 0
       arr = values.not_nil!.as(Arrow::Decimal128Array)
-      ensure_groups(total_groups)
-      count.times do |k|
-        row = row_indices[k]
-        next if arr.null?(row)
-        gid = group_ids[k]
-        @sums[gid] = @sums[gid] + arr.raw_value(row)
-        @seen[gid] = true
+      ensure_capacity(total_groups)
+      sums = @sums.not_nil!.as_ptr(Int128)
+      seen = @seen.not_nil!.data_ptr
+      checked do
+        count.times do |k|
+          row = row_indices[k]
+          next if arr.null?(row)
+          gid = group_ids[k]
+          sums[gid] = sums[gid] + arr.raw_value(row)
+          seen[gid] = 1_u8
+        end
       end
     end
 
     def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       builder = Arrow::Decimal128ArrayBuilder.new(@data_type, total_groups, pool: pool)
       begin
+        sums, seen = @sums, @seen
         total_groups.times do |g|
-          if g < @seen.size && @seen[g]
-            builder.append(@sums[g])
+          if sums && seen && g < @cap && seen.data_ptr[g] != 0_u8
+            builder.append(sums.as_ptr(Int128)[g])
           else
             builder.append_null
           end
@@ -442,15 +471,23 @@ module Querious
     end
 
     def release : Nil
-      @sums.clear
-      @seen.clear
+      @sums.try(&.release)
+      @seen.try(&.release)
+      @sums = nil
+      @seen = nil
+      @cap = 0
     end
 
-    private def ensure_groups(needed : Int32) : Nil
-      while @sums.size < needed
-        @sums << 0_i128
-        @seen << false
-      end
+    private def checked(&) : Nil
+      yield
+    rescue OverflowError
+      raise ArithmeticError.new("SUM(#{@data_type}) arithmetic overflow")
+    end
+
+    private def ensure_capacity(needed : Int32) : Nil
+      @sums, new_cap = StateBufferHelper.grow_buffer(@sums, @cap, needed, Int128, @pool, zero: true)
+      @seen, _ = StateBufferHelper.grow_buffer(@seen, @cap, new_cap, UInt8, @pool, zero: true)
+      @cap = new_cap
     end
   end
 
@@ -907,7 +944,7 @@ module Querious
   class PercentileDiscGroupsAccumulator(Src) < GroupsAccumulator
     @quantile : Float64
     @pool : Arrow::MemoryPool
-    @groups = [] of Array(Float64)
+    @groups = SampleGroups.new
 
     # Creates an exact discrete percentile accumulator for `quantile` in `0.0..1.0`.
     def initialize(@quantile : Float64 = 0.5, @pool : Arrow::MemoryPool = Arrow::MemoryPool.default)
@@ -926,13 +963,13 @@ module Querious
     ) : Nil
       return if row_count == 0
       arr = values.not_nil!.as(Arrow::PrimitiveArray(Src))
-      ensure_groups(total_groups)
+      @groups.reserve(total_groups)
       v_ptr = arr.values_ptr
       valid = arr.validity
       row_count.times do |i|
         next if valid && valid.null?(i)
         v = v_ptr[i].to_f64
-        @groups[group_ids[i]] << v unless v.nan?
+        @groups.add(group_ids[i], v)
       end
     end
 
@@ -945,14 +982,14 @@ module Querious
     ) : Nil
       return if count == 0
       arr = values.not_nil!.as(Arrow::PrimitiveArray(Src))
-      ensure_groups(total_groups)
+      @groups.reserve(total_groups)
       v_ptr = arr.values_ptr
       valid = arr.validity
       count.times do |k|
         row = row_indices[k]
         next if valid && valid.null?(row)
         v = v_ptr[row].to_f64
-        @groups[group_ids[k]] << v unless v.nan?
+        @groups.add(group_ids[k], v)
       end
     end
 
@@ -963,16 +1000,14 @@ module Querious
       q = @quantile.clamp(0.0, 1.0)
 
       total_groups.times do |g|
-        vals = g < @groups.size ? @groups[g] : nil
-        if vals && !vals.empty?
-          vals.sort!
+        if vals = @groups[g]?
           n = vals.size
           idx = if q == 0.0
                   0
                 else
                   ((q * n.to_f64).ceil.to_i32 - 1).clamp(0, n - 1)
                 end
-          out_ptr[g] = vals[idx]
+          out_ptr[g] = SampleGroups.select(vals, idx)
           vb.append(true)
         else
           vb.append(false)
@@ -983,23 +1018,7 @@ module Querious
     end
 
     def state(total_groups : Int32, pool : Arrow::MemoryPool) : Array(Arrow::ColumnArray)
-      builder = Arrow::Utf8ViewArrayBuilder.new(total_groups, pool: pool)
-      begin
-        total_groups.times do |g|
-          vals = g < @groups.size ? @groups[g] : nil
-          if vals && !vals.empty?
-            io = IO::Memory.new(vals.size * 8)
-            vals.each { |v| io.write_bytes(v, IO::ByteFormat::LittleEndian) }
-            builder.append_bytes(io.to_slice)
-          else
-            builder.append_null
-          end
-        end
-        [builder.finish] of Arrow::ColumnArray
-      rescue ex
-        builder.release
-        raise ex
-      end
+      [@groups.serialize(total_groups, pool)] of Arrow::ColumnArray
     end
 
     def merge_batch(
@@ -1009,26 +1028,11 @@ module Querious
       total_groups : Int32,
     ) : Nil
       return if row_count == 0
-      arr = states[0].as(Arrow::Utf8ViewArray)
-      ensure_groups(total_groups)
-      row_count.times do |i|
-        next if arr.null?(i)
-        raw = arr.raw_bytes(i)
-        n = raw.size // 8
-        io = IO::Memory.new(raw, writable: false)
-        target = @groups[group_ids[i]]
-        n.times { target << io.read_bytes(Float64, IO::ByteFormat::LittleEndian) }
-      end
+      @groups.merge(states[0].as(Arrow::Utf8ViewArray), group_ids, row_count, total_groups)
     end
 
     def release : Nil
       @groups.clear
-    end
-
-    private def ensure_groups(needed : Int32) : Nil
-      while @groups.size < needed
-        @groups << [] of Float64
-      end
     end
   end
 
@@ -1040,6 +1044,7 @@ module Querious
     @int_sets = [] of Set(Int64)
     @uint_sets = [] of Set(UInt64)
     @flt_sets = [] of Set(Float64)
+    @decimal_sets = [] of Set(Int128)
 
     # Creates a distinct numeric sum (`is_avg: false`) or average (`is_avg: true`)
     # accumulator emitting values of `out_type`.
@@ -1050,7 +1055,7 @@ module Querious
     )
     end
 
-    # Returns the output `Arrow::DataType` (`Int64`, `UInt64`, or `Float64`).
+    # Returns the output `Arrow::DataType` (`Int64`, `UInt64`, `Float64`, or `Decimal128`).
     def output_type : Arrow::DataType
       @out_type
     end
@@ -1120,6 +1125,8 @@ module Querious
           end
         end
         Arrow::UInt64Array.new(out_buf, total_groups, vb.finish)
+      elsif @out_type.decimal128?
+        evaluate_decimals(total_groups, pool)
       else
         out_buf = Arrow::AlignedBuffer.allocate(total_groups * sizeof(Int64), pool: pool, zero: true)
         out_ptr = out_buf.as_ptr(Int64)
@@ -1137,6 +1144,18 @@ module Querious
         end
         Arrow::Int64Array.new(out_buf, total_groups, vb.finish)
       end
+    end
+
+    private def evaluate_decimals(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
+      builder = Arrow::Decimal128ArrayBuilder.new(@out_type, total_groups, pool: pool)
+      total_groups.times do |g|
+        set = @decimal_sets[g]?
+        set && !set.empty? ? builder.append(set.sum) : builder.append_null
+      end
+      builder.finish
+    rescue ex
+      builder.try(&.release)
+      raise ex.is_a?(OverflowError) ? ArithmeticError.new("SUM(DISTINCT #{@out_type}) arithmetic overflow") : ex
     end
 
     def state(total_groups : Int32, pool : Arrow::MemoryPool) : Array(Arrow::ColumnArray)
@@ -1157,6 +1176,15 @@ module Querious
             if s && !s.empty?
               io = IO::Memory.new(s.size * 8)
               s.each { |v| io.write_bytes(v, IO::ByteFormat::LittleEndian) }
+              builder.append_bytes(io.to_slice)
+            else
+              builder.append_null
+            end
+          elsif @out_type.decimal128?
+            set = @decimal_sets[g]?
+            if set && !set.empty?
+              io = IO::Memory.new(set.size * 16)
+              set.each { |v| io.write_bytes(v, IO::ByteFormat::LittleEndian) }
               builder.append_bytes(io.to_slice)
             else
               builder.append_null
@@ -1200,6 +1228,9 @@ module Querious
         elsif @out_type.kind.uint64?
           target = @uint_sets[gid]
           n.times { target << io.read_bytes(UInt64, IO::ByteFormat::LittleEndian) }
+        elsif @out_type.decimal128?
+          target = @decimal_sets[gid]
+          (raw.size // 16).times { target << io.read_bytes(Int128, IO::ByteFormat::LittleEndian) }
         else
           target = @int_sets[gid]
           n.times { target << io.read_bytes(Int64, IO::ByteFormat::LittleEndian) }
@@ -1211,6 +1242,7 @@ module Querious
       @int_sets.clear
       @uint_sets.clear
       @flt_sets.clear
+      @decimal_sets.clear
     end
 
     private def ensure_groups(needed : Int32) : Nil
@@ -1221,6 +1253,10 @@ module Querious
       elsif @out_type.kind.uint64?
         while @uint_sets.size < needed
           @uint_sets << Set(UInt64).new
+        end
+      elsif @out_type.decimal128?
+        while @decimal_sets.size < needed
+          @decimal_sets << Set(Int128).new
         end
       else
         while @int_sets.size < needed
@@ -1247,6 +1283,8 @@ module Querious
         @flt_sets[gid] << v unless v.nan?
       elsif @out_type.kind.uint64?
         @uint_sets[gid] << arr.as(Arrow::UInt64Array).raw_value(row)
+      elsif @out_type.decimal128?
+        @decimal_sets[gid] << arr.as(Arrow::Decimal128Array).raw_value(row)
       else
         v = case arr
             when Arrow::Int64Array  then arr.raw_value(row)

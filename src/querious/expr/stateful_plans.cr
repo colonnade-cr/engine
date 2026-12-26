@@ -249,6 +249,29 @@ module Querious
       )
       end
 
+      # Returns the names right-side columns go by inside `#filter`.
+      #
+      # These equal `#right_output_names` except for semi and anti joins, whose
+      # filter can reference right columns that are absent from the output.
+      def right_filter_names : Array(String)
+        return @right_output_names unless @join_type.left_semi? || @join_type.left_anti?
+        used_names = @left.schema.column_names.to_set
+        @right.schema.column_names.map do |name|
+          filter_name = used_names.includes?(name) ? "#{name}#{@right_suffix}" : name
+          used_names << filter_name
+          filter_name
+        end
+      end
+
+      # Returns the schema of the combined `[left..., right...]` rows `#filter` is evaluated on.
+      def filter_schema : Arrow::Schema
+        names = right_filter_names
+        right_fields = @right.schema.fields.map_with_index do |field, i|
+          Arrow::Field.new(names[i], field.data_type, nullable: true)
+        end
+        Arrow::Schema.new(@left.schema.fields + right_fields)
+      end
+
       # Returns a copy of this join with `new_left` and `new_right`, reusing `#schema`.
       def with_inputs_preserving_schema(new_left : LogicalPlan, new_right : LogicalPlan) : Join
         Join.new(new_left, new_right, @on, @join_type, @interval, @right_suffix, @schema, @right_output_names, @filter)

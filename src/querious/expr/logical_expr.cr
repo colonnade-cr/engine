@@ -12,6 +12,33 @@ module Querious
   module TypeCoercion
     extend self
 
+    # Returns the result type of dividing `left` by `right` when at least one of
+    # them is a decimal and neither is a float.
+    #
+    # The quotient keeps 4 more fractional digits than `left`, the same rule
+    # DataFusion uses, so ratios of money columns are not cut to 2 digits.
+    #
+    # ```
+    # money = Arrow::DataType.decimal128(15, 2)
+    # Querious::TypeCoercion.decimal_division_type(money, money) # => Decimal128(21, 6)
+    # ```
+    def decimal_division_type(left : Arrow::DataType, right : Arrow::DataType) : Arrow::DataType
+      left_precision, left_scale = decimal_digits(left)
+      right_precision, right_scale = decimal_digits(right)
+      scale = Math.min(38, left_scale + 4)
+      precision = left_precision - left_scale + Math.max(right_scale, 0) + scale
+      Arrow::DataType.decimal128(precision.clamp({right_precision, scale, 1}.max, 38), scale)
+    end
+
+    # Returns the `{precision, scale}` of `type`, treating integers as `Decimal128(20, 0)`.
+    #
+    # ```
+    # Querious::TypeCoercion.decimal_digits(Arrow::DataType.int64) # => {20, 0}
+    # ```
+    def decimal_digits(type : Arrow::DataType) : {Int32, Int32}
+      type.decimal128? ? {type.decimal_precision.to_i32, type.decimal_scale.to_i32} : {20, 0}
+    end
+
     # Computes the widest common `Arrow::DataType` that can losslessly represent
     # values of both `a` and `b`, raising `TypeError` when incompatible.
     def common_type(a : Arrow::DataType, b : Arrow::DataType) : Arrow::DataType
@@ -28,8 +55,8 @@ module Querious
           return Arrow::DataType.float32
         end
         if a.decimal128? || b.decimal128?
-          p1, s1 = a.decimal128? ? {a.decimal_precision.to_i32, a.decimal_scale.to_i32} : {20, 0}
-          p2, s2 = b.decimal128? ? {b.decimal_precision.to_i32, b.decimal_scale.to_i32} : {20, 0}
+          p1, s1 = decimal_digits(a)
+          p2, s2 = decimal_digits(b)
           scale = Math.max(s1, s2)
           int_digits = Math.max(p1 - s1, p2 - s2)
           prec = Math.min(38, Math.max(1, int_digits + scale))
@@ -399,6 +426,11 @@ module Querious
           out_scale = s1 + s2
           out_prec = Math.min(38, Math.max(p1 + p2, Math.max(1, out_scale)))
           return Arrow::DataType.decimal128(out_prec, out_scale)
+        elsif common.decimal128? && @op.div?
+          return TypeCoercion.decimal_division_type(lt, rt)
+        elsif common.decimal128?
+          # Addition and subtraction can carry into one extra digit.
+          return Arrow::DataType.decimal128(Math.min(38, common.decimal_precision.to_i32 + 1), common.decimal_scale)
         end
         common
       end

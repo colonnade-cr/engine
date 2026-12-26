@@ -46,6 +46,30 @@ describe "Querious::IOFormat::PredicateTranslator and ArrowBatchStreamAdapter" d
       .should eq([Arrow::Predicate.and(Arrow::Predicate.gte("id", 10_i64), Arrow::Predicate.lte("id", 20_i64))])
   end
 
+  it "converts decimal literals only when that is exact" do
+    decimals = Arrow::Schema.new([
+      Arrow::Field.new("price", Arrow::DataType.decimal128(15, 2), nullable: true),
+      Arrow::Field.new("wide", Arrow::DataType.decimal128(30, 2), nullable: true),
+    ])
+    translate = ->(name : String, value : Querious::ScalarValue) do
+      filter = Querious::BinaryExpr.new(Querious::ColumnExpr.new(name), Querious::BinaryOp::Gt, Querious::LiteralExpr.new(value))
+      Querious::IOFormat::PredicateTranslator.to_predicates([filter] of Querious::LogicalExpr, decimals)
+    end
+    decimal = ->(unscaled : Int32, scale : Int32) { Querious::ScalarValue.new(Arrow::DataType.decimal128(18, scale), unscaled.to_i128) }
+
+    translate.call("price", Querious::ScalarValue.from(24_i64)).should eq([Arrow::Predicate.gt("price", 2400_i128)])
+    translate.call("price", Querious::ScalarValue.from(0.07)).should eq([Arrow::Predicate.gt("price", 7_i128)])
+    translate.call("price", decimal.call(15, 1)).should eq([Arrow::Predicate.gt("price", 150_i128)])
+    translate.call("wide", decimal.call(15, 1)).should eq([Arrow::Predicate.gt("wide", 150_i128)])
+
+    # Rounding these could skip row groups holding matching rows.
+    translate.call("price", Querious::ScalarValue.from(0.075)).should be_empty
+    translate.call("price", Querious::ScalarValue.from(Float64::NAN)).should be_empty
+    translate.call("price", decimal.call(75, 3)).should be_empty
+    # Neighbouring wide decimals can compare equal as Float64.
+    translate.call("wide", Querious::ScalarValue.from(0.07)).should be_empty
+  end
+
   it "preserves SQL IN / NOT IN empty-list and NULL semantics" do
     col = Querious::ColumnExpr.new("id").as(Querious::LogicalExpr)
     lit_1 = Querious::LiteralExpr.new(Querious::ScalarValue.from(1_i64)).as(Querious::LogicalExpr)

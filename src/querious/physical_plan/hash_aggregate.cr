@@ -95,9 +95,19 @@ module Querious
         @order_by : Array({PhysicalExpr, Bool, Bool}) = [] of {PhysicalExpr, Bool, Bool},
         @udaf : AggregateUDF? = nil,
       )
+        if AccumulatorFactory.float_input?(@func)
+          @arg_expr = decimal_to_float(@arg_expr)
+          @second_arg_expr = decimal_to_float(@second_arg_expr)
+          @arg_type = Arrow::DataType.float64 if @arg_type.try(&.decimal128?)
+          @second_arg_type = Arrow::DataType.float64 if @second_arg_type.try(&.decimal128?)
+        end
         @arg_type ||= @arg_expr.try(&.data_type)
         @second_arg_type ||= @second_arg_expr.try(&.data_type)
         @output_type = AccumulatorFactory.output_type(@func, @arg_type, @udaf, @second_arg_type)
+      end
+
+      private def decimal_to_float(arg : PhysicalExpr?) : PhysicalExpr?
+        arg && arg.data_type.decimal128? ? PhysicalCast.new(arg, Arrow::DataType.float64) : arg
       end
 
       # Returns the intermediate state column data types emitted in `AggregateMode::Partial`
@@ -217,11 +227,36 @@ module Querious
         @input.output_partitioning
       end
 
-      # Estimates the output row count (`1` for global unwindowed aggregates,
-      # or roughly one-tenth of the input estimate for grouped aggregates).
+      # Estimates the output row count: `1` for global unwindowed aggregates, and
+      # otherwise the number of possible groups if known, or a tenth of the input.
       def estimated_row_count : Int64?
         return 1_i64 if @group_exprs.empty? && @window.nil?
-        @input.estimated_row_count.try { |n| n > 0 ? Math.max(1_i64, n // 10) : 0_i64 }
+        @input.estimated_row_count.try do |rows|
+          groups = @window ? nil : possible_groups(rows)
+          groups || (rows > 0 ? Math.max(1_i64, rows // 10) : 0_i64)
+        end
+      end
+
+      # Returns the number of combinations of group key values, up to `limit`.
+      private def possible_groups(limit : Int64) : Int64?
+        groups = 1_i64
+        @group_exprs.each do |expr|
+          domain = expr.is_a?(PhysicalColumn) ? @input.column_domain(expr.index) : nil
+          return nil unless domain
+          return limit if domain.distinct > 0 && groups > limit // domain.distinct
+          groups *= domain.distinct
+        end
+        Math.min(groups, limit)
+      end
+
+      # Returns the domain of group column `index`, which is unique after
+      # aggregating if it is the only one.
+      def column_domain(index : Int32) : ColumnDomain?
+        expr = @group_exprs[index]?.as?(PhysicalColumn)
+        return nil unless expr && @window.nil?
+        domain = @input.column_domain(expr.index)
+        return domain unless domain && @group_exprs.size == 1
+        ColumnDomain.new(domain.distinct, domain.distinct)
       end
 
       # Returns the required input distribution for this aggregation phase:
@@ -429,6 +464,17 @@ module Querious
         @finished = false
         @closed = false
 
+        # Rows after which a partial aggregation is checked for being useful.
+        PROBE_ROWS = 65_536
+        # Share of rows in groups of their own above which it is not.
+        USELESS_RATIO = 0.8
+
+        # Rows seen while it may still turn out that partial aggregation is useless.
+        @probed_rows = 0
+        @may_pass_rows = false
+        # Whether every row is passed on as a group, for the final aggregation to combine.
+        @passing_rows = false
+
         def initialize(
           @input,
           @group_exprs,
@@ -461,6 +507,9 @@ module Querious
           end
           @table = tbl
           @accumulators = accs
+          @may_pass_rows = @mode.partial? && !@group_exprs.empty? && @max_groups.nil? &&
+                           @disk.nil? && @spill_budget.nil? && @state_store.nil? &&
+                           @aggr_specs.all? { |spec| cheap_state?(spec) }
           restore_checkpoint_state! if @state_store && @restore_epoch
         end
 
@@ -473,10 +522,13 @@ module Querious
             return next_merged_spill_message
           end
 
+          return next_passed_message if @passing_rows
+
           consume_all
           if @merging_spills
             return next_merged_spill_message
           end
+          return next_passed_message if @passing_rows && @ready.empty?
           @ready.empty? ? EndOfStream.new : @ready.shift
         end
 
@@ -518,9 +570,11 @@ module Querious
               begin
                 accumulate_batch(msg) unless msg.empty?
                 maybe_spill_partial
+                stop_grouping if @may_pass_rows && useless_grouping?(msg.row_count)
               ensure
                 msg.release
               end
+              return if @passing_rows
             when CheckpointBarrier
               snapshot_checkpoint_state!(msg.epoch)
               @ready << msg
@@ -856,6 +910,89 @@ module Querious
           nb.as_ptr(Int32)
         end
 
+        # Whether creating the state of a group for every row costs little.
+        private def cheap_state?(spec : PhysicalAggregateSpec) : Bool
+          func = spec.func
+          return true if func.count_all? || func.count? || func.sum? || func.avg?
+          # Those of strings copy the string.
+          (func.min? || func.max?) && !spec.arg_type.try(&.kind.utf8_view?)
+        end
+
+        private def useless_grouping?(rows : Int32) : Bool
+          @probed_rows += rows
+          return false if @probed_rows < PROBE_ROWS
+          @may_pass_rows = false
+          groups = @use_i64_table ? @i64_count : @table.not_nil!.group_count
+          groups > @probed_rows * USELESS_RATIO
+        end
+
+        # Emits the groups found so far and passes on all other rows as they are.
+        private def stop_grouping : Nil
+          emit_groups
+          release_state
+          @passing_rows = true
+        end
+
+        private def next_passed_message : StreamMessage
+          loop do
+            @cancellation.check!
+            message = @input.next_message
+            case message
+            when EndOfStream
+              release_state
+              @finished = true
+              @ready << message
+              return Watermark::MAX
+            when Arrow::RecordBatch
+              begin
+                return pass_rows(message) unless message.empty?
+              ensure
+                message.release
+              end
+            when CheckpointBarrier
+              return message
+            end
+          end
+        end
+
+        # Returns the state of a group for every row of `batch`.
+        private def pass_rows(batch : Arrow::RecordBatch) : Arrow::RecordBatch
+          rows = batch.row_count
+          group_ids = ensure_group_ids_buf(rows)
+          rows.times { |row| group_ids[row] = row }
+          columns = [] of Arrow::ColumnArray
+          begin
+            @group_exprs.each { |expr| columns << plain_column(expr, batch) }
+            @aggr_specs.each { |spec| @accumulators << spec.create_accumulator(@pool) }
+            update_accumulators(batch, rows, group_ids, rows)
+            @accumulators.each { |accumulator| columns.concat(accumulator.state(rows, @pool)) }
+            Arrow::RecordBatch.new(@schema, columns, rows, nil)
+          rescue ex
+            columns.each(&.release)
+            raise ex
+          ensure
+            @accumulators.each(&.release)
+            @accumulators.clear
+          end
+        end
+
+        # Evaluates `expr` to an array that is neither constant nor a dictionary.
+        private def plain_column(expr : PhysicalExpr, batch : Arrow::RecordBatch) : Arrow::ColumnArray
+          raw = expr.evaluate(batch, @pool)
+          begin
+            dense = Querious.materialize_if_constant(raw, @pool)
+            return dense.same?(raw) ? raw.retain : dense unless dense.is_a?(Arrow::DictionaryArray)
+            keys = Array(Int32).new(dense.length) { |row| dense.null?(row) ? -1 : dense.key_at(row) }
+            begin
+              Arrow::Kernels.take_nullable(dense.values, keys, @pool)
+            ensure
+              dense.release unless dense.same?(raw)
+            end
+          ensure
+            raw.release
+          end
+        end
+
         private def accumulate_batch(batch : Arrow::RecordBatch) : Nil
           row_count = batch.row_count
           gids_ptr = ensure_group_ids_buf(row_count)
@@ -975,6 +1112,11 @@ module Querious
             total_groups = 1
           end
 
+          update_accumulators(batch, row_count, gids_ptr, total_groups)
+        end
+
+        private def update_accumulators(batch : Arrow::RecordBatch, row_count : Int32, gids_ptr : Pointer(Int32), total_groups : Int32) : Nil
+          no_sel = batch.selection.nil?
           @aggr_specs.each_with_index do |spec, idx|
             acc = @accumulators[idx]
             if @mode.final?
@@ -2464,6 +2606,13 @@ module Querious
         end
 
         private def emit_final : Nil
+          emit_groups
+          release_state
+          @ready << Watermark::MAX
+          @ready << EndOfStream.new
+        end
+
+        private def emit_groups : Nil
           total_groups = if @use_i64_table
                            @i64_count
                          elsif tbl = @table
@@ -2512,10 +2661,6 @@ module Querious
               raise ex
             end
           end
-
-          release_state
-          @ready << Watermark::MAX
-          @ready << EndOfStream.new
         end
 
         private def release_state : Nil

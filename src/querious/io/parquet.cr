@@ -1,6 +1,8 @@
 require "arrow-parquet"
 require "./object_store_compat"
 require "./predicate_translator"
+require "./parquet_row_filter"
+require "./parquet_row_groups"
 require "../catalog/table_provider"
 require "../physical_plan/execution_plan"
 require "../physical_plan/channel_stream"
@@ -188,9 +190,42 @@ module Querious
           Boundedness::Bounded
         end
 
-        # Returns table-level row count statistics from the Parquet footer.
+        @statistics : TableStatistics?
+
+        # Returns the row count and the ranges of numeric and date columns, taken
+        # from the Parquet footer.
         def statistics : TableStatistics?
-          TableStatistics.new(row_count: @metadata.num_rows)
+          @statistics ||= TableStatistics.new(row_count: @metadata.num_rows, column_statistics: column_statistics)
+        end
+
+        private def column_statistics : Hash(String, Querious::ColumnStatistics)
+          columns = {} of String => Querious::ColumnStatistics
+          @schema.fields.each_with_index do |field, idx|
+            if range = numeric_range(idx)
+              min, max = range
+              columns[field.name] = Querious::ColumnStatistics.new(
+                ScalarValue.new(field.data_type, min),
+                ScalarValue.new(field.data_type, max),
+              )
+            end
+          end
+          columns
+        end
+
+        private def numeric_range(idx : Int32) : {ScalarValue::RawValue, ScalarValue::RawValue}?
+          low : Int32 | Int64 | UInt32 | UInt64 | Float32 | Float64 | Nil = nil
+          high = low
+          @metadata.row_groups.each do |rg|
+            next if rg.num_rows == 0
+            range = Arrow::Parquet::RowGroupPruner.column_range(rg, @schema, idx)
+            return nil unless range
+            min, max = range
+            return nil unless min.is_a?(Int32 | Int64 | UInt32 | UInt64 | Float32 | Float64)
+            return nil unless max.is_a?(Int32 | Int64 | UInt32 | UInt64 | Float32 | Float64)
+            low = min if low.nil? || min < low
+            high = max if high.nil? || max > high
+          end
+          low.nil? || high.nil? ? nil : {low, high}
         end
 
         # Classifies each expression in `filters` as `FilterPushdown::Inexact` when
@@ -212,7 +247,7 @@ module Querious
           filters : Array(LogicalExpr),
           fetch : Int64?,
         ) : ExecutionPlan
-          ParquetScanExec.new(@store, @path, @metadata, @schema, projection, filters, fetch, bloom_cache: @bloom_cache)
+          ParquetScanExec.new(@store, @path, @metadata, @schema, projection, filters, fetch, bloom_cache: @bloom_cache, table_statistics: statistics)
         end
       end
 
@@ -264,11 +299,22 @@ module Querious
         # Returns the number of parallel output partitions for this scan.
         getter partitions : Int32
 
+        # Returns the predicate that emitted rows satisfy, compiled against `#schema`,
+        # or `nil` if the scan emits every row of its row groups.
+        getter row_filter : PhysicalExpr?
+
+        # Returns the join key filters that the scan applies.
+        getter runtime_filters : Array(Physical::RuntimeFilterTarget)
+
         @active_row_groups : Array(Arrow::Parquet::RowGroupMeta)
         @bloom_cache : Arrow::Parquet::BloomFilterCache?
+        @table_statistics : TableStatistics?
+        @queues = [] of RowGroupQueue
+        @queues_mutex = Sync::Mutex.new
 
         # Creates a new `ParquetScanExec`, pruning row groups against `filters`
         # (and optional `bloom_cache`) unless precomputed `active_row_groups` are supplied.
+        # `table_statistics` describe the whole file and help plan joins.
         #
         # Raises `ArgumentError` if `partitions < 1`.
         def initialize(
@@ -284,6 +330,9 @@ module Querious
           pruned_row_groups : Int32? = nil,
           bloom_pruned_row_groups : Int32? = nil,
           @bloom_cache : Arrow::Parquet::BloomFilterCache? = nil,
+          @table_statistics : TableStatistics? = nil,
+          @row_filter : PhysicalExpr? = nil,
+          @runtime_filters : Array(Physical::RuntimeFilterTarget) = [] of Physical::RuntimeFilterTarget,
         )
           raise ArgumentError.new("ParquetScanExec partitions must be >= 1, got #{@partitions}") if @partitions < 1
           @schema = if proj = @projection
@@ -338,28 +387,59 @@ module Querious
         def with_target_partitions(target_partitions : Int32) : ExecutionPlan
           if @partitions == 1 && @fetch.nil? && @active_row_groups.size > 1 && target_partitions > 1
             eff = Math.min(target_partitions, @active_row_groups.size)
-            ParquetScanExec.new(
-              @store,
-              @path,
-              @metadata,
-              @full_schema,
-              @projection,
-              @filters,
-              @fetch,
-              partitions: eff,
-              active_row_groups: @active_row_groups,
-              pruned_row_groups: @pruned_row_groups,
-              bloom_pruned_row_groups: @bloom_pruned_row_groups,
-              bloom_cache: @bloom_cache,
-            )
+            copy(partitions: eff)
           else
             self
           end
         end
 
+        # Returns a scan that evaluates `predicate` on the columns it reads and
+        # decodes the others only for the rows that pass, unless a `#fetch` limit
+        # is set or the columns `predicate` reads are unknown.
+        def with_row_filter(predicate : PhysicalExpr) : ExecutionPlan?
+          return nil if @fetch || !Querious.collect_column_indices(predicate, Set(Int32).new)
+          if current = @row_filter
+            predicate = PhysicalBinary.new(current, BinaryOp::And, predicate, Arrow::DataType.boolean, current.nullable? || predicate.nullable?)
+          end
+          copy(row_filter: predicate)
+        end
+
+        # Returns a scan that skips row groups and rows not matching the join key
+        # filter `target`, unless a `#fetch` limit is set.
+        def with_runtime_filter(target : Physical::RuntimeFilterTarget) : ExecutionPlan?
+          return nil if @fetch || !Physical::RuntimeFilter.supported?(@schema[target.column].data_type.kind)
+          copy(runtime_filters: @runtime_filters + [target])
+        end
+
+        private def copy(
+          partitions : Int32 = @partitions,
+          row_filter : PhysicalExpr? = @row_filter,
+          runtime_filters : Array(Physical::RuntimeFilterTarget) = @runtime_filters,
+        ) : ParquetScanExec
+          ParquetScanExec.new(
+            @store,
+            @path,
+            @metadata,
+            @full_schema,
+            @projection,
+            @filters,
+            @fetch,
+            partitions: partitions,
+            active_row_groups: @active_row_groups,
+            pruned_row_groups: @pruned_row_groups,
+            bloom_pruned_row_groups: @bloom_pruned_row_groups,
+            bloom_cache: @bloom_cache,
+            table_statistics: @table_statistics,
+            row_filter: row_filter,
+            runtime_filters: runtime_filters,
+          )
+        end
+
         # Estimates the output row count across active row groups, capped by `#fetch` if set.
         def estimated_row_count : Int64?
           total = @active_row_groups.sum(&.num_rows)
+          total = total // 2 if @row_filter
+          @runtime_filters.each { |target| total = (total * target.selectivity).ceil.to_i64 }
           if f = @fetch
             Math.min(total, f)
           else
@@ -367,13 +447,32 @@ module Querious
           end
         end
 
+        # Returns the number of rows in the active row groups, capped by `#fetch`,
+        # and the column ranges of the whole file. The number is unknown if the scan
+        # filters rows.
+        def statistics : TableStatistics?
+          columns = @table_statistics.try(&.column_statistics)
+          columns ||= {} of String => Querious::ColumnStatistics
+          exact = @row_filter.nil? && @runtime_filters.empty?
+          TableStatistics.new(row_count: exact ? estimated_row_count : nil, column_statistics: columns)
+        end
+
+        # Describes the table column behind output column `index`, before pruning.
+        def column_domain(index : Int32) : ColumnDomain?
+          stats = @table_statistics
+          return nil unless stats
+          ColumnDomain.from_statistics(@metadata.num_rows, stats.column(@schema[index].name))
+        end
+
         # Returns an empty array because a scan operator is a leaf node.
         def children : Array(ExecutionPlan)
           [] of ExecutionPlan
         end
 
-        # Executes the assigned row-group slice for `partition` using `context`,
-        # reading only projected column chunks and accounting scanned bytes.
+        # Scans the row groups of `partition` using `context`, reading only
+        # projected column chunks and accounting scanned bytes. Partitions executed
+        # with the same `context` share the work: one that finishes early takes over
+        # row groups from the others.
         def execute(partition : Int32, context : TaskContext) : RecordBatchStream
           if partition < 0 || partition >= @partitions
             raise ArgumentError.new("ParquetScanExec partition #{partition} out of range 0...#{@partitions}")
@@ -383,27 +482,19 @@ module Querious
           pool = context.memory_pool
           store = @store
           path = @path
-          rgs = if @partitions == 1
-                  @active_row_groups
-                else
-                  total = @active_row_groups.size
-                  base = total // @partitions
-                  rem = total % @partitions
-                  start = partition * base + Math.min(partition, rem)
-                  len = base + (partition < rem ? 1 : 0)
-                  len > 0 ? @active_row_groups[start, len] : [] of Arrow::Parquet::RowGroupMeta
-                end
+          rgs = row_groups_for(partition, context)
           full_schema = @full_schema
           out_schema = @schema
           fetch = @fetch
+          return execute_filtered(rgs, col_indices, context) if @row_filter || !@runtime_filters.empty?
 
           ChannelBatchStream.spawn(out_schema, context) do |sender|
             emitted = 0_i64
             unless rgs.empty?
-              scratch = Arrow::Parquet::Reader::Scratch.new
+              scratch = Arrow::Parquet::Reader::Scratch.acquire
               begin
                 store.open_read(path) do |io|
-                  rgs.each do |rg|
+                  while rg = rgs.next?
                     break if sender.cancelled?
                     break if fetch && emitted >= fetch
 
@@ -446,6 +537,44 @@ module Querious
           end
         end
 
+        # Returns the row groups for `partition`: a share of its own, and then those
+        # that other partitions running in the same `context` have not got to.
+        private def row_groups_for(partition : Int32, context : TaskContext) : RowGroupQueue::Reader
+          return RowGroupQueue.new(@active_row_groups, 1, context).reader(0) if @partitions == 1
+          @queues_mutex.synchronize do
+            queue = @queues.find { |candidate| candidate.context.same?(context) && !candidate.claimed?(partition) }
+            @queues << (queue = RowGroupQueue.new(@active_row_groups, @partitions, context)) unless queue
+            reader = queue.reader(partition)
+            @queues.delete(queue) if queue.fully_claimed?
+            reader
+          end
+        end
+
+        private def execute_filtered(
+          row_groups : RowGroupQueue::Reader,
+          col_indices : Array(Int32),
+          context : TaskContext,
+        ) : RecordBatchStream
+          ChannelBatchStream.spawn(@schema, context) do |sender|
+            reader = FilteredRowGroupReader.new(@full_schema, @schema, col_indices, @row_filter, context.memory_pool)
+            matching = row_groups.empty? || reader.add_runtime_filters(@runtime_filters, context, sender.cancellation)
+            unless row_groups.empty? || !matching
+              begin
+                @store.open_read(@path) do |io|
+                  while rg = row_groups.next?
+                    break if sender.cancelled?
+                    batch = reader.read(io, rg) { |bytes| context.record_scan_bytes!(bytes) }
+                    break if batch && !sender.send(batch)
+                  end
+                end
+              ensure
+                reader.close
+              end
+            end
+            sender.send(Watermark::MAX)
+          end
+        end
+
         # Writes a human-readable summary of this Parquet scan operator to `io`.
         def describe(io : IO, indent : Int32 = 0) : Nil
           parts = ["ParquetScanExec: #{@path.inspect} row_groups=#{@active_row_groups.size}/#{@metadata.row_groups.size}"]
@@ -457,6 +586,12 @@ module Querious
           end
           if f = @fetch
             parts << "fetch=#{f}"
+          end
+          if predicate = @row_filter
+            parts << "filter=#{predicate}"
+          end
+          unless @runtime_filters.empty?
+            parts << "runtime_filters=[#{@runtime_filters.map { |target| @schema[target.column].name }.join(", ")}]"
           end
           write_line(io, indent, parts.join(' '))
         end

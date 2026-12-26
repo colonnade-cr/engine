@@ -10,6 +10,7 @@ require "../physical_plan/operators"
 require "../physical_plan/set_ops"
 require "../physical_plan/unnest"
 require "../physical_plan/hash_aggregate"
+require "../physical_plan/distinct_aggregates"
 require "../physical_plan/hash_join"
 require "../physical_plan/symmetric_hash_join"
 require "../physical_plan/sort"
@@ -190,6 +191,9 @@ module Querious
           udaf: unwrapped.udaf,
         )
       end
+      if plan.window.nil? && plan.emit_mode.final? && (split = Physical::DistinctAggregates.rewrite(input_exec, group_exprs, aggr_specs))
+        input_exec, group_exprs, aggr_specs = split
+      end
       Physical::HashAggregateExec.new(
         input_exec, group_exprs, aggr_specs, plan.schema, plan.window, Physical::AggregateMode::Single, plan.emit_mode
       )
@@ -208,39 +212,21 @@ module Querious
         Physical::SymmetricHashJoinExec.new(
           left_exec, right_exec, left_keys, right_keys, plan.schema, plan.interval
         )
-      elsif plan.on.empty? || (plan.filter && !plan.join_type.inner?)
-        # Build combined [left..., right...] schema for predicate evaluation
-        left_fields = left_exec.schema.fields
-        right_fields = right_exec.schema.fields
-        combined_fields = left_fields.dup
-        left_names = left_fields.map(&.name).to_set
-        right_out_names = Array(String).new(right_fields.size)
-        right_fields.each_with_index do |rf, idx|
-          rname = if idx < plan.right_output_names.size
-                    plan.right_output_names[idx]
-                  else
-                    left_names.includes?(rf.name) ? "#{rf.name}#{plan.right_suffix}" : rf.name
-                  end
-          right_out_names << rname
-          combined_fields << Arrow::Field.new(rname, rf.data_type, nullable: true)
-        end
-        filter_schema = Arrow::Schema.new(combined_fields)
-
-        preds = [] of LogicalExpr
-        plan.on.each_with_index do |(lk, rk), _|
-          r_idx = right_exec.schema.index_of(rk)
-          r_out = right_out_names[r_idx]
-          preds << BinaryExpr.new(ColumnExpr.new(lk), BinaryOp::Eq, ColumnExpr.new(r_out))
-        end
-        if f = plan.filter
-          preds << f
-        end
-        combined_pred = LogicalExpr.combine_conjuncts(preds) || LiteralExpr.new(ScalarValue.from(true))
-        phys_pred = PhysicalExprCompiler.compile(combined_pred, filter_schema)
+      elsif plan.on.empty?
+        filter_schema = plan.filter_schema
+        predicate = plan.filter || LiteralExpr.new(ScalarValue.from(true))
+        phys_pred = PhysicalExprCompiler.compile(predicate, filter_schema)
         Physical::NestedLoopJoinExec.new(
           left_exec, right_exec, phys_pred, plan.join_type, plan.schema, filter_schema
         )
       else
+        unless plan.join_type.inner?
+          return Physical::HashJoinExec.new(
+            left_exec, right_exec, left_keys, right_keys, plan.join_type, plan.schema,
+            filter: Physical::JoinFilter.for(plan, left_exec.schema, right_exec.schema)
+          )
+        end
+        # Filtering the output instead lets inner joins use the fastest probe paths.
         hj = Physical::HashJoinExec.new(
           left_exec, right_exec, left_keys, right_keys, plan.join_type, plan.schema
         )
@@ -894,6 +880,7 @@ module Querious
         target_partitions: target_parts,
         coalesce_batches: cfg_snap.coalesce_batches?,
         batch_size: cfg_snap.batch_size,
+        spill: !@runtime_env.disk_manager.nil? && !(cfg_snap.spill_memory_budget || @runtime_env.spill_memory_budget).nil?,
       )
       @physical_optimizer.optimize(raw_phys, cfg)
     end

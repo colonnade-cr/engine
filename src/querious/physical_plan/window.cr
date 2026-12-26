@@ -1,5 +1,6 @@
 require "./execution_plan"
 require "./sort"
+require "./row_partitions"
 require "../expr/window_expr"
 require "querious-common"
 
@@ -56,6 +57,9 @@ module Querious
         @frame : SqlParser::SqlWindowFrame? = nil,
         @udwf : WindowUDF? = nil,
       )
+        if @func.avg? && @args[0].data_type.decimal128?
+          @args = [PhysicalCast.new(@args[0], Arrow::DataType.float64)] of PhysicalExpr
+        end
       end
     end
 
@@ -93,9 +97,24 @@ module Querious
         @input.boundedness
       end
 
-      # Requires a single input partition so partitions and orderings are computed globally.
+      # Requires rows of the same `PARTITION BY` keys to be in the same input
+      # partition, or a single one if there are no keys common to all `specs`.
       def required_input_distribution : Array(Distribution)
-        [Distribution::SinglePartition.new] of Distribution
+        keys = shared_partition_keys
+        [keys ? Distribution::HashPartitioned.new(keys) : Distribution::SinglePartition.new] of Distribution
+      end
+
+      # Returns the partitioning of `input`, which every partition of is computed on its own.
+      def output_partitioning : Partitioning
+        @input.output_partitioning
+      end
+
+      # Returns the columns that every window is partitioned by, if any.
+      private def shared_partition_keys : Array(PhysicalExpr)?
+        shared = @specs.map(&.partition_by.compact_map(&.as?(PhysicalColumn))).reduce do |keys, others|
+          keys.select { |key| others.any? { |other| other.index == key.index } }
+        end
+        shared.map(&.as(PhysicalExpr)) unless shared.empty?
       end
 
       # Returns the single-element child array containing `input`.
@@ -183,7 +202,7 @@ module Querious
                 out_cols = dense.columns.map(&.retain)
                 # Count how many specs share each column-only partition_by key so we
                 # can build partitions once and avoid unnecessary copies.
-                part_cache = Hash(Array(Int32), Array(Array(Int32))).new
+                part_cache = Hash(Array(Int32), RowPartitions).new
                 part_uses = Hash(Array(Int32), Int32).new(0)
                 @specs.each do |spec|
                   if pk = partition_col_key(spec.partition_by)
@@ -204,7 +223,7 @@ module Querious
                                    part_uses[pk] = rem
                                    if !spec.order_by.empty? && rem > 0
                                      # Another spec will still use these unsorted partitions; dup rows
-                                     cached.map(&.dup)
+                                     cached.dup
                                    else
                                      cached
                                    end
@@ -243,7 +262,7 @@ module Querious
         private def eval_window(
           batch : Arrow::RecordBatch,
           spec : PhysicalWindowSpec,
-          partitions : Array(Array(Int32)),
+          partitions : RowPartitions,
         ) : Arrow::ColumnArray
           n = batch.row_count
 
@@ -277,21 +296,20 @@ module Querious
         end
 
         private def sort_partitions!(
-          partitions : Array(Array(Int32)),
+          partitions : RowPartitions,
           order_cols : Array(Arrow::ColumnArray),
           order_by : Array(PhysicalSortExpr),
         ) : Nil
           if order_by.size == 1 && sort_partitions_single_numeric!(partitions, order_cols[0], order_by[0])
             return
           end
-          partitions.each do |rows|
-            next if rows.size <= 1
-            rows.sort! { |a, b| compare_order_rows(order_cols, order_by, a, b) }
+          RowSorter.open(order_cols, order_by, @pool) do |sorter|
+            partitions.each { |rows| sorter.sort(rows.to_unsafe.as(Pointer(UInt32)), rows.size) }
           end
         end
 
         private def sort_partitions_single_numeric!(
-          partitions : Array(Array(Int32)),
+          partitions : RowPartitions,
           col : Arrow::ColumnArray,
           se : PhysicalSortExpr,
         ) : Bool
@@ -350,7 +368,7 @@ module Querious
         end
 
         private def radix_sort_partitions_64(
-          partitions : Array(Array(Int32)),
+          partitions : RowPartitions,
           col : Arrow::PrimitiveArray(T),
           asc : Bool,
           nulls_first : Bool,
@@ -556,7 +574,7 @@ module Querious
         end
 
         private def radix_sort_partitions_32(
-          partitions : Array(Array(Int32)),
+          partitions : RowPartitions,
           col : Arrow::PrimitiveArray(T),
           asc : Bool,
           nulls_first : Bool,
@@ -698,9 +716,9 @@ module Querious
         private def build_partitions(
           batch : Arrow::RecordBatch,
           part_exprs : Array(PhysicalExpr),
-        ) : Array(Array(Int32))
+        ) : RowPartitions
           n = batch.row_count
-          return [Array(Int32).new(n) { |i| i }] if part_exprs.empty?
+          return RowPartitions.single(n) if part_exprs.empty?
 
           part_cols = Array(Arrow::ColumnArray).new(part_exprs.size)
           begin
@@ -716,28 +734,22 @@ module Querious
             end
 
             tbl = Querious::FlatGroupTable.new(Math.max(16, n // 4), pool: @pool)
-            groups = [] of Array(Int32)
+            group_ids = Slice(Int32).new(n)
             begin
               encoded = Arrow::RowEncoder.encode(part_cols, n, @pool)
               begin
                 n.times do |r|
                   ptr = encoded.row_ptr(r)
                   len = encoded.row_len(r)
-                  h = Arrow::RowEncoder.hash_bytes(ptr, len)
-                  gid, inserted = tbl.find_or_insert(ptr, len, h)
-                  if inserted
-                    groups << [r]
-                  else
-                    groups[gid] << r
-                  end
+                  group_ids[r], _ = tbl.find_or_insert(ptr, len, Arrow::RowEncoder.hash_bytes(ptr, len))
                 end
               ensure
                 encoded.release
               end
+              RowPartitions.new(group_ids, tbl.group_count)
             ensure
               tbl.release
             end
-            groups
           ensure
             part_cols.each(&.release)
           end
@@ -746,13 +758,11 @@ module Querious
         # Fast 2-pass exact-capacity partition builder for single Utf8ViewArray keys:
         # bypasses RowEncoder completely using a 64-slot stack cache (with inline word
         # mixing so shared-prefix keys like "svc-alpha"/"svc-gamma" never thrash).
-        private def build_partitions_utf8(col : Arrow::Utf8ViewArray, n : Int32) : Array(Array(Int32))
-          return [] of Array(Int32) if n == 0
-          gids_buf = Arrow::AlignedBuffer.allocate(n.to_i64 * sizeof(Int32), pool: @pool, zero: false)
+        private def build_partitions_utf8(col : Arrow::Utf8ViewArray, n : Int32) : RowPartitions
+          group_ids = Slice(Int32).new(n)
           tbl = Querious::FlatGroupTable.new(64, pool: @pool)
-          counts = [] of Int32
           begin
-            gids_ptr = gids_buf.as_ptr(Int32)
+            gids_ptr = group_ids.to_unsafe
             null_byte = 0_u8
             null_hash = Arrow::RowEncoder.hash_bytes(pointerof(null_byte), 1)
             has_nulls = col.null_count > 0
@@ -770,9 +780,7 @@ module Querious
             r = 0
             while r < n
               if has_nulls && col.null?(r)
-                gid, inserted = tbl.find_or_insert(pointerof(null_byte), 1, null_hash)
-                counts << 0 if inserted
-                counts[gid] += 1
+                gid, _ = tbl.find_or_insert(pointerof(null_byte), 1, null_hash)
                 gids_ptr[r] = gid
                 r += 1
                 next
@@ -821,7 +829,6 @@ module Querious
 
               if matched >= 0
                 gids_ptr[r] = matched
-                counts[matched] += 1
                 r += 1
                 next
               end
@@ -830,9 +837,7 @@ module Querious
               slen = raw.size
               rptr = raw.to_unsafe
               h = Arrow::RowEncoder.hash_utf8_key(rptr, slen)
-              gid, inserted = tbl.find_or_insert_utf8(rptr, slen, h)
-              counts << 0 if inserted
-              counts[gid] += 1
+              gid, _ = tbl.find_or_insert_utf8(rptr, slen, h)
               gids_ptr[r] = gid
 
               victim = if cg0 < 0
@@ -850,23 +855,15 @@ module Querious
               r += 1
             end
 
-            num_groups = counts.size
-            groups = Array(Array(Int32)).new(num_groups) { |g| Array(Int32).new(counts[g]) }
-            r = 0
-            while r < n
-              groups.to_unsafe[gids_ptr[r]] << r
-              r += 1
-            end
-            groups
+            RowPartitions.new(group_ids, tbl.group_count)
           ensure
-            gids_buf.release
             tbl.release
           end
         end
 
         private def eval_function(
           spec : PhysicalWindowSpec,
-          partitions : Array(Array(Int32)),
+          partitions : RowPartitions,
           order_cols : Array(Arrow::ColumnArray),
           arg_cols : Array(Arrow::ColumnArray),
           n : Int32,
@@ -1033,7 +1030,9 @@ module Querious
               Arrow::Int64Array.new(buf, n, nil)
             end
           when .sum?
-            if frame = spec.frame
+            if (dec = arg_cols[0]).is_a?(Arrow::Decimal128Array)
+              eval_window_decimal_sum(dec, spec.output_type, partitions, order_cols, spec.order_by, spec.frame, has_order, n)
+            elsif frame = spec.frame
               eval_window_sum_framed(arg_cols[0], spec.output_type, partitions, order_cols, spec.order_by, frame, n)
             else
               eval_window_sum(arg_cols[0], spec.output_type, partitions, order_cols, spec.order_by, has_order, n)
@@ -1107,7 +1106,7 @@ module Querious
             begin
               partitions.each do |rows|
                 @cancellation.check!
-                res = udwf.evaluate_partition(arg_cols, rows, @pool)
+                res = udwf.evaluate_partition(arg_cols, rows.to_a, @pool)
                 part_outputs << res
                 rows.each_with_index do |row_idx, local_i|
                   scatter_pos[row_idx] = flat_offset + local_i.to_u32
@@ -1134,7 +1133,7 @@ module Querious
         end
 
         private def frame_range_for(
-          rows : Array(Int32),
+          rows : Slice(Int32),
           pos : Int32,
           order_cols : Array(Arrow::ColumnArray),
           order_by : Array(PhysicalSortExpr),
@@ -1475,7 +1474,7 @@ module Querious
 
         private def eval_window_count_framed(
           src : Arrow::ColumnArray?,
-          partitions : Array(Array(Int32)),
+          partitions : RowPartitions,
           order_cols : Array(Arrow::ColumnArray),
           order_by : Array(PhysicalSortExpr),
           frame : SqlParser::SqlWindowFrame,
@@ -1505,7 +1504,7 @@ module Querious
         private def eval_window_sum_framed(
           src : Arrow::ColumnArray,
           out_type : Arrow::DataType,
-          partitions : Array(Array(Int32)),
+          partitions : RowPartitions,
           order_cols : Array(Arrow::ColumnArray),
           order_by : Array(PhysicalSortExpr),
           frame : SqlParser::SqlWindowFrame,
@@ -1568,7 +1567,7 @@ module Querious
 
         private def eval_window_avg_framed(
           src : Arrow::ColumnArray,
-          partitions : Array(Array(Int32)),
+          partitions : RowPartitions,
           order_cols : Array(Arrow::ColumnArray),
           order_by : Array(PhysicalSortExpr),
           frame : SqlParser::SqlWindowFrame,
@@ -1604,7 +1603,7 @@ module Querious
         private def eval_window_minmax(
           src : Arrow::ColumnArray,
           is_min : Bool,
-          partitions : Array(Array(Int32)),
+          partitions : RowPartitions,
           order_cols : Array(Arrow::ColumnArray),
           order_by : Array(PhysicalSortExpr),
           frame : SqlParser::SqlWindowFrame?,
@@ -1624,16 +1623,116 @@ module Querious
           when Arrow::Float64Array    then eval_minmax_prim(Float64, src, is_min, partitions, order_cols, order_by, frame, has_order, n)
           when Arrow::Utf8ViewArray   then eval_minmax_bytes(src, is_min, partitions, order_cols, order_by, frame, has_order, n)
           when Arrow::BinaryViewArray then eval_minmax_bytes(src, is_min, partitions, order_cols, order_by, frame, has_order, n)
+          when Arrow::Decimal128Array then eval_window_decimal_minmax(src, is_min, partitions, order_cols, order_by, frame, has_order, n)
           else
             raise UnsupportedError.new("Window MIN/MAX not supported for #{src.data_type}")
           end
+        end
+
+        # Yields the `{first, last}` positions within `rows` framing each position,
+        # in ascending position order.
+        private def each_window_frame(
+          rows : Slice(Int32),
+          order_cols : Array(Arrow::ColumnArray),
+          order_by : Array(PhysicalSortExpr),
+          frame : SqlParser::SqlWindowFrame?,
+          has_order : Bool,
+          & : Int32, Int32, Int32 -> _
+        ) : Nil
+          last = has_order ? -1 : rows.size - 1
+          rows.size.times do |pos|
+            if frame
+              lo, hi = frame_range_for(rows, pos, order_cols, order_by, frame)
+              yield pos, Math.max(lo, 0), Math.min(hi, rows.size - 1)
+            else
+              # Default frame: everything up to the last peer of the current row.
+              if pos > last
+                last = pos
+                while last + 1 < rows.size && compare_order_rows(order_cols, order_by, rows[last + 1], rows[pos]) == 0
+                  last += 1
+                end
+              end
+              yield pos, 0, last
+            end
+          end
+        end
+
+        private def eval_window_decimal_sum(
+          src : Arrow::Decimal128Array,
+          out_type : Arrow::DataType,
+          partitions : RowPartitions,
+          order_cols : Array(Arrow::ColumnArray),
+          order_by : Array(PhysicalSortExpr),
+          frame : SqlParser::SqlWindowFrame?,
+          has_order : Bool,
+          n : Int32,
+        ) : Arrow::Decimal128Array
+          sums = Array(Int128?).new(n, nil)
+          partitions.each do |rows|
+            @cancellation.check!
+            sum : Int128? = nil
+            from = 0
+            upto = -1
+            each_window_frame(rows, order_cols, order_by, frame, has_order) do |pos, lo, hi|
+              # Extend the running sum when the frame only grew, and restart it otherwise.
+              if lo != from || hi < upto
+                sum = nil
+                from = lo
+                upto = lo - 1
+              end
+              while upto < hi
+                upto += 1
+                row = rows[upto]
+                sum = (sum || 0_i128) + src.raw_value(row) if src.valid?(row)
+              end
+              sums[rows[pos]] = sum
+            end
+          end
+          Arrow::Decimal128Array.from_nullable(sums, pool: @pool, data_type: out_type)
+        rescue ex : OverflowError
+          raise ExecutionError.new("Decimal128 overflow in window SUM: #{ex.message}")
+        end
+
+        private def eval_window_decimal_minmax(
+          src : Arrow::Decimal128Array,
+          is_min : Bool,
+          partitions : RowPartitions,
+          order_cols : Array(Arrow::ColumnArray),
+          order_by : Array(PhysicalSortExpr),
+          frame : SqlParser::SqlWindowFrame?,
+          has_order : Bool,
+          n : Int32,
+        ) : Arrow::ColumnArray
+          best_rows = Array(Int32).new(n, -1)
+          partitions.each do |rows|
+            @cancellation.check!
+            best = -1
+            from = 0
+            upto = -1
+            each_window_frame(rows, order_cols, order_by, frame, has_order) do |pos, lo, hi|
+              if lo != from || hi < upto
+                best = -1
+                from = lo
+                upto = lo - 1
+              end
+              while upto < hi
+                upto += 1
+                row = rows[upto]
+                next unless src.valid?(row)
+                value = src.raw_value(row)
+                best = row if best < 0 || (is_min ? value < src.raw_value(best) : value > src.raw_value(best))
+              end
+              best_rows[rows[pos]] = best
+            end
+          end
+          Arrow::Kernels.take_nullable(src, best_rows, @pool)
         end
 
         private def eval_minmax_prim(
           type : T.class,
           src : Arrow::PrimitiveArray(T),
           is_min : Bool,
-          partitions : Array(Array(Int32)),
+          partitions : RowPartitions,
           order_cols : Array(Arrow::ColumnArray),
           order_by : Array(PhysicalSortExpr),
           frame : SqlParser::SqlWindowFrame?,
@@ -1737,7 +1836,7 @@ module Querious
         private def eval_minmax_bytes(
           src : Arrow::Utf8ViewArray | Arrow::BinaryViewArray,
           is_min : Bool,
-          partitions : Array(Array(Int32)),
+          partitions : RowPartitions,
           order_cols : Array(Arrow::ColumnArray),
           order_by : Array(PhysicalSortExpr),
           frame : SqlParser::SqlWindowFrame?,
@@ -1843,7 +1942,7 @@ module Querious
         private def eval_window_sum(
           src : Arrow::ColumnArray,
           out_type : Arrow::DataType,
-          partitions : Array(Array(Int32)),
+          partitions : RowPartitions,
           order_cols : Array(Arrow::ColumnArray),
           order_by : Array(PhysicalSortExpr),
           has_order : Bool,
@@ -1982,7 +2081,7 @@ module Querious
 
         private def eval_window_avg(
           src : Arrow::ColumnArray,
-          partitions : Array(Array(Int32)),
+          partitions : RowPartitions,
           order_cols : Array(Arrow::ColumnArray),
           order_by : Array(PhysicalSortExpr),
           has_order : Bool,
@@ -2100,46 +2199,7 @@ module Querious
           a : Int32,
           b : Int32,
         ) : Int32
-          specs.each_with_index do |se, k|
-            col = cols[k]
-            an = col.null?(a)
-            bn = col.null?(b)
-            if an || bn
-              next if an && bn
-              return an ? (se.nulls_first? ? -1 : 1) : (se.nulls_first? ? 1 : -1)
-            end
-            cmp = case col
-                  when Arrow::Int64Array      then col.raw_value(a) <=> col.raw_value(b)
-                  when Arrow::Int32Array      then col.raw_value(a) <=> col.raw_value(b)
-                  when Arrow::Int16Array      then col.raw_value(a) <=> col.raw_value(b)
-                  when Arrow::Int8Array       then col.raw_value(a) <=> col.raw_value(b)
-                  when Arrow::UInt64Array     then col.raw_value(a) <=> col.raw_value(b)
-                  when Arrow::UInt32Array     then col.raw_value(a) <=> col.raw_value(b)
-                  when Arrow::UInt16Array     then col.raw_value(a) <=> col.raw_value(b)
-                  when Arrow::UInt8Array      then col.raw_value(a) <=> col.raw_value(b)
-                  when Arrow::Float64Array    then col.raw_value(a) < col.raw_value(b) ? -1 : (col.raw_value(a) > col.raw_value(b) ? 1 : 0)
-                  when Arrow::Float32Array    then col.raw_value(a) < col.raw_value(b) ? -1 : (col.raw_value(a) > col.raw_value(b) ? 1 : 0)
-                  when Arrow::BooleanArray    then (col.raw_value(a) ? 1 : 0) <=> (col.raw_value(b) ? 1 : 0)
-                  when Arrow::Decimal128Array then col.raw_value(a) <=> col.raw_value(b)
-                  when Arrow::IntervalArray   then col[a].not_nil! <=> col[b].not_nil!
-                  when Arrow::Utf8ViewArray
-                    ba = col.raw_bytes(a)
-                    bb = col.raw_bytes(b)
-                    min_len = Math.min(ba.size, bb.size)
-                    c = min_len > 0 ? Arrow::AlignedLibC.memcmp(ba.to_unsafe.as(Void*), bb.to_unsafe.as(Void*), min_len.to_u64) : 0
-                    c != 0 ? c : (ba.size <=> bb.size)
-                  when Arrow::BinaryViewArray
-                    ba = col.raw_bytes(a)
-                    bb = col.raw_bytes(b)
-                    min_len = Math.min(ba.size, bb.size)
-                    c = min_len > 0 ? Arrow::AlignedLibC.memcmp(ba.to_unsafe.as(Void*), bb.to_unsafe.as(Void*), min_len.to_u64) : 0
-                    c != 0 ? c : (ba.size <=> bb.size)
-                  else 0
-                  end
-            next if cmp == 0
-            return se.asc? ? cmp : -cmp
-          end
-          0
+          RowSorter.compare(cols, specs, a, b)
         end
       end
     end

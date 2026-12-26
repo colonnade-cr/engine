@@ -87,6 +87,11 @@ module Querious
         @input.output_partitioning
       end
 
+      # Returns the domain of the same column of `#input`.
+      def column_domain(index : Int32) : ColumnDomain?
+        @input.column_domain(index)
+      end
+
       # Estimates post-filter table statistics by scaling `#input`'s row count and
       # byte size by the estimated predicate selectivity.
       def statistics : TableStatistics?
@@ -113,7 +118,8 @@ module Querious
         case expr
         when PhysicalBinary
           if expr.op.and?
-            return estimate_selectivity(expr.left, stats) * estimate_selectivity(expr.right, stats)
+            ranges = {} of String => {Float64, Float64}
+            return conjunct_selectivity(expr, stats, ranges) * ranges.each_value.product { |(from, to)| (to - from).clamp(0.001, 1.0) }
           elsif expr.op.or?
             p1 = estimate_selectivity(expr.left, stats)
             p2 = estimate_selectivity(expr.right, stats)
@@ -132,19 +138,9 @@ module Querious
           elsif expr.op.lt? || expr.op.lte? || expr.op.gt? || expr.op.gte?
             col, lit = extract_col_lit(expr)
             if col && lit && (cs = stats.column(col.name))
-              if (min_v = cs.min_value) && (max_v = cs.max_value)
-                lo = scalar_to_f64?(min_v)
-                hi = scalar_to_f64?(max_v)
-                v = scalar_to_f64?(lit.value)
-                if lo && hi && v
-                  if hi == lo
-                    return 0.5
-                  end
-                  frac = ((v - lo) / (hi - lo)).clamp(0.0, 1.0)
-                  flipped = !expr.left.is_a?(PhysicalColumn)
-                  is_less = flipped ? (expr.op.gt? || expr.op.gte?) : (expr.op.lt? || expr.op.lte?)
-                  return (is_less ? frac : (1.0 - frac)).clamp(0.01, 1.0)
-                end
+              if bound = range_bound(expr, lit.value, cs)
+                frac, is_less = bound
+                return (is_less ? frac : (1.0 - frac)).clamp(0.01, 1.0)
               end
             end
             return 0.33
@@ -164,8 +160,43 @@ module Querious
               return expr.negated? ? (1.0 - in_sel) : in_sel
             end
           end
+        when PhysicalLike
+          return expr.negated? ? 0.9 : 0.1
         end
         0.5
+      end
+
+      # Multiplies the selectivities of the conjuncts of `expr`, except for the
+      # bounds they put on a column of known range. Those are narrowed down in
+      # `ranges` instead, as the two ends of one range are not independent.
+      private def conjunct_selectivity(expr : PhysicalExpr, stats : TableStatistics, ranges : Hash(String, {Float64, Float64})) : Float64
+        return estimate_selectivity(expr, stats) unless expr.is_a?(PhysicalBinary)
+        if expr.op.and?
+          return conjunct_selectivity(expr.left, stats, ranges) * conjunct_selectivity(expr.right, stats, ranges)
+        end
+        if expr.op.lt? || expr.op.lte? || expr.op.gt? || expr.op.gte?
+          col, lit = extract_col_lit(expr)
+          if col && lit && (cs = stats.column(col.name)) && (bound = range_bound(expr, lit.value, cs))
+            frac, is_less = bound
+            from, to = ranges[col.name]? || {0.0, 1.0}
+            ranges[col.name] = is_less ? {from, Math.min(to, frac)} : {Math.max(from, frac), to}
+            return 1.0
+          end
+        end
+        estimate_selectivity(expr, stats)
+      end
+
+      # Returns how far into its column's range the bound `value` of comparison
+      # `expr` lies, and whether the column must be below it.
+      private def range_bound(expr : PhysicalBinary, value : ScalarValue, column : ColumnStatistics) : {Float64, Bool}?
+        lo = column.min_value.try { |min| scalar_to_f64?(min) }
+        hi = column.max_value.try { |max| scalar_to_f64?(max) }
+        v = scalar_to_f64?(value)
+        return nil unless lo && hi && v
+        flipped = !expr.left.is_a?(PhysicalColumn)
+        is_less = flipped ? (expr.op.gt? || expr.op.gte?) : (expr.op.lt? || expr.op.lte?)
+        return {0.5, is_less} if hi == lo
+        {((v - lo) / (hi - lo)).clamp(0.0, 1.0), is_less}
       end
 
       private def extract_col_lit(expr : PhysicalBinary) : {PhysicalColumn?, PhysicalLiteral?}
@@ -389,6 +420,12 @@ module Querious
       # Returns the output partitioning preserved from `#input`.
       def output_partitioning : Partitioning
         @input.output_partitioning
+      end
+
+      # Returns the domain of the `#input` column behind output column `index`, if
+      # it is a plain column reference.
+      def column_domain(index : Int32) : ColumnDomain?
+        (expr = @exprs[index].as?(PhysicalColumn)) ? @input.column_domain(expr.index) : nil
       end
 
       # Returns the table statistics propagated from `#input`.
