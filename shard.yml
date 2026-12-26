@@ -17,40 +17,40 @@ dependencies:
     branch: main
   arrow-ipc:
     github: arrow-cr/arrow-ipc
-    branch: main
+    version: ~> 1.0.0
   arrow-parquet:
     github: arrow-cr/arrow-parquet
-    branch: main
+    version: ~> 1.0.0
   arrow-avro:
     github: arrow-cr/arrow-avro
-    branch: main
+    version: ~> 1.0.0
   arrow-orc:
     github: arrow-cr/arrow-orc
-    branch: main
+    version: ~> 1.0.0
   arrow-vortex:
     github: arrow-cr/arrow-vortex
-    branch: main
+    version: ~> 1.0.0
   arrow-delta:
     github: arrow-cr/arrow-delta
-    branch: main
+    version: ~> 1.0.0
   arrow-iceberg:
     github: arrow-cr/arrow-iceberg
-    branch: main
+    version: ~> 1.0.0
   arrow-ducklake:
     github: arrow-cr/arrow-ducklake
-    branch: main
+    version: ~> 1.0.0
   object-store:
     github: object-store-cr/object-store
-    branch: main
+    version: ~> 1.0.0
   sql-parser:
     github: sql-parser-cr/sql-parser
-    branch: main
+    version: ~> 1.0.0
   xxhash:
     github: algo-cr/xxhash
-    branch: main
+    version: ~> 1.0.0
   hyperloglog:
     github: algo-cr/hyperloglog
-    branch: main
+    version: ~> 1.0.0
   tdigest:
     github: algo-cr/tdigest
-    branch: main
+    version: ~> 1.0.0
