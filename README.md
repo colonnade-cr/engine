@@ -26,6 +26,7 @@ dependencies:
 **Native prerequisites:**
 - `libssl-dev` (via `object-store` HTTPS support)
 - `libzstd-dev` and `pkg-config` (via `arrow-parquet`, `arrow-vortex`, `arrow-avro`, and `arrow-orc`)
+- `lld` (Linux only; Crystal uses it by itself once it is installed). GNU ld takes Crystal method names with an `@` for versioned symbols and can hold only 32,767 of them. A program with more, such as a debug build of the engine specs, then fails to start with `symbol lookup error: undefined symbol: dl_iterate_phdr`
 - Rust toolchain (`cargo` / `rustc`) for building `arrow-vortex`'s static `pco_shim` (`postinstall` runs `make -C native`)
 
 ## Quick Example
