@@ -92,8 +92,8 @@ describe "Hash joins on several integer columns" do
       left = random_keys(rng, 300, a, b)
       # The build side covers only part of each range, so some probes fall outside it.
       right = random_keys(rng, 120, a[0, a.size * 2 // 3], b[1..])
-      env = Querious::RuntimeEnv.default_parallel(target_partitions: 3)
-      [Querious::Session.new, Querious::Session.new(env)].each do |session|
+      env = Colonnade::RuntimeEnv.default_parallel(target_partitions: 3)
+      [Colonnade::Session.new, Colonnade::Session.new(env)].each do |session|
         pool = session.runtime_env.memory_pool
         register(session, pool, "l", types, left)
         register(session, pool, "r", types, right)

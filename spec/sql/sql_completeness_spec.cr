@@ -3,7 +3,7 @@ require "../spec_helper"
 describe "SQL Completeness & Aggregates" do
   it "executes SELECT without FROM and CAST from utf8 to int, bigint, float, double, boolean, timestamp" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
 
       # Pure literal SELECT without FROM
       batches = session.collect(session.sql(<<-SQL))
@@ -73,8 +73,8 @@ describe "SQL Completeness & Aggregates" do
 
   it "supports SELECT DISTINCT, COUNT(DISTINCT), APPROX_COUNT_DISTINCT, and APPROX_PERCENTILE in single and parallel partial+final mode" do
     with_checked_pool do |pool|
-      env = Querious::RuntimeEnv.new(memory_pool: pool, target_partitions: 2)
-      session = Querious::Session.new(env)
+      env = Colonnade::RuntimeEnv.new(memory_pool: pool, target_partitions: 2)
+      session = Colonnade::Session.new(env)
 
       schema = Arrow::Schema.new([
         Arrow::Field.new("grp", Arrow::DataType.utf8_view, nullable: false),
@@ -152,7 +152,7 @@ describe "SQL Completeness & Aggregates" do
 
   it "executes UNION, UNION ALL, INTERSECT, EXCEPT set operations" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       schema = Arrow::Schema.new([
         Arrow::Field.new("v", Arrow::DataType.int64, nullable: false),
       ])
@@ -207,7 +207,7 @@ describe "SQL Completeness & Aggregates" do
 
   it "executes IN/NOT IN lists, IN/NOT IN subqueries, EXISTS/NOT EXISTS, scalar subqueries, and LIKE/ILIKE" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       u_schema = Arrow::Schema.new([
         Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
         Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: false),
@@ -298,7 +298,7 @@ describe "SQL Completeness & Aggregates" do
 
   it "executes CROSS JOIN, UNNEST, STRING_AGG, and ARRAY_AGG" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       a_schema = Arrow::Schema.new([
         Arrow::Field.new("a", Arrow::DataType.utf8_view, nullable: false),
       ])
@@ -369,7 +369,7 @@ describe "SQL Completeness & Aggregates" do
 
   it "executes window MIN/MAX, LAG/LEAD defaults, and ROWS/RANGE BETWEEN frame bounds" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       schema = Arrow::Schema.new([
         Arrow::Field.new("grp", Arrow::DataType.utf8_view, nullable: false),
         Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),
@@ -418,7 +418,7 @@ describe "SQL Completeness & Aggregates" do
 
   it "supports simple CASE, NULLIF, COALESCE with leading NULL, HAVING aliases, NOT IN empty subquery 3VL, FIRST_VALUE/LAST_VALUE, and window ORDER BY non-SELECT columns" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       schema = Arrow::Schema.new([
         Arrow::Field.new("id", Arrow::DataType.int64, nullable: true),
         Arrow::Field.new("grp", Arrow::DataType.utf8_view, nullable: true),

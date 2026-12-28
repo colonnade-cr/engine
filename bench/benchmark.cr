@@ -1,5 +1,5 @@
 require "json"
-require "../src/querious-engine"
+require "../src/colonnade-engine"
 
 module BenchHarness
   record Result,
@@ -96,7 +96,7 @@ results = [] of BenchHarness::Result
 pool = C::MemoryPool.new
 
 begin
-  session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+  session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
 
   # ---------------------------------------------------------------------------
   # 1. sql_filter_aggregate_100k
@@ -244,10 +244,10 @@ begin
   end
 
   if pool.used_bytes != 0_i64 || pool.live_allocations != 0_i64
-    raise "Memory leak detected in querious-engine benchmark: used_bytes=#{pool.used_bytes}, live_allocations=#{pool.live_allocations}"
+    raise "Memory leak detected in colonnade-engine benchmark: used_bytes=#{pool.used_bytes}, live_allocations=#{pool.live_allocations}"
   end
 ensure
   pool.trim_cache
 end
 
-BenchHarness.emit("querious-engine", results, json_mode)
+BenchHarness.emit("colonnade-engine", results, json_mode)

@@ -37,7 +37,7 @@ describe "Arrow RowEncoder & FlatGroupTable" do
 
   it "grows and rehashes FlatGroupTable across thousands of keys with zero leaks" do
     with_checked_pool do |pool|
-      tbl = Querious::FlatGroupTable.new(16, pool: pool)
+      tbl = Colonnade::FlatGroupTable.new(16, pool: pool)
       n = 3_000
       keys = Arrow::Int64Array.from_values(Array(Int64).new(n) { |i| (i % 1_000).to_i64 }, pool: pool)
       encoded = Arrow::RowEncoder.encode([keys] of Arrow::ColumnArray, n, pool)

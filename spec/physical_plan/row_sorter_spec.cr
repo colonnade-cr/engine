@@ -1,6 +1,6 @@
 require "../spec_helper"
 
-private alias Sorter = Querious::Physical::RowSorter
+private alias Sorter = Colonnade::Physical::RowSorter
 
 # Pairs of an array and a function comparing two of its values.
 private def random_key(rng : Random, count : Int32, pool, kind : Int32, distinct : Int32) : Arrow::ColumnArray
@@ -23,7 +23,7 @@ private def random_key(rng : Random, count : Int32, pool, kind : Int32, distinct
   end.as(Arrow::ColumnArray)
 end
 
-describe Querious::Physical::RowSorter do
+describe Colonnade::Physical::RowSorter do
   [2, 16, 17, 511, 3000].each do |count|
     it "orders #{count} rows like a comparison of all keys" do
       with_checked_pool do |pool|
@@ -31,7 +31,7 @@ describe Querious::Physical::RowSorter do
         40.times do |round|
           keys = Array.new(1 + rng.rand(3)) { |i| random_key(rng, count, pool, (i == 0 ? round : rng.rand(8)) % 8, [2, 12, 5000].sample(rng)) }
           exprs = keys.map_with_index do |key, i|
-            Querious::Physical::PhysicalSortExpr.new(Querious::PhysicalColumn.new("k#{i}", i, key.data_type, true), rng.next_bool, rng.next_bool)
+            Colonnade::Physical::PhysicalSortExpr.new(Colonnade::PhysicalColumn.new("k#{i}", i, key.data_type, true), rng.next_bool, rng.next_bool)
           end
           # Window partitions are sorted as a subset of the rows.
           rows = (0_u32...count.to_u32).select { round.even? || rng.rand(3) > 0 }
@@ -50,9 +50,9 @@ describe Querious::Physical::RowSorter do
   it "compares nulls, zeros and NaN" do
     with_checked_pool do |pool|
       key = Arrow::Float64Array.from_nullable([nil, 0.0, -0.0, Float64::NAN, -Float64::NAN, Float64::INFINITY, nil], pool: pool).as(Arrow::ColumnArray)
-      column = Querious::PhysicalColumn.new("k", 0, key.data_type, true)
-      up = [Querious::Physical::PhysicalSortExpr.new(column, asc: true, nulls_first: false)]
-      down = [Querious::Physical::PhysicalSortExpr.new(column, asc: false, nulls_first: true)]
+      column = Colonnade::PhysicalColumn.new("k", 0, key.data_type, true)
+      up = [Colonnade::Physical::PhysicalSortExpr.new(column, asc: true, nulls_first: false)]
+      down = [Colonnade::Physical::PhysicalSortExpr.new(column, asc: false, nulls_first: true)]
       {% for pair in [[1, 2], [3, 4], [0, 6]] %}
         Sorter.compare([key], up, {{pair[0]}}, {{pair[1]}}).should eq(0)
       {% end %}

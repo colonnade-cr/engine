@@ -1,6 +1,6 @@
 require "./spec_helper"
 
-describe Querious::SchemaEvolution do
+describe Colonnade::SchemaEvolution do
   it "detects when schema alignment is or is not needed" do
     base = Arrow::Schema.new([
       Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
@@ -24,10 +24,10 @@ describe Querious::SchemaEvolution do
       Arrow::Field.new("extra", Arrow::DataType.int32, nullable: true),
     ])
 
-    Querious::SchemaEvolution.needs_alignment?(base, same).should be_false
-    Querious::SchemaEvolution.needs_alignment?(base, reordered).should be_true
-    Querious::SchemaEvolution.needs_alignment?(base, widened).should be_true
-    Querious::SchemaEvolution.needs_alignment?(base, added).should be_true
+    Colonnade::SchemaEvolution.needs_alignment?(base, same).should be_false
+    Colonnade::SchemaEvolution.needs_alignment?(base, reordered).should be_true
+    Colonnade::SchemaEvolution.needs_alignment?(base, widened).should be_true
+    Colonnade::SchemaEvolution.needs_alignment?(base, added).should be_true
   end
 
   it "uses a zero-copy fast path when source and target schemas already match" do
@@ -41,7 +41,7 @@ describe Querious::SchemaEvolution do
       lbl_col = Arrow::Utf8ViewArray.from_nullable(["a", nil, "c"], pool: pool)
       batch = Arrow::RecordBatch.new(schema, [id_col, lbl_col] of Arrow::ColumnArray)
 
-      aligned = Querious::SchemaEvolution.align_batch(batch, schema, pool)
+      aligned = Colonnade::SchemaEvolution.align_batch(batch, schema, pool)
       begin
         # Zero-copy: underlying off-GC data pointers are identical!
         aligned[0].as(Arrow::Int64Array).values.data_ptr.should eq(
@@ -82,7 +82,7 @@ describe Querious::SchemaEvolution do
         ] of Arrow::ColumnArray
       )
 
-      aligned = Querious::SchemaEvolution.align_batch(batch, target_schema, pool)
+      aligned = Colonnade::SchemaEvolution.align_batch(batch, target_schema, pool)
       begin
         aligned.schema.should eq(target_schema)
         aligned.column_count.should eq(2)
@@ -151,7 +151,7 @@ describe Querious::SchemaEvolution do
         [Arrow::Int64Array.from_values([100_i64, 200_i64, 300_i64], pool: pool)] of Arrow::ColumnArray
       )
 
-      aligned = Querious::SchemaEvolution.align_batch(batch, target_schema, pool)
+      aligned = Colonnade::SchemaEvolution.align_batch(batch, target_schema, pool)
       begin
         aligned.schema.should eq(target_schema)
         aligned.row_count.should eq(3)
@@ -223,7 +223,7 @@ describe Querious::SchemaEvolution do
         ] of Arrow::ColumnArray
       )
 
-      aligned = Querious::SchemaEvolution.align_batch(batch, target_schema, pool)
+      aligned = Colonnade::SchemaEvolution.align_batch(batch, target_schema, pool)
       begin
         aligned["c_i8"].as(Arrow::Int64Array).to_a.should eq([-5_i64, nil, 12_i64])
         aligned["c_i32"].as(Arrow::Int64Array).to_a.should eq([100_i64, nil, -42_i64])
@@ -257,8 +257,8 @@ describe Querious::SchemaEvolution do
         narrow_schema = Arrow::Schema.new([
           Arrow::Field.new("a", Arrow::DataType.int32),
         ])
-        expect_raises(Querious::TypeError) do
-          Querious::SchemaEvolution.align_batch(batch, narrow_schema, pool)
+        expect_raises(Colonnade::TypeError) do
+          Colonnade::SchemaEvolution.align_batch(batch, narrow_schema, pool)
         end
 
         # Incompatible Utf8 -> Int64 must fail cleanly.
@@ -266,8 +266,8 @@ describe Querious::SchemaEvolution do
           Arrow::Field.new("a", Arrow::DataType.int64),
           Arrow::Field.new("s", Arrow::DataType.int64),
         ])
-        expect_raises(Querious::TypeError) do
-          Querious::SchemaEvolution.align_batch(batch, incompat_schema, pool)
+        expect_raises(Colonnade::TypeError) do
+          Colonnade::SchemaEvolution.align_batch(batch, incompat_schema, pool)
         end
 
         # Missing non-nullable column on non-empty batch must fail cleanly.
@@ -275,8 +275,8 @@ describe Querious::SchemaEvolution do
           Arrow::Field.new("a", Arrow::DataType.int64),
           Arrow::Field.new("required_col", Arrow::DataType.int64, nullable: false),
         ])
-        expect_raises(Querious::SchemaError) do
-          Querious::SchemaEvolution.align_batch(batch, non_null_missing, pool)
+        expect_raises(Colonnade::SchemaError) do
+          Colonnade::SchemaEvolution.align_batch(batch, non_null_missing, pool)
         end
       ensure
         batch.release
@@ -303,7 +303,7 @@ describe Querious::SchemaEvolution do
       raw.release
       sel.release
 
-      aligned = Querious::SchemaEvolution.align_batch(filtered, target_schema, pool)
+      aligned = Colonnade::SchemaEvolution.align_batch(filtered, target_schema, pool)
       begin
         aligned.filtered?.should be_true
         aligned.physical_row_count.should eq(4)
@@ -319,7 +319,7 @@ describe Querious::SchemaEvolution do
   end
 end
 
-describe Querious::Physical::SchemaEvolutionExec do
+describe Colonnade::Physical::SchemaEvolutionExec do
   it "aligns streamed batches end-to-end with zero MemoryPool leaks" do
     with_checked_pool do |pool|
       old_schema = Arrow::Schema.new([
@@ -352,19 +352,19 @@ describe Querious::Physical::SchemaEvolutionExec do
       )
 
       begin
-        source = Querious::Physical::MemorySourceExec.new(old_schema, [b1, b2])
-        plan = Querious::Physical::SchemaEvolutionExec.new(source, evolved_schema)
+        source = Colonnade::Physical::MemorySourceExec.new(old_schema, [b1, b2])
+        plan = Colonnade::Physical::SchemaEvolutionExec.new(source, evolved_schema)
 
         plan.schema.should eq(evolved_schema)
-        plan.boundedness.should eq(Querious::Boundedness::Bounded)
+        plan.boundedness.should eq(Colonnade::Boundedness::Bounded)
         plan.children.size.should eq(1)
         plan.explain.should contain("SchemaEvolutionExec")
 
-        rebuilt = plan.with_new_children([source] of Querious::ExecutionPlan)
-        rebuilt.should be_a(Querious::Physical::SchemaEvolutionExec)
+        rebuilt = plan.with_new_children([source] of Colonnade::ExecutionPlan)
+        rebuilt.should be_a(Colonnade::Physical::SchemaEvolutionExec)
 
-        env = Querious::RuntimeEnv.new(memory_pool: pool)
-        ctx = Querious::TaskContext.new(runtime_env: env)
+        env = Colonnade::RuntimeEnv.new(memory_pool: pool)
+        ctx = Colonnade::TaskContext.new(runtime_env: env)
         stream = plan.execute(0, ctx)
 
         saw_watermark = false
@@ -374,7 +374,7 @@ describe Querious::Physical::SchemaEvolutionExec do
             case msg
             when Arrow::RecordBatch
               out_batches << msg
-            when Querious::Watermark
+            when Colonnade::Watermark
               saw_watermark = true
             end
           end

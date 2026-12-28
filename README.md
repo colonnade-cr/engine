@@ -1,6 +1,6 @@
-# querious-engine
+# colonnade-engine
 
-Core streaming and analytical SQL query engine for Querious—the Crystal counterpart to `datafusion-core`, `datafusion-expr`, `datafusion-optimizer`, and `datafusion-physical-plan` in Apache DataFusion, extended with Arroyo-style streaming execution and incremental `EMIT CHANGES` retractions.
+Core streaming and analytical SQL query engine for Colonnade—the Crystal counterpart to `datafusion-core`, `datafusion-expr`, `datafusion-optimizer`, and `datafusion-physical-plan` in Apache DataFusion, extended with Arroyo-style streaming execution and incremental `EMIT CHANGES` retractions.
 
 ## Features
 
@@ -10,7 +10,7 @@ Core streaming and analytical SQL query engine for Querious—the Crystal counte
 - **Parallel execution:** With `-Dexecution_context` and `target_partitions > 1`, scans, aggregates, joins, windows with a `PARTITION BY`, `DISTINCT` aggregates, and `UNION`/`INTERSECT`/`EXCEPT` run on hash partitions of their input. The order of rows without an `ORDER BY` is therefore unspecified.
 - **Selective Parquet scans:** Filters are evaluated while decoding, and join keys of a finished build side skip row groups and rows of the scans that probe it.
 - **Incremental `EMIT CHANGES` & materialized views:** Retractable accumulators (`+I`/`-U`/`+U`/`-D`), `ChangelogHashAggStream`, `MaterializedView` Z-set state, and Chandy-Lamport checkpointing via `MemoryStateStore` / `FileStateStore`.
-- **Catalogs, formats, lakehouses & typed streams:** `CatalogProvider` → `SchemaProvider` → `TableProvider`, `information_schema`, vectorized `ScalarUDF` / `AggregateUDF` / `WindowUDF` / `TableFunction`, built-in Parquet, Vortex, Avro, ORC, CSV, NDJSON, Arrow IPC / QIPC, Delta Lake, Apache Iceberg v2 (and REST Catalog), and DuckLake providers, plus compile-time typed row decoding via `Querious.define_schema`.
+- **Catalogs, formats, lakehouses & typed streams:** `CatalogProvider` → `SchemaProvider` → `TableProvider`, `information_schema`, vectorized `ScalarUDF` / `AggregateUDF` / `WindowUDF` / `TableFunction`, built-in Parquet, Vortex, Avro, ORC, CSV, NDJSON, Arrow IPC / QIPC, Delta Lake, Apache Iceberg v2 (and REST Catalog), and DuckLake providers, plus compile-time typed row decoding via `Colonnade.define_schema`.
 
 ## Installation
 
@@ -18,8 +18,8 @@ Add this to your application's `shard.yml`:
 
 ```yaml
 dependencies:
-  querious-engine:
-    github: querious-cr/engine
+  colonnade-engine:
+    github: colonnade-cr/engine
     branch: main
 ```
 
@@ -32,12 +32,12 @@ dependencies:
 ## Quick Example
 
 ```crystal
-require "querious-engine"
+require "colonnade-engine"
 
 pool = Arrow::MemoryPool.new
-session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
 
-Querious.define_schema RegionSummary, region: String, revenue: Float64
+Colonnade.define_schema RegionSummary, region: String, revenue: Float64
 
 schema = Arrow::Schema.new([
   Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),

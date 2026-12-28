@@ -42,7 +42,7 @@ end
 
 private def with_session(partitions : Int32, &)
   with_checked_pool do |pool|
-    session = Querious::Session.new(Querious::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: partitions))
+    session = Colonnade::Session.new(Colonnade::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: partitions))
     begin
       yield session, pool
     ensure
@@ -106,7 +106,7 @@ describe "Join planning" do
         int_table(session, pool, "t", ["id"], rows_of(ids), batches: 8)
         int_table(session, pool, "u", ["k"], rows_of([1_i64]))
         query(session, "SELECT k FROM u WHERE k + 3998 = (SELECT id FROM t WHERE id = 3999)").should eq([[1_i64]])
-        expect_raises(Querious::ExecutionError, /more than one row/) do
+        expect_raises(Colonnade::ExecutionError, /more than one row/) do
           query(session, "SELECT k FROM u WHERE k = (SELECT id FROM t WHERE id = 1 OR id = 3999)")
         end
       end

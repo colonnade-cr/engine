@@ -4,7 +4,7 @@ private alias Cell = String?
 
 private def with_prices(partitions : Int32 = 1, &)
   with_checked_pool do |pool|
-    session = Querious::Session.new(Querious::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: partitions))
+    session = Colonnade::Session.new(Colonnade::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: partitions))
     schema = Arrow::Schema.new([
       Arrow::Field.new("k", Arrow::DataType.int64, nullable: false),
       Arrow::Field.new("price", Arrow::DataType.decimal128(15, 2), nullable: true),

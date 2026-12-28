@@ -3,10 +3,10 @@ require "../spec_helper"
 
 private I64 = Arrow::DataType.int64
 
-private def with_parallel_session(& : Querious::Session, Arrow::MemoryPool ->) : Nil
+private def with_parallel_session(& : Colonnade::Session, Arrow::MemoryPool ->) : Nil
   pool = Arrow::MemoryPool.new
-  env = Querious::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: 4)
-  session = Querious::Session.new(env)
+  env = Colonnade::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: 4)
+  session = Colonnade::Session.new(env)
   yield session, pool
 end
 
@@ -66,7 +66,7 @@ describe "Query cancellation" do
   end
 
   it "keeps the rest of the query running when a file scan stops early" do
-    path = File.tempname("querious-cancel", ".csv")
+    path = File.tempname("colonnade-cancel", ".csv")
     File.write(path, String.build { |io| io << "k\n"; 50_000.times { |i| io << i << '\n' } })
     with_parallel_session do |session, pool|
       register_range(session, pool, "big", 64, 500)
@@ -117,12 +117,12 @@ describe "Query cancellation" do
   it "raises instead of returning partial results when the caller cancels" do
     with_parallel_session do |session, pool|
       register_range(session, pool, "big", 256, 500)
-      token = Querious::CancellationToken.new
+      token = Colonnade::CancellationToken.new
       stream = session.execute_stream(session.sql("SELECT k + 1 AS k FROM big"), token)
       begin
         stream.next_message.as?(Arrow::RecordBatch).try(&.release)
         token.cancel("user request")
-        expect_raises(Querious::QueryCancelledError, "user request") { stream.each_batch(&.release) }
+        expect_raises(Colonnade::QueryCancelledError, "user request") { stream.each_batch(&.release) }
       ensure
         stream.close
       end
@@ -130,27 +130,27 @@ describe "Query cancellation" do
   end
 end
 
-describe Querious::TaskContext do
+describe Colonnade::TaskContext do
   it "shares accounting and identity with scoped contexts but not their cancellation" do
-    ctx = Querious::TaskContext.new(scan_bytes_limit: 100_i64)
+    ctx = Colonnade::TaskContext.new(scan_bytes_limit: 100_i64)
     scope = ctx.scoped
     nested = scope.scoped
     nested.query_id.should eq(ctx.query_id)
     nested.record_scan_bytes!(60_i64)
     ctx.scanned_bytes.should eq(60)
     scope.scanned_bytes.should eq(60)
-    expect_raises(Querious::ScanLimitError) { ctx.record_scan_bytes!(60_i64) }
+    expect_raises(Colonnade::ScanLimitError) { ctx.record_scan_bytes!(60_i64) }
 
     scope.cancel("done early")
     nested.cancelled?.should be_true
     ctx.cancelled?.should be_false
-    expect_raises(Querious::QueryCancelledError, "done early") { nested.check_cancelled! }
+    expect_raises(Colonnade::QueryCancelledError, "done early") { nested.check_cancelled! }
   end
 
   it "stops scoped contexts when the query times out" do
-    scope = Querious::TaskContext.new(query_timeout: 1.millisecond).scoped
+    scope = Colonnade::TaskContext.new(query_timeout: 1.millisecond).scoped
     sleep 5.milliseconds
     scope.cancelled?.should be_true
-    expect_raises(Querious::QueryTimeoutError) { scope.check_cancelled! }
+    expect_raises(Colonnade::QueryTimeoutError) { scope.check_cancelled! }
   end
 end

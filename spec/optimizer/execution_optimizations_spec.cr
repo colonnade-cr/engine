@@ -1,6 +1,6 @@
 require "../spec_helper"
 
-private class BatchCountingSourceExec < Querious::ExecutionPlan
+private class BatchCountingSourceExec < Colonnade::ExecutionPlan
   getter schema : Arrow::Schema
 
   @batches : Array(Arrow::RecordBatch)
@@ -13,19 +13,19 @@ private class BatchCountingSourceExec < Querious::ExecutionPlan
     @pulled[0]
   end
 
-  def boundedness : Querious::Boundedness
-    Querious::Boundedness::Bounded
+  def boundedness : Colonnade::Boundedness
+    Colonnade::Boundedness::Bounded
   end
 
-  def children : Array(Querious::ExecutionPlan)
-    [] of Querious::ExecutionPlan
+  def children : Array(Colonnade::ExecutionPlan)
+    [] of Colonnade::ExecutionPlan
   end
 
-  def with_new_children(children : Array(Querious::ExecutionPlan)) : Querious::ExecutionPlan
+  def with_new_children(children : Array(Colonnade::ExecutionPlan)) : Colonnade::ExecutionPlan
     self
   end
 
-  def execute(partition : Int32, context : Querious::TaskContext) : Querious::RecordBatchStream
+  def execute(partition : Int32, context : Colonnade::TaskContext) : Colonnade::RecordBatchStream
     CountingStream.new(@schema, @batches, @pulled)
   end
 
@@ -33,7 +33,7 @@ private class BatchCountingSourceExec < Querious::ExecutionPlan
     write_line(io, indent, "BatchCountingSourceExec")
   end
 
-  private class CountingStream < Querious::RecordBatchStream
+  private class CountingStream < Colonnade::RecordBatchStream
     getter schema : Arrow::Schema
     @batches : Array(Arrow::RecordBatch)
     @pulled : Array(Int32)
@@ -43,8 +43,8 @@ private class BatchCountingSourceExec < Querious::ExecutionPlan
     def initialize(@schema, @batches, @pulled)
     end
 
-    def next_message : Querious::StreamMessage
-      return Querious::EndOfStream.new if @closed || @idx >= @batches.size
+    def next_message : Colonnade::StreamMessage
+      return Colonnade::EndOfStream.new if @closed || @idx >= @batches.size
       b = @batches[@idx].retain
       @idx += 1
       @pulled[0] += 1
@@ -99,23 +99,23 @@ describe "Execution Optimizations" do
           Arrow::Field.new("total", Arrow::DataType.int64, nullable: true),
         ])
 
-        src = Querious::Physical::MemorySourceExec.new(schema, [batch1, batch2, batch3])
-        agg = Querious::Physical::HashAggregateExec.new(
+        src = Colonnade::Physical::MemorySourceExec.new(schema, [batch1, batch2, batch3])
+        agg = Colonnade::Physical::HashAggregateExec.new(
           src,
-          [Querious::PhysicalColumn.new("svc", 0, dict_dt, true)] of Querious::PhysicalExpr,
+          [Colonnade::PhysicalColumn.new("svc", 0, dict_dt, true)] of Colonnade::PhysicalExpr,
           [
-            Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::CountAll, nil, "cnt"),
-            Querious::Physical::PhysicalAggregateSpec.new(
-              Querious::AggregateFunc::Sum,
-              Querious::PhysicalColumn.new("latency", 1, Arrow::DataType.int64, false),
+            Colonnade::Physical::PhysicalAggregateSpec.new(Colonnade::AggregateFunc::CountAll, nil, "cnt"),
+            Colonnade::Physical::PhysicalAggregateSpec.new(
+              Colonnade::AggregateFunc::Sum,
+              Colonnade::PhysicalColumn.new("latency", 1, Arrow::DataType.int64, false),
               "total"
             ),
           ],
           out_schema
         )
 
-        env = Querious::RuntimeEnv.new(memory_pool: pool)
-        ctx = Querious::TaskContext.new(env)
+        env = Colonnade::RuntimeEnv.new(memory_pool: pool)
+        ctx = Colonnade::TaskContext.new(env)
         batches = agg.execute(0, ctx).collect_batches
         begin
           results = {} of String? => {Int64, Int64}
@@ -168,16 +168,16 @@ describe "Execution Optimizations" do
           Arrow::Field.new("cnt", Arrow::DataType.int64, nullable: false),
         ])
 
-        src = Querious::Physical::MemorySourceExec.new(schema, [batch])
-        agg = Querious::Physical::HashAggregateExec.new(
+        src = Colonnade::Physical::MemorySourceExec.new(schema, [batch])
+        agg = Colonnade::Physical::HashAggregateExec.new(
           src,
-          [Querious::PhysicalColumn.new("code", 0, dict_dt, false)] of Querious::PhysicalExpr,
-          [Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::CountAll, nil, "cnt")],
+          [Colonnade::PhysicalColumn.new("code", 0, dict_dt, false)] of Colonnade::PhysicalExpr,
+          [Colonnade::Physical::PhysicalAggregateSpec.new(Colonnade::AggregateFunc::CountAll, nil, "cnt")],
           out_schema
         )
 
-        env = Querious::RuntimeEnv.new(memory_pool: pool)
-        batches = agg.execute(0, Querious::TaskContext.new(env)).collect_batches
+        env = Colonnade::RuntimeEnv.new(memory_pool: pool)
+        batches = agg.execute(0, Colonnade::TaskContext.new(env)).collect_batches
         begin
           results = {} of Int64 => Int64
           batches.each do |b|
@@ -229,27 +229,27 @@ describe "Execution Optimizations" do
 
         begin
           src = BatchCountingSourceExec.new(schema, batches_in)
-          pred = Querious::PhysicalLike.new(
-            Querious::PhysicalColumn.new("body", 1, Arrow::DataType.utf8_view, true),
-            Querious::PhysicalLiteral.new(Querious::ScalarValue.from("%error%")),
+          pred = Colonnade::PhysicalLike.new(
+            Colonnade::PhysicalColumn.new("body", 1, Arrow::DataType.utf8_view, true),
+            Colonnade::PhysicalLiteral.new(Colonnade::ScalarValue.from("%error%")),
             case_insensitive: false,
             negated: false,
           )
-          filter = Querious::Physical::FilterExec.new(src, pred)
+          filter = Colonnade::Physical::FilterExec.new(src, pred)
           proj_schema = Arrow::Schema.new([schema[0]])
-          proj = Querious::Physical::ProjectionExec.new(
+          proj = Colonnade::Physical::ProjectionExec.new(
             filter,
-            [Querious::PhysicalColumn.new("id", 0, Arrow::DataType.int64, false)] of Querious::PhysicalExpr,
+            [Colonnade::PhysicalColumn.new("id", 0, Arrow::DataType.int64, false)] of Colonnade::PhysicalExpr,
             proj_schema
           )
-          limit = Querious::Physical::LimitExec.new(proj, 0_i64, 10_i64)
+          limit = Colonnade::Physical::LimitExec.new(proj, 0_i64, 10_i64)
 
-          opt = Querious::PhysicalOptimizer.default.optimize(limit, Querious::PhysicalOptimizerConfig.new(target_partitions: 1))
+          opt = Colonnade::PhysicalOptimizer.default.optimize(limit, Colonnade::PhysicalOptimizerConfig.new(target_partitions: 1))
           opt.explain.should contain("FilterExec:")
           opt.explain.should contain("fetch=10")
 
-          env = Querious::RuntimeEnv.new(memory_pool: pool)
-          res_batches = opt.execute(0, Querious::TaskContext.new(env)).collect_batches
+          env = Colonnade::RuntimeEnv.new(memory_pool: pool)
+          res_batches = opt.execute(0, Colonnade::TaskContext.new(env)).collect_batches
           begin
             ids_out = [] of Int64
             res_batches.each do |b|
@@ -285,19 +285,19 @@ describe "Execution Optimizations" do
         batch = Arrow::RecordBatch.new(schema, [ids, bodies] of Arrow::ColumnArray, 8, sel)
 
         begin
-          col_expr = Querious::PhysicalColumn.new("body", 1, Arrow::DataType.utf8_view, true)
-          env = Querious::RuntimeEnv.new(memory_pool: pool)
+          col_expr = Colonnade::PhysicalColumn.new("body", 1, Arrow::DataType.utf8_view, true)
+          env = Colonnade::RuntimeEnv.new(memory_pool: pool)
 
           run_like = ->(pattern : String, ci : Bool, neg : Bool, limit_n : Int64) do
-            src = Querious::Physical::MemorySourceExec.new(schema, [batch])
-            pred = Querious::PhysicalLike.new(
+            src = Colonnade::Physical::MemorySourceExec.new(schema, [batch])
+            pred = Colonnade::PhysicalLike.new(
               col_expr,
-              Querious::PhysicalLiteral.new(Querious::ScalarValue.from(pattern)),
+              Colonnade::PhysicalLiteral.new(Colonnade::ScalarValue.from(pattern)),
               case_insensitive: ci,
               negated: neg
             )
-            f = Querious::Physical::FilterExec.new(src, pred, fetch: limit_n)
-            res_batches = f.execute(0, Querious::TaskContext.new(env)).collect_batches
+            f = Colonnade::Physical::FilterExec.new(src, pred, fetch: limit_n)
+            res_batches = f.execute(0, Colonnade::TaskContext.new(env)).collect_batches
             res = [] of Int64
             begin
               res_batches.each do |b|
@@ -372,8 +372,8 @@ describe "Execution Optimizations" do
           ] of Arrow::ColumnArray
         )
 
-        env = Querious::RuntimeEnv.new(memory_pool: pool)
-        session = Querious::Session.new(runtime_env: env)
+        env = Colonnade::RuntimeEnv.new(memory_pool: pool)
+        session = Colonnade::Session.new(runtime_env: env)
         lt = session.register_batches("left_dense", l_schema, [l_batch])
         rt = session.register_batches("right_dense", r_schema, [r_batch])
 
@@ -441,15 +441,15 @@ describe "Execution Optimizations" do
           end
 
           # LEFT SEMI & LEFT ANTI via direct HashJoinExec
-          semi_exec = Querious::Physical::HashJoinExec.new(
-            Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
-            Querious::Physical::MemorySourceExec.new(r_schema, [r_batch]),
+          semi_exec = Colonnade::Physical::HashJoinExec.new(
+            Colonnade::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+            Colonnade::Physical::MemorySourceExec.new(r_schema, [r_batch]),
             [0],
             [0],
-            Querious::JoinType::LeftSemi,
+            Colonnade::JoinType::LeftSemi,
             l_schema
           )
-          semi_batches = semi_exec.execute(0, Querious::TaskContext.new(env)).collect_batches
+          semi_batches = semi_exec.execute(0, Colonnade::TaskContext.new(env)).collect_batches
           begin
             lvs = [] of Int64
             semi_batches.each do |b|
@@ -462,15 +462,15 @@ describe "Execution Optimizations" do
             semi_batches.each(&.release)
           end
 
-          anti_exec = Querious::Physical::HashJoinExec.new(
-            Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
-            Querious::Physical::MemorySourceExec.new(r_schema, [r_batch]),
+          anti_exec = Colonnade::Physical::HashJoinExec.new(
+            Colonnade::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+            Colonnade::Physical::MemorySourceExec.new(r_schema, [r_batch]),
             [0],
             [0],
-            Querious::JoinType::LeftAnti,
+            Colonnade::JoinType::LeftAnti,
             l_schema
           )
-          anti_batches = anti_exec.execute(0, Querious::TaskContext.new(env)).collect_batches
+          anti_batches = anti_exec.execute(0, Colonnade::TaskContext.new(env)).collect_batches
           begin
             lvs = [] of Int64
             anti_batches.each do |b|
@@ -514,8 +514,8 @@ describe "Execution Optimizations" do
           ] of Arrow::ColumnArray
         )
 
-        env = Querious::RuntimeEnv.new(memory_pool: pool)
-        session = Querious::Session.new(runtime_env: env)
+        env = Colonnade::RuntimeEnv.new(memory_pool: pool)
+        session = Colonnade::Session.new(runtime_env: env)
         lt = session.register_batches("lu", l_schema, [l_batch])
         rt = session.register_batches("ru", r_schema, [r_batch])
         begin
@@ -563,8 +563,8 @@ describe "Execution Optimizations" do
           ] of Arrow::ColumnArray
         )
 
-        env = Querious::RuntimeEnv.new(memory_pool: pool)
-        session = Querious::Session.new(runtime_env: env)
+        env = Colonnade::RuntimeEnv.new(memory_pool: pool)
+        session = Colonnade::Session.new(runtime_env: env)
         tbl = session.register_batches("spans", schema, [batch])
 
         begin
@@ -609,15 +609,15 @@ describe "Execution Optimizations" do
           session.param_plan_cache_hits.should eq(hits_before + 1)
 
           # Bypass safety: CASE, CAST, IN, BETWEEN, GROUP BY ordinal, ORDER BY ordinal, arithmetic, subqueries
-          Querious::SQLPlanParamCache.normalize("SELECT * FROM spans WHERE duration_ms IN (10, 50)").should be_nil
-          Querious::SQLPlanParamCache.normalize("SELECT * FROM spans WHERE duration_ms BETWEEN 10 AND 100").should be_nil
-          Querious::SQLPlanParamCache.normalize("SELECT * FROM spans WHERE CASE WHEN duration_ms > 10 THEN true ELSE false END").should be_nil
-          Querious::SQLPlanParamCache.normalize("SELECT * FROM spans WHERE CAST(duration_ms AS FLOAT) > 10.0").should be_nil
-          Querious::SQLPlanParamCache.normalize("SELECT trace_id, COUNT(*) FROM spans WHERE duration_ms > 10 GROUP BY 1").should be_nil
-          Querious::SQLPlanParamCache.normalize("SELECT * FROM spans WHERE duration_ms > 10 ORDER BY 2").should be_nil
-          Querious::SQLPlanParamCache.normalize("SELECT * FROM spans WHERE duration_ms = 10 + 5").should be_nil
-          Querious::SQLPlanParamCache.normalize("SELECT * FROM spans WHERE duration_ms > (SELECT 10)").should be_nil
-          Querious::SQLPlanParamCache.normalize("EXPLAIN SELECT * FROM spans WHERE trace_id = '0000000000000001'").should be_nil
+          Colonnade::SQLPlanParamCache.normalize("SELECT * FROM spans WHERE duration_ms IN (10, 50)").should be_nil
+          Colonnade::SQLPlanParamCache.normalize("SELECT * FROM spans WHERE duration_ms BETWEEN 10 AND 100").should be_nil
+          Colonnade::SQLPlanParamCache.normalize("SELECT * FROM spans WHERE CASE WHEN duration_ms > 10 THEN true ELSE false END").should be_nil
+          Colonnade::SQLPlanParamCache.normalize("SELECT * FROM spans WHERE CAST(duration_ms AS FLOAT) > 10.0").should be_nil
+          Colonnade::SQLPlanParamCache.normalize("SELECT trace_id, COUNT(*) FROM spans WHERE duration_ms > 10 GROUP BY 1").should be_nil
+          Colonnade::SQLPlanParamCache.normalize("SELECT * FROM spans WHERE duration_ms > 10 ORDER BY 2").should be_nil
+          Colonnade::SQLPlanParamCache.normalize("SELECT * FROM spans WHERE duration_ms = 10 + 5").should be_nil
+          Colonnade::SQLPlanParamCache.normalize("SELECT * FROM spans WHERE duration_ms > (SELECT 10)").should be_nil
+          Colonnade::SQLPlanParamCache.normalize("EXPLAIN SELECT * FROM spans WHERE trace_id = '0000000000000001'").should be_nil
 
           # Clearing cache resets tier-2 as well
           session.clear_sql_plan_cache
@@ -673,8 +673,8 @@ describe "Execution Optimizations" do
           ] of Arrow::ColumnArray
         )
 
-        env = Querious::RuntimeEnv.new(memory_pool: pool)
-        session = Querious::Session.new(runtime_env: env)
+        env = Colonnade::RuntimeEnv.new(memory_pool: pool)
+        session = Colonnade::Session.new(runtime_env: env)
         lt = session.register_batches("left_sparse", l_schema, [l_batch])
         rt = session.register_batches("right_sparse", r_schema, [r_batch])
 
@@ -728,15 +728,15 @@ describe "Execution Optimizations" do
           end
 
           # LEFT SEMI & LEFT ANTI
-          semi_exec = Querious::Physical::HashJoinExec.new(
-            Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
-            Querious::Physical::MemorySourceExec.new(r_schema, [r_batch]),
+          semi_exec = Colonnade::Physical::HashJoinExec.new(
+            Colonnade::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+            Colonnade::Physical::MemorySourceExec.new(r_schema, [r_batch]),
             [0],
             [0],
-            Querious::JoinType::LeftSemi,
+            Colonnade::JoinType::LeftSemi,
             l_schema
           )
-          semi_bs = semi_exec.execute(0, Querious::TaskContext.new(env)).collect_batches
+          semi_bs = semi_exec.execute(0, Colonnade::TaskContext.new(env)).collect_batches
           begin
             lvs = [] of Int64
             semi_bs.each do |b|
@@ -748,15 +748,15 @@ describe "Execution Optimizations" do
             semi_bs.each(&.release)
           end
 
-          anti_exec = Querious::Physical::HashJoinExec.new(
-            Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
-            Querious::Physical::MemorySourceExec.new(r_schema, [r_batch]),
+          anti_exec = Colonnade::Physical::HashJoinExec.new(
+            Colonnade::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+            Colonnade::Physical::MemorySourceExec.new(r_schema, [r_batch]),
             [0],
             [0],
-            Querious::JoinType::LeftAnti,
+            Colonnade::JoinType::LeftAnti,
             l_schema
           )
-          anti_bs = anti_exec.execute(0, Querious::TaskContext.new(env)).collect_batches
+          anti_bs = anti_exec.execute(0, Colonnade::TaskContext.new(env)).collect_batches
           begin
             lvs = [] of Int64
             anti_bs.each do |b|
@@ -810,13 +810,13 @@ describe "Execution Optimizations" do
 
         begin
           out_schema = Arrow::Schema.new(p_schema.fields + b_schema.fields)
-          p_src = Querious::Physical::MemorySourceExec.new(p_schema, p_batches, partitions: 4)
-          b_src = Querious::Physical::MemorySourceExec.new(b_schema, [b_batch])
-          join = Querious::Physical::HashJoinExec.new(p_src, b_src, [0], [0], Querious::JoinType::Inner, out_schema)
-          coal = Querious::Physical::CoalescePartitionsExec.new(join)
+          p_src = Colonnade::Physical::MemorySourceExec.new(p_schema, p_batches, partitions: 4)
+          b_src = Colonnade::Physical::MemorySourceExec.new(b_schema, [b_batch])
+          join = Colonnade::Physical::HashJoinExec.new(p_src, b_src, [0], [0], Colonnade::JoinType::Inner, out_schema)
+          coal = Colonnade::Physical::CoalescePartitionsExec.new(join)
 
-          env = Querious::RuntimeEnv.new(memory_pool: pool, target_partitions: 4)
-          res = coal.execute(0, Querious::TaskContext.new(env)).collect_batches
+          env = Colonnade::RuntimeEnv.new(memory_pool: pool, target_partitions: 4)
+          res = coal.execute(0, Colonnade::TaskContext.new(env)).collect_batches
           begin
             matched = 0
             res.each do |b|
@@ -880,21 +880,21 @@ describe "Execution Optimizations" do
 
         begin
           join_schema = Arrow::Schema.new(l_schema.fields + r_schema.fields)
-          join_plain = Querious::Physical::HashJoinExec.new(
-            Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
-            Querious::Physical::MemorySourceExec.new(r_schema, [r_batch]),
+          join_plain = Colonnade::Physical::HashJoinExec.new(
+            Colonnade::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+            Colonnade::Physical::MemorySourceExec.new(r_schema, [r_batch]),
             [0],
             [0],
-            Querious::JoinType::Inner,
+            Colonnade::JoinType::Inner,
             join_schema
           )
           # Direct verification: preserve_dictionary: true emits DictionaryArray for build Utf8View columns!
-          join_dict = join_plain.with_preserve_dictionary(true).as(Querious::Physical::HashJoinExec)
+          join_dict = join_plain.with_preserve_dictionary(true).as(Colonnade::Physical::HashJoinExec)
           join_dict.preserve_dictionary?.should be_true
           join_plain.preserve_dictionary?.should be_false
 
-          env = Querious::RuntimeEnv.new(memory_pool: pool)
-          j_batches = join_dict.execute(0, Querious::TaskContext.new(env)).collect_batches
+          env = Colonnade::RuntimeEnv.new(memory_pool: pool)
+          j_batches = join_dict.execute(0, Colonnade::TaskContext.new(env)).collect_batches
           begin
             j_batches.size.should eq(1)
             jb = j_batches[0]
@@ -913,26 +913,26 @@ describe "Execution Optimizations" do
 
           # End-to-end optimizer pushdown through FilterExec(ts >= 1100) -> ProjectionExec -> HashJoinExec
           # into 2-key HashAggregateExec(GROUP BY service_name, env) with COUNT(*), COUNT(service_name), SUM(latency)
-          filter_pred = Querious::PhysicalBinary.new(
-            Querious::PhysicalColumn.new("ts", 1, Arrow::DataType.int64, false),
-            Querious::BinaryOp::Gte,
-            Querious::PhysicalLiteral.new(Querious::ScalarValue.from(1100_i64)),
+          filter_pred = Colonnade::PhysicalBinary.new(
+            Colonnade::PhysicalColumn.new("ts", 1, Arrow::DataType.int64, false),
+            Colonnade::BinaryOp::Gte,
+            Colonnade::PhysicalLiteral.new(Colonnade::ScalarValue.from(1100_i64)),
             Arrow::DataType.boolean,
             false
           )
-          filtered_join = Querious::Physical::FilterExec.new(join_plain, filter_pred)
+          filtered_join = Colonnade::Physical::FilterExec.new(join_plain, filter_pred)
           proj_schema = Arrow::Schema.new([
             join_schema[4], # service_name
             join_schema[5], # env
             join_schema[2], # latency
           ])
-          proj = Querious::Physical::ProjectionExec.new(
+          proj = Colonnade::Physical::ProjectionExec.new(
             filtered_join,
             [
-              Querious::PhysicalColumn.new("service_name", 4, Arrow::DataType.utf8_view, true),
-              Querious::PhysicalColumn.new("env", 5, Arrow::DataType.utf8_view, true),
-              Querious::PhysicalColumn.new("latency", 2, Arrow::DataType.int64, false),
-            ] of Querious::PhysicalExpr,
+              Colonnade::PhysicalColumn.new("service_name", 4, Arrow::DataType.utf8_view, true),
+              Colonnade::PhysicalColumn.new("env", 5, Arrow::DataType.utf8_view, true),
+              Colonnade::PhysicalColumn.new("latency", 2, Arrow::DataType.int64, false),
+            ] of Colonnade::PhysicalExpr,
             proj_schema
           )
           agg_schema = Arrow::Schema.new([
@@ -942,33 +942,33 @@ describe "Execution Optimizations" do
             Arrow::Field.new("cnt_svc", Arrow::DataType.int64, nullable: false),
             Arrow::Field.new("sum_lat", Arrow::DataType.int64, nullable: true),
           ])
-          agg_unopt = Querious::Physical::HashAggregateExec.new(
+          agg_unopt = Colonnade::Physical::HashAggregateExec.new(
             proj,
             [
-              Querious::PhysicalColumn.new("service_name", 0, Arrow::DataType.utf8_view, true),
-              Querious::PhysicalColumn.new("env", 1, Arrow::DataType.utf8_view, true),
-            ] of Querious::PhysicalExpr,
+              Colonnade::PhysicalColumn.new("service_name", 0, Arrow::DataType.utf8_view, true),
+              Colonnade::PhysicalColumn.new("env", 1, Arrow::DataType.utf8_view, true),
+            ] of Colonnade::PhysicalExpr,
             [
-              Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::CountAll, nil, "cnt_all"),
-              Querious::Physical::PhysicalAggregateSpec.new(
-                Querious::AggregateFunc::Count,
-                Querious::PhysicalColumn.new("service_name", 0, Arrow::DataType.utf8_view, true),
+              Colonnade::Physical::PhysicalAggregateSpec.new(Colonnade::AggregateFunc::CountAll, nil, "cnt_all"),
+              Colonnade::Physical::PhysicalAggregateSpec.new(
+                Colonnade::AggregateFunc::Count,
+                Colonnade::PhysicalColumn.new("service_name", 0, Arrow::DataType.utf8_view, true),
                 "cnt_svc"
               ),
-              Querious::Physical::PhysicalAggregateSpec.new(
-                Querious::AggregateFunc::Sum,
-                Querious::PhysicalColumn.new("latency", 2, Arrow::DataType.int64, false),
+              Colonnade::Physical::PhysicalAggregateSpec.new(
+                Colonnade::AggregateFunc::Sum,
+                Colonnade::PhysicalColumn.new("latency", 2, Arrow::DataType.int64, false),
                 "sum_lat"
               ),
             ],
             agg_schema
           )
 
-          opt = Querious::PhysicalOptimizer.default.optimize(agg_unopt, Querious::PhysicalOptimizerConfig.new(target_partitions: 1))
+          opt = Colonnade::PhysicalOptimizer.default.optimize(agg_unopt, Colonnade::PhysicalOptimizerConfig.new(target_partitions: 1))
           opt.explain.should contain("dict=preserve")
 
-          collect_agg = ->(plan : Querious::ExecutionPlan) do
-            bs = plan.execute(0, Querious::TaskContext.new(env)).collect_batches
+          collect_agg = ->(plan : Colonnade::ExecutionPlan) do
+            bs = plan.execute(0, Colonnade::TaskContext.new(env)).collect_batches
             out = {} of {String?, String?} => {Int64, Int64, Int64?}
             begin
               bs.each do |b|
@@ -1000,19 +1000,19 @@ describe "Execution Optimizations" do
             Arrow::Field.new("env", Arrow::DataType.utf8_view, nullable: true),
             Arrow::Field.new("min_svc", Arrow::DataType.utf8_view, nullable: true),
           ])
-          agg_min_str = Querious::Physical::HashAggregateExec.new(
+          agg_min_str = Colonnade::Physical::HashAggregateExec.new(
             proj,
-            [Querious::PhysicalColumn.new("env", 1, Arrow::DataType.utf8_view, true)] of Querious::PhysicalExpr,
+            [Colonnade::PhysicalColumn.new("env", 1, Arrow::DataType.utf8_view, true)] of Colonnade::PhysicalExpr,
             [
-              Querious::Physical::PhysicalAggregateSpec.new(
-                Querious::AggregateFunc::Min,
-                Querious::PhysicalColumn.new("service_name", 0, Arrow::DataType.utf8_view, true),
+              Colonnade::Physical::PhysicalAggregateSpec.new(
+                Colonnade::AggregateFunc::Min,
+                Colonnade::PhysicalColumn.new("service_name", 0, Arrow::DataType.utf8_view, true),
                 "min_svc"
               ),
             ],
             min_str_schema
           )
-          opt_min = Querious::PhysicalOptimizer.default.optimize(agg_min_str, Querious::PhysicalOptimizerConfig.new(target_partitions: 1))
+          opt_min = Colonnade::PhysicalOptimizer.default.optimize(agg_min_str, Colonnade::PhysicalOptimizerConfig.new(target_partitions: 1))
           opt_min.explain.should_not contain("dict=preserve")
         ensure
           l_batch.release
@@ -1049,7 +1049,7 @@ describe "Execution Optimizations" do
         batch = Arrow::RecordBatch.new(schema, [dict_svcs, sevs, codes] of Arrow::ColumnArray, 8, sel)
 
         begin
-          env = Querious::RuntimeEnv.new(memory_pool: pool)
+          env = Colonnade::RuntimeEnv.new(memory_pool: pool)
 
           # (DictionaryArray, Utf8ViewArray) outputting Utf8ViewArray!
           out_s1 = Arrow::Schema.new([
@@ -1057,16 +1057,16 @@ describe "Execution Optimizations" do
             Arrow::Field.new("sev", Arrow::DataType.utf8_view, nullable: true),
             Arrow::Field.new("cnt", Arrow::DataType.int64, nullable: false),
           ])
-          agg1 = Querious::Physical::HashAggregateExec.new(
-            Querious::Physical::MemorySourceExec.new(schema, [batch]),
+          agg1 = Colonnade::Physical::HashAggregateExec.new(
+            Colonnade::Physical::MemorySourceExec.new(schema, [batch]),
             [
-              Querious::PhysicalColumn.new("svc", 0, Arrow::DataType.utf8_view, true),
-              Querious::PhysicalColumn.new("sev", 1, Arrow::DataType.utf8_view, true),
-            ] of Querious::PhysicalExpr,
-            [Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::CountAll, nil, "cnt")],
+              Colonnade::PhysicalColumn.new("svc", 0, Arrow::DataType.utf8_view, true),
+              Colonnade::PhysicalColumn.new("sev", 1, Arrow::DataType.utf8_view, true),
+            ] of Colonnade::PhysicalExpr,
+            [Colonnade::Physical::PhysicalAggregateSpec.new(Colonnade::AggregateFunc::CountAll, nil, "cnt")],
             out_s1
           )
-          bs1 = agg1.execute(0, Querious::TaskContext.new(env)).collect_batches
+          bs1 = agg1.execute(0, Colonnade::TaskContext.new(env)).collect_batches
           begin
             m1 = {} of {String?, String?} => Int64
             bs1.each do |b|
@@ -1092,16 +1092,16 @@ describe "Execution Optimizations" do
             Arrow::Field.new("svc", Arrow::DataType.utf8_view, nullable: true),
             Arrow::Field.new("cnt", Arrow::DataType.int64, nullable: false),
           ])
-          agg2 = Querious::Physical::HashAggregateExec.new(
-            Querious::Physical::MemorySourceExec.new(schema, [batch]),
+          agg2 = Colonnade::Physical::HashAggregateExec.new(
+            Colonnade::Physical::MemorySourceExec.new(schema, [batch]),
             [
-              Querious::PhysicalColumn.new("code", 2, Arrow::DataType.int64, true),
-              Querious::PhysicalColumn.new("svc", 0, Arrow::DataType.utf8_view, true),
-            ] of Querious::PhysicalExpr,
-            [Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::CountAll, nil, "cnt")],
+              Colonnade::PhysicalColumn.new("code", 2, Arrow::DataType.int64, true),
+              Colonnade::PhysicalColumn.new("svc", 0, Arrow::DataType.utf8_view, true),
+            ] of Colonnade::PhysicalExpr,
+            [Colonnade::Physical::PhysicalAggregateSpec.new(Colonnade::AggregateFunc::CountAll, nil, "cnt")],
             out_s2
           )
-          bs2 = agg2.execute(0, Querious::TaskContext.new(env)).collect_batches
+          bs2 = agg2.execute(0, Colonnade::TaskContext.new(env)).collect_batches
           begin
             m2 = {} of {Int64?, String?} => Int64
             bs2.each do |b|
@@ -1130,7 +1130,7 @@ describe "Execution Optimizations" do
   describe "7. Off-GC 8-bit LSD Radix Sort in SortExec" do
     it "matches exact sort order & stability on Int32, UInt32, Int64, UInt64, Timestamp, Float32, Float64 with negatives, extremes, nulls, NaN, -0.0, ASC/DESC, NULLS FIRST/LAST with zero leaks" do
       with_checked_pool do |pool|
-        env = Querious::RuntimeEnv.new(memory_pool: pool)
+        env = Colonnade::RuntimeEnv.new(memory_pool: pool)
         n = 512 # >= 256 so LSD Radix Sort triggers!
         row_ids = Array(Int32).new(n) { |i| i }
         rng = Random.new(42)
@@ -1144,13 +1144,13 @@ describe "Execution Optimizations" do
           rid_col = Arrow::Int32Array.from_values(row_ids, pool: pool)
           batch = Arrow::RecordBatch.new(schema, [col.retain, rid_col] of Arrow::ColumnArray)
           begin
-            src = Querious::Physical::MemorySourceExec.new(schema, [batch])
-            sort_exec = Querious::Physical::SortExec.new(
+            src = Colonnade::Physical::MemorySourceExec.new(schema, [batch])
+            sort_exec = Colonnade::Physical::SortExec.new(
               src,
-              [Querious::Physical::PhysicalSortExpr.new(Querious::PhysicalColumn.new("k", 0, dt, true), asc: asc, nulls_first: nulls_first)],
+              [Colonnade::Physical::PhysicalSortExpr.new(Colonnade::PhysicalColumn.new("k", 0, dt, true), asc: asc, nulls_first: nulls_first)],
               fetch
             )
-            res = sort_exec.execute(0, Querious::TaskContext.new(env)).collect_batches
+            res = sort_exec.execute(0, Colonnade::TaskContext.new(env)).collect_batches
             begin
               actual_ids = [] of Int32
               res.each do |b|
@@ -1333,8 +1333,8 @@ describe "Execution Optimizations" do
           ] of Arrow::ColumnArray
         )
 
-        env = Querious::RuntimeEnv.new(memory_pool: pool)
-        session = Querious::Session.new(runtime_env: env)
+        env = Colonnade::RuntimeEnv.new(memory_pool: pool)
+        session = Colonnade::Session.new(runtime_env: env)
         tbl = session.register_batches("win_utf8", schema, [batch])
 
         begin
@@ -1456,8 +1456,8 @@ describe "Execution Optimizations" do
         )
 
         begin
-          col_expr = Querious::PhysicalColumn.new("s", 1, Arrow::DataType.utf8_view, true)
-          env = Querious::RuntimeEnv.new(memory_pool: pool)
+          col_expr = Colonnade::PhysicalColumn.new("s", 1, Arrow::DataType.utf8_view, true)
+          env = Colonnade::RuntimeEnv.new(memory_pool: pool)
 
           targets = [
             "",
@@ -1473,10 +1473,10 @@ describe "Execution Optimizations" do
           ]
 
           targets.each do |target|
-            lit = Querious::PhysicalLiteral.new(Querious::ScalarValue.from(target))
-            [Querious::BinaryOp::Eq, Querious::BinaryOp::Neq].each do |op|
+            lit = Colonnade::PhysicalLiteral.new(Colonnade::ScalarValue.from(target))
+            [Colonnade::BinaryOp::Eq, Colonnade::BinaryOp::Neq].each do |op|
               [false, true].each do |flipped|
-                pred = flipped ? Querious::PhysicalBinary.new(lit, op, col_expr, Arrow::DataType.boolean, true) : Querious::PhysicalBinary.new(col_expr, op, lit, Arrow::DataType.boolean, true)
+                pred = flipped ? Colonnade::PhysicalBinary.new(lit, op, col_expr, Arrow::DataType.boolean, true) : Colonnade::PhysicalBinary.new(col_expr, op, lit, Arrow::DataType.boolean, true)
 
                 # 1. Verify evaluate() BooleanArray (3VL + nulls + trailing bits)
                 res_arr = pred.evaluate(batch, pool).as(Arrow::BooleanArray)
@@ -1503,8 +1503,8 @@ describe "Execution Optimizations" do
                   end
                 end
 
-                f = Querious::Physical::FilterExec.new(Querious::Physical::MemorySourceExec.new(schema, [batch]), pred)
-                fbs = f.execute(0, Querious::TaskContext.new(env)).collect_batches
+                f = Colonnade::Physical::FilterExec.new(Colonnade::Physical::MemorySourceExec.new(schema, [batch]), pred)
+                fbs = f.execute(0, Colonnade::TaskContext.new(env)).collect_batches
                 begin
                   actual_ids = [] of Int64
                   fbs.each do |b|
@@ -1530,8 +1530,8 @@ describe "Execution Optimizations" do
                   end
                 end
 
-                f_sel = Querious::Physical::FilterExec.new(Querious::Physical::MemorySourceExec.new(schema, [sel_batch]), pred, fetch: 2_i64)
-                sbs = f_sel.execute(0, Querious::TaskContext.new(env)).collect_batches
+                f_sel = Colonnade::Physical::FilterExec.new(Colonnade::Physical::MemorySourceExec.new(schema, [sel_batch]), pred, fetch: 2_i64)
+                sbs = f_sel.execute(0, Colonnade::TaskContext.new(env)).collect_batches
                 begin
                   actual_sel_ids = [] of Int64
                   sbs.each do |b|
@@ -1551,9 +1551,9 @@ describe "Execution Optimizations" do
           end
 
           # Outline literal against all-inline column (empty data_buffers)
-          outline_lit = Querious::PhysicalLiteral.new(Querious::ScalarValue.from("long_outline_literal_not_in_inline_col"))
-          [Querious::BinaryOp::Eq, Querious::BinaryOp::Neq].each do |op|
-            pred = Querious::PhysicalBinary.new(col_expr, op, outline_lit, Arrow::DataType.boolean, true)
+          outline_lit = Colonnade::PhysicalLiteral.new(Colonnade::ScalarValue.from("long_outline_literal_not_in_inline_col"))
+          [Colonnade::BinaryOp::Eq, Colonnade::BinaryOp::Neq].each do |op|
+            pred = Colonnade::PhysicalBinary.new(col_expr, op, outline_lit, Arrow::DataType.boolean, true)
             arr = pred.evaluate(inline_batch, pool).as(Arrow::BooleanArray)
             begin
               expected = inline_vals.map { |v| v.nil? ? nil : op.neq? }
@@ -1562,8 +1562,8 @@ describe "Execution Optimizations" do
               arr.release
             end
 
-            f = Querious::Physical::FilterExec.new(Querious::Physical::MemorySourceExec.new(schema, [inline_batch]), pred, fetch: 5_i64)
-            bs = f.execute(0, Querious::TaskContext.new(env)).collect_batches
+            f = Colonnade::Physical::FilterExec.new(Colonnade::Physical::MemorySourceExec.new(schema, [inline_batch]), pred, fetch: 5_i64)
+            bs = f.execute(0, Colonnade::TaskContext.new(env)).collect_batches
             begin
               actual = [] of Int64
               bs.each do |b|
@@ -1644,14 +1644,14 @@ describe "Execution Optimizations" do
         )
 
         begin
-          env = Querious::RuntimeEnv.new(memory_pool: pool)
-          b_col = Querious::PhysicalColumn.new("bin", 1, Arrow::DataType.binary_view, true)
+          env = Colonnade::RuntimeEnv.new(memory_pool: pool)
+          b_col = Colonnade::PhysicalColumn.new("bin", 1, Arrow::DataType.binary_view, true)
 
           # BinaryView = / !=
           [Bytes.empty, b_vals[3].not_nil!, b_vals[5].not_nil!].each do |target|
-            lit = Querious::PhysicalLiteral.new(Querious::ScalarValue.from(target))
-            [Querious::BinaryOp::Eq, Querious::BinaryOp::Neq].each do |op|
-              pred = Querious::PhysicalBinary.new(b_col, op, lit, Arrow::DataType.boolean, true)
+            lit = Colonnade::PhysicalLiteral.new(Colonnade::ScalarValue.from(target))
+            [Colonnade::BinaryOp::Eq, Colonnade::BinaryOp::Neq].each do |op|
+              pred = Colonnade::PhysicalBinary.new(b_col, op, lit, Arrow::DataType.boolean, true)
               res = pred.evaluate(b_batch, pool).as(Arrow::BooleanArray)
               begin
                 res.to_a.should eq(full_b_vals.map { |v| v.nil? ? nil : (op.eq? ? (v == target) : (v != target)) })
@@ -1659,8 +1659,8 @@ describe "Execution Optimizations" do
                 res.release
               end
 
-              f = Querious::Physical::FilterExec.new(Querious::Physical::MemorySourceExec.new(b_schema, [b_batch]), pred)
-              fbs = f.execute(0, Querious::TaskContext.new(env)).collect_batches
+              f = Colonnade::Physical::FilterExec.new(Colonnade::Physical::MemorySourceExec.new(b_schema, [b_batch]), pred)
+              fbs = f.execute(0, Colonnade::TaskContext.new(env)).collect_batches
               begin
                 got = [] of Int64
                 fbs.each do |b|
@@ -1682,13 +1682,13 @@ describe "Execution Optimizations" do
 
           # BinaryView IN / NOT IN
           b_list = [
-            Querious::PhysicalLiteral.new(Querious::ScalarValue.from(Bytes.empty)).as(Querious::PhysicalExpr),
-            Querious::PhysicalLiteral.new(Querious::ScalarValue.from(b_vals[3].not_nil!)).as(Querious::PhysicalExpr),
-            Querious::PhysicalLiteral.new(Querious::ScalarValue.from(b_vals[5].not_nil!)).as(Querious::PhysicalExpr),
+            Colonnade::PhysicalLiteral.new(Colonnade::ScalarValue.from(Bytes.empty)).as(Colonnade::PhysicalExpr),
+            Colonnade::PhysicalLiteral.new(Colonnade::ScalarValue.from(b_vals[3].not_nil!)).as(Colonnade::PhysicalExpr),
+            Colonnade::PhysicalLiteral.new(Colonnade::ScalarValue.from(b_vals[5].not_nil!)).as(Colonnade::PhysicalExpr),
           ]
           b_target_set = [Bytes.empty, b_vals[3].not_nil!, b_vals[5].not_nil!]
           [false, true].each do |neg|
-            in_expr = Querious::PhysicalInList.new(b_col, b_list, negated: neg, nullable: true)
+            in_expr = Colonnade::PhysicalInList.new(b_col, b_list, negated: neg, nullable: true)
             arr = in_expr.evaluate(b_batch, pool).as(Arrow::BooleanArray)
             begin
               arr.to_a.should eq(full_b_vals.map { |v| v.nil? ? nil : (neg ? !b_target_set.includes?(v) : b_target_set.includes?(v)) })
@@ -1698,7 +1698,7 @@ describe "Execution Optimizations" do
           end
 
           # Utf8View IN / NOT IN: (a) small <= 4 inline, (b) large > 16 with prefix collisions, (c) list containing NULL
-          s_col = Querious::PhysicalColumn.new("s", 1, Arrow::DataType.utf8_view, true)
+          s_col = Colonnade::PhysicalColumn.new("s", 1, Arrow::DataType.utf8_view, true)
           small_inline_lits = ["", "auth", "123456789012"]
           large_lits = Array(String).new(22) { |k| "trace_aaaa_outline_#{sprintf("%02d", k)}" } + ["auth", ""]
 
@@ -1707,12 +1707,12 @@ describe "Execution Optimizations" do
             {large_lits, false},
             {small_inline_lits, true}, # list includes NULL!
           ].each do |lits, with_null|
-            exprs = lits.map { |s| Querious::PhysicalLiteral.new(Querious::ScalarValue.from(s)).as(Querious::PhysicalExpr) }
-            exprs << Querious::PhysicalLiteral.new(Querious::ScalarValue.null(Arrow::DataType.utf8_view)) if with_null
+            exprs = lits.map { |s| Colonnade::PhysicalLiteral.new(Colonnade::ScalarValue.from(s)).as(Colonnade::PhysicalExpr) }
+            exprs << Colonnade::PhysicalLiteral.new(Colonnade::ScalarValue.null(Arrow::DataType.utf8_view)) if with_null
             lset = lits.to_set
 
             [false, true].each do |neg|
-              in_expr = Querious::PhysicalInList.new(s_col, exprs, negated: neg, nullable: true)
+              in_expr = Colonnade::PhysicalInList.new(s_col, exprs, negated: neg, nullable: true)
 
               # Check evaluate() exact SQL 3VL
               arr = in_expr.evaluate(s_batch, pool).as(Arrow::BooleanArray)
@@ -1734,8 +1734,8 @@ describe "Execution Optimizations" do
               end
 
               # Check FilterExec (fused eval_filter_indices)
-              f = Querious::Physical::FilterExec.new(Querious::Physical::MemorySourceExec.new(s_schema, [s_batch]), in_expr)
-              fbs = f.execute(0, Querious::TaskContext.new(env)).collect_batches
+              f = Colonnade::Physical::FilterExec.new(Colonnade::Physical::MemorySourceExec.new(s_schema, [s_batch]), in_expr)
+              fbs = f.execute(0, Colonnade::TaskContext.new(env)).collect_batches
               begin
                 got = [] of Int64
                 fbs.each do |b|
@@ -1775,17 +1775,17 @@ describe "Execution Optimizations" do
         n = 137 # 2 * 64 + 9 trailing rows
         rng = Random.new(99)
         ops = [
-          Querious::BinaryOp::Eq,
-          Querious::BinaryOp::Neq,
-          Querious::BinaryOp::Lt,
-          Querious::BinaryOp::Lte,
-          Querious::BinaryOp::Gt,
-          Querious::BinaryOp::Gte,
+          Colonnade::BinaryOp::Eq,
+          Colonnade::BinaryOp::Neq,
+          Colonnade::BinaryOp::Lt,
+          Colonnade::BinaryOp::Lte,
+          Colonnade::BinaryOp::Gt,
+          Colonnade::BinaryOp::Gte,
         ]
-        env = Querious::RuntimeEnv.new(memory_pool: pool)
+        env = Colonnade::RuntimeEnv.new(memory_pool: pool)
 
         # Helper to verify evaluate() + FilterExec (dense + pre-selected) for any typed column
-        verify_num = ->(dt : Arrow::DataType, col : Arrow::ColumnArray, sv : Querious::ScalarValue, expected_fn : Proc(Querious::BinaryOp, Array(Bool?))) do
+        verify_num = ->(dt : Arrow::DataType, col : Arrow::ColumnArray, sv : Colonnade::ScalarValue, expected_fn : Proc(Colonnade::BinaryOp, Array(Bool?))) do
           schema = Arrow::Schema.new([
             Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
             Arrow::Field.new("v", dt, nullable: true),
@@ -1806,11 +1806,11 @@ describe "Execution Optimizations" do
             Arrow::SelectionVector.from_indices(sel_idx, pool: pool)
           )
           begin
-            col_expr = Querious::PhysicalColumn.new("v", 1, dt, true)
-            lit_expr = Querious::PhysicalLiteral.new(sv)
+            col_expr = Colonnade::PhysicalColumn.new("v", 1, dt, true)
+            lit_expr = Colonnade::PhysicalLiteral.new(sv)
             ops.each do |op|
               expected = expected_fn.call(op)
-              pred = Querious::PhysicalBinary.new(col_expr, op, lit_expr, Arrow::DataType.boolean, true)
+              pred = Colonnade::PhysicalBinary.new(col_expr, op, lit_expr, Arrow::DataType.boolean, true)
               res = pred.evaluate(batch, pool).as(Arrow::BooleanArray)
               begin
                 res.to_a.should eq(expected)
@@ -1820,8 +1820,8 @@ describe "Execution Optimizations" do
               end
 
               # FilterExec on dense batch
-              f = Querious::Physical::FilterExec.new(Querious::Physical::MemorySourceExec.new(schema, [batch]), pred)
-              fbs = f.execute(0, Querious::TaskContext.new(env)).collect_batches
+              f = Colonnade::Physical::FilterExec.new(Colonnade::Physical::MemorySourceExec.new(schema, [batch]), pred)
+              fbs = f.execute(0, Colonnade::TaskContext.new(env)).collect_batches
               begin
                 got = [] of Int64
                 fbs.each do |b|
@@ -1840,8 +1840,8 @@ describe "Execution Optimizations" do
               end
 
               # FilterExec on pre-selected batch with fetch LIMIT 3
-              fs = Querious::Physical::FilterExec.new(Querious::Physical::MemorySourceExec.new(schema, [sel_batch]), pred, fetch: 3_i64)
-              sbs = fs.execute(0, Querious::TaskContext.new(env)).collect_batches
+              fs = Colonnade::Physical::FilterExec.new(Colonnade::Physical::MemorySourceExec.new(schema, [sel_batch]), pred, fetch: 3_i64)
+              sbs = fs.execute(0, Colonnade::TaskContext.new(env)).collect_batches
               begin
                 got_s = [] of Int64
                 sbs.each do |b|
@@ -1864,7 +1864,7 @@ describe "Execution Optimizations" do
           end
         end
 
-        cmp_scalar = ->(a : Int32 | Int64 | UInt32 | UInt64 | Float32 | Float64, b : Int32 | Int64 | UInt32 | UInt64 | Float32 | Float64, op : Querious::BinaryOp) do
+        cmp_scalar = ->(a : Int32 | Int64 | UInt32 | UInt64 | Float32 | Float64, b : Int32 | Int64 | UInt32 | UInt64 | Float32 | Float64, op : Colonnade::BinaryOp) do
           case op
           when .eq?  then a == b
           when .neq? then a != b
@@ -1879,7 +1879,7 @@ describe "Execution Optimizations" do
         i32_vals = Array(Int32?).new(n) { |i| i % 13 == 0 ? nil : (i == 63 ? 50 : (i == 64 ? 50 : rng.rand(-100..100))) }
         i32_col = Arrow::Int32Array.from_nullable(i32_vals, pool: pool)
         begin
-          verify_num.call(Arrow::DataType.int32, i32_col, Querious::ScalarValue.from(50_i32), ->(op : Querious::BinaryOp) {
+          verify_num.call(Arrow::DataType.int32, i32_col, Colonnade::ScalarValue.from(50_i32), ->(op : Colonnade::BinaryOp) {
             i32_vals.map { |v| v.nil? ? nil : cmp_scalar.call(v, 50_i32, op) }
           })
         ensure
@@ -1892,7 +1892,7 @@ describe "Execution Optimizations" do
         ts_dt = Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond)
         ts_col = Arrow::Int64Array.from_nullable(ts_vals, pool: pool, data_type: ts_dt)
         begin
-          verify_num.call(ts_dt, ts_col, Querious::ScalarValue.new(ts_dt, base_ts), ->(op : Querious::BinaryOp) {
+          verify_num.call(ts_dt, ts_col, Colonnade::ScalarValue.new(ts_dt, base_ts), ->(op : Colonnade::BinaryOp) {
             ts_vals.map { |v| v.nil? ? nil : cmp_scalar.call(v, base_ts, op) }
           })
         ensure
@@ -1905,10 +1905,10 @@ describe "Execution Optimizations" do
         u64_vals = Array(UInt64?).new(n) { |i| i % 23 == 0 ? nil : (i == 2 ? UInt64::MAX : (i.to_u64 * 100_000_000_000_u64)) }
         u64_col = Arrow::UInt64Array.from_nullable(u64_vals, pool: pool)
         begin
-          verify_num.call(Arrow::DataType.uint32, u32_col, Querious::ScalarValue.from(64_000_000_u32), ->(op : Querious::BinaryOp) {
+          verify_num.call(Arrow::DataType.uint32, u32_col, Colonnade::ScalarValue.from(64_000_000_u32), ->(op : Colonnade::BinaryOp) {
             u32_vals.map { |v| v.nil? ? nil : cmp_scalar.call(v, 64_000_000_u32, op) }
           })
-          verify_num.call(Arrow::DataType.uint64, u64_col, Querious::ScalarValue.from(6_400_000_000_000_u64), ->(op : Querious::BinaryOp) {
+          verify_num.call(Arrow::DataType.uint64, u64_col, Colonnade::ScalarValue.from(6_400_000_000_000_u64), ->(op : Colonnade::BinaryOp) {
             u64_vals.map { |v| v.nil? ? nil : cmp_scalar.call(v, 6_400_000_000_000_u64, op) }
           })
         ensure
@@ -1938,14 +1938,14 @@ describe "Execution Optimizations" do
         f32_col = Arrow::Float32Array.from_nullable(f32_vals, pool: pool)
         begin
           # Against 0.0 (checks -0.0 == 0.0 and NaN != 0.0, NaN < 0.0 == false, etc.)
-          verify_num.call(Arrow::DataType.float64, f64_col, Querious::ScalarValue.from(0.0_f64), ->(op : Querious::BinaryOp) {
+          verify_num.call(Arrow::DataType.float64, f64_col, Colonnade::ScalarValue.from(0.0_f64), ->(op : Colonnade::BinaryOp) {
             f64_vals.map { |v| v.nil? ? nil : cmp_scalar.call(v, 0.0_f64, op) }
           })
-          verify_num.call(Arrow::DataType.float32, f32_col, Querious::ScalarValue.from(0.0_f32), ->(op : Querious::BinaryOp) {
+          verify_num.call(Arrow::DataType.float32, f32_col, Colonnade::ScalarValue.from(0.0_f32), ->(op : Colonnade::BinaryOp) {
             f32_vals.map { |v| v.nil? ? nil : cmp_scalar.call(v, 0.0_f32, op) }
           })
           # Against NaN literal (NaN == NaN is false, NaN != NaN is true)
-          verify_num.call(Arrow::DataType.float64, f64_col, Querious::ScalarValue.from(Float64::NAN), ->(op : Querious::BinaryOp) {
+          verify_num.call(Arrow::DataType.float64, f64_col, Colonnade::ScalarValue.from(Float64::NAN), ->(op : Colonnade::BinaryOp) {
             f64_vals.map { |v| v.nil? ? nil : cmp_scalar.call(v, Float64::NAN, op) }
           })
         ensure
@@ -1968,10 +1968,10 @@ describe "Execution Optimizations" do
           ] of Arrow::ColumnArray
         )
         begin
-          ca = Querious::PhysicalColumn.new("a", 0, Arrow::DataType.int64, true)
-          cb = Querious::PhysicalColumn.new("b", 1, Arrow::DataType.int64, true)
+          ca = Colonnade::PhysicalColumn.new("a", 0, Arrow::DataType.int64, true)
+          cb = Colonnade::PhysicalColumn.new("b", 1, Arrow::DataType.int64, true)
           ops.each do |op|
-            pred = Querious::PhysicalBinary.new(ca, op, cb, Arrow::DataType.boolean, true)
+            pred = Colonnade::PhysicalBinary.new(ca, op, cb, Arrow::DataType.boolean, true)
             res = pred.evaluate(pair_batch, pool).as(Arrow::BooleanArray)
             begin
               expected = a_vals.zip(b_vals).map { |av, bv| (av.nil? || bv.nil?) ? nil : cmp_scalar.call(av, bv, op) }
@@ -2022,13 +2022,13 @@ describe "Execution Optimizations" do
         end
 
         begin
-          env = Querious::RuntimeEnv.new(memory_pool: pool)
-          col_svc = Querious::PhysicalColumn.new("svc", 1, Arrow::DataType.utf8_view, true)
-          col_dur = Querious::PhysicalColumn.new("dur", 2, Arrow::DataType.int64, true)
-          col_ts = Querious::PhysicalColumn.new("ts", 3, ts_dt, true)
+          env = Colonnade::RuntimeEnv.new(memory_pool: pool)
+          col_svc = Colonnade::PhysicalColumn.new("svc", 1, Arrow::DataType.utf8_view, true)
+          col_dur = Colonnade::PhysicalColumn.new("dur", 2, Arrow::DataType.int64, true)
+          col_ts = Colonnade::PhysicalColumn.new("ts", 3, ts_dt, true)
 
-          collect_ids = ->(plan : Querious::ExecutionPlan) do
-            bs = plan.execute(0, Querious::TaskContext.new(env)).collect_batches
+          collect_ids = ->(plan : Colonnade::ExecutionPlan) do
+            bs = plan.execute(0, Colonnade::TaskContext.new(env)).collect_batches
             res = [] of Int64
             begin
               bs.each do |b|
@@ -2046,39 +2046,39 @@ describe "Execution Optimizations" do
           end
 
           # 1. Same-column Timestamp range `ts >= 1020 AND ts < 1060` with fetch=5 -> pulls only 1 batch!
-          p_range = Querious::PhysicalBinary.new(
-            Querious::PhysicalBinary.new(col_ts, Querious::BinaryOp::Gte, Querious::PhysicalLiteral.new(Querious::ScalarValue.new(ts_dt, 1020_i64)), Arrow::DataType.boolean, true),
-            Querious::BinaryOp::And,
-            Querious::PhysicalBinary.new(col_ts, Querious::BinaryOp::Lt, Querious::PhysicalLiteral.new(Querious::ScalarValue.new(ts_dt, 1060_i64)), Arrow::DataType.boolean, true),
+          p_range = Colonnade::PhysicalBinary.new(
+            Colonnade::PhysicalBinary.new(col_ts, Colonnade::BinaryOp::Gte, Colonnade::PhysicalLiteral.new(Colonnade::ScalarValue.new(ts_dt, 1020_i64)), Arrow::DataType.boolean, true),
+            Colonnade::BinaryOp::And,
+            Colonnade::PhysicalBinary.new(col_ts, Colonnade::BinaryOp::Lt, Colonnade::PhysicalLiteral.new(Colonnade::ScalarValue.new(ts_dt, 1060_i64)), Arrow::DataType.boolean, true),
             Arrow::DataType.boolean, true
           )
           src1 = BatchCountingSourceExec.new(schema, batches_in)
-          f1 = Querious::Physical::FilterExec.new(src1, p_range, fetch: 5_i64)
+          f1 = Colonnade::Physical::FilterExec.new(src1, p_range, fetch: 5_i64)
           expected_r1 = (20...60).reject { |r| r % 29 == 0 }.first(5).map(&.to_i64)
           collect_ids.call(f1).should eq(expected_r1)
           src1.batches_pulled.should eq(1)
 
           # 2. Cross-column `svc = 'auth-svc' AND dur >= 300` with fetch=7 -> pulls only 1 batch!
-          p_svc = Querious::PhysicalBinary.new(col_svc, Querious::BinaryOp::Eq, Querious::PhysicalLiteral.new(Querious::ScalarValue.from("auth-svc")), Arrow::DataType.boolean, true)
-          p_dur = Querious::PhysicalBinary.new(col_dur, Querious::BinaryOp::Gte, Querious::PhysicalLiteral.new(Querious::ScalarValue.from(300_i64)), Arrow::DataType.boolean, true)
-          p_cross = Querious::PhysicalBinary.new(p_svc, Querious::BinaryOp::And, p_dur, Arrow::DataType.boolean, true)
+          p_svc = Colonnade::PhysicalBinary.new(col_svc, Colonnade::BinaryOp::Eq, Colonnade::PhysicalLiteral.new(Colonnade::ScalarValue.from("auth-svc")), Arrow::DataType.boolean, true)
+          p_dur = Colonnade::PhysicalBinary.new(col_dur, Colonnade::BinaryOp::Gte, Colonnade::PhysicalLiteral.new(Colonnade::ScalarValue.from(300_i64)), Arrow::DataType.boolean, true)
+          p_cross = Colonnade::PhysicalBinary.new(p_svc, Colonnade::BinaryOp::And, p_dur, Arrow::DataType.boolean, true)
           src2 = BatchCountingSourceExec.new(schema, batches_in)
-          f2 = Querious::Physical::FilterExec.new(src2, p_cross, fetch: 7_i64)
+          f2 = Colonnade::Physical::FilterExec.new(src2, p_cross, fetch: 7_i64)
           expected_r2 = (0...150).select { |r| r % 23 != 0 && r % 3 == 0 && r % 19 != 0 && r * 10 >= 300 }.first(7).map(&.to_i64)
           collect_ids.call(f2).should eq(expected_r2)
           src2.batches_pulled.should eq(1)
 
           # 3. Nested AND + non-fused arithmetic predicate: `(svc = 'auth-svc' AND dur >= 300) AND (dur + 50 < 1000)`
-          dur_plus = Querious::PhysicalBinary.new(col_dur, Querious::BinaryOp::Add, Querious::PhysicalLiteral.new(Querious::ScalarValue.from(50_i64)), Arrow::DataType.int64, true)
-          p_non_fused = Querious::PhysicalBinary.new(dur_plus, Querious::BinaryOp::Lt, Querious::PhysicalLiteral.new(Querious::ScalarValue.from(1000_i64)), Arrow::DataType.boolean, true)
-          p_nested = Querious::PhysicalBinary.new(p_cross, Querious::BinaryOp::And, p_non_fused, Arrow::DataType.boolean, true)
-          f3 = Querious::Physical::FilterExec.new(Querious::Physical::MemorySourceExec.new(schema, [batches_in[0]]), p_nested)
+          dur_plus = Colonnade::PhysicalBinary.new(col_dur, Colonnade::BinaryOp::Add, Colonnade::PhysicalLiteral.new(Colonnade::ScalarValue.from(50_i64)), Arrow::DataType.int64, true)
+          p_non_fused = Colonnade::PhysicalBinary.new(dur_plus, Colonnade::BinaryOp::Lt, Colonnade::PhysicalLiteral.new(Colonnade::ScalarValue.from(1000_i64)), Arrow::DataType.boolean, true)
+          p_nested = Colonnade::PhysicalBinary.new(p_cross, Colonnade::BinaryOp::And, p_non_fused, Arrow::DataType.boolean, true)
+          f3 = Colonnade::Physical::FilterExec.new(Colonnade::Physical::MemorySourceExec.new(schema, [batches_in[0]]), p_nested)
           expected_r3 = (0...150).select { |r| r % 23 != 0 && r % 3 == 0 && r % 19 != 0 && r * 10 >= 300 && (r * 10 + 50) < 1000 }.map(&.to_i64)
           collect_ids.call(f3).should eq(expected_r3)
 
           # 4. Comparison against SQL NULL literal must return 0 rows
-          p_null = Querious::PhysicalBinary.new(col_dur, Querious::BinaryOp::Neq, Querious::PhysicalLiteral.new(Querious::ScalarValue.null(Arrow::DataType.int64)), Arrow::DataType.boolean, true)
-          f4 = Querious::Physical::FilterExec.new(Querious::Physical::MemorySourceExec.new(schema, [batches_in[0]]), p_null)
+          p_null = Colonnade::PhysicalBinary.new(col_dur, Colonnade::BinaryOp::Neq, Colonnade::PhysicalLiteral.new(Colonnade::ScalarValue.null(Arrow::DataType.int64)), Arrow::DataType.boolean, true)
+          f4 = Colonnade::Physical::FilterExec.new(Colonnade::Physical::MemorySourceExec.new(schema, [batches_in[0]]), p_null)
           collect_ids.call(f4).should eq([] of Int64)
         ensure
           batches_in.each(&.release)
@@ -2135,9 +2135,9 @@ describe "Execution Optimizations" do
         sql = "SELECT r.service_name, COUNT(*), AVG(s.duration_ns) FROM spans s JOIN resources r ON s.resource_id = r.resource_id GROUP BY r.service_name"
 
         [1, 4].each do |parts|
-          env = Querious::RuntimeEnv.new(memory_pool: pool)
-          session = Querious::Session.new(
-            config: Querious::SessionConfig.new(target_partitions: parts),
+          env = Colonnade::RuntimeEnv.new(memory_pool: pool)
+          session = Colonnade::Session.new(
+            config: Colonnade::SessionConfig.new(target_partitions: parts),
             runtime_env: env
           )
           st = session.register_batches("spans", spans_schema, span_batches.map(&.retain))
@@ -2166,18 +2166,18 @@ describe "Execution Optimizations" do
             end
 
             # Compare against unprojected join (rules without PushProjectionIntoJoin)
-            rules_no_proj = Querious::PhysicalOptimizer.default.rules.reject(&.is_a?(Querious::PhysicalOptimizerRules::PushProjectionIntoJoin))
-            no_proj_opt = Querious::PhysicalOptimizer.new(rules_no_proj)
+            rules_no_proj = Colonnade::PhysicalOptimizer.default.rules.reject(&.is_a?(Colonnade::PhysicalOptimizerRules::PushProjectionIntoJoin))
+            no_proj_opt = Colonnade::PhysicalOptimizer.new(rules_no_proj)
             logical = session.optimize(session.sql(sql))
-            raw_phys = Querious::PhysicalPlanner.new.create_physical_plan(logical, env, session.config)
-            unproj_plan = no_proj_opt.optimize(raw_phys, Querious::PhysicalOptimizerConfig.new(target_partitions: parts))
+            raw_phys = Colonnade::PhysicalPlanner.new.create_physical_plan(logical, env, session.config)
+            unproj_plan = no_proj_opt.optimize(raw_phys, Colonnade::PhysicalOptimizerConfig.new(target_partitions: parts))
             unproj_plan.explain.should_not contain("proj=[")
             if unproj_plan.output_partitions > 1
-              unproj_plan = Querious::Physical::CoalescePartitionsExec.new(unproj_plan)
+              unproj_plan = Colonnade::Physical::CoalescePartitionsExec.new(unproj_plan)
             end
 
             ref_rows = {} of String => {Int64, Float64}
-            ctx = Querious::TaskContext.new(env)
+            ctx = Colonnade::TaskContext.new(env)
             rbs = unproj_plan.execute(0, ctx).collect_batches
             begin
               rbs.each do |b|
@@ -2287,8 +2287,8 @@ describe "Execution Optimizations" do
           ] of Arrow::ColumnArray
         )
 
-        env = Querious::RuntimeEnv.new(memory_pool: pool)
-        session = Querious::Session.new(runtime_env: env)
+        env = Colonnade::RuntimeEnv.new(memory_pool: pool)
+        session = Colonnade::Session.new(runtime_env: env)
         st = session.register_batches("spans", l_schema, [l_batch])
         rt = session.register_batches("resources", r_schema, [r_batch])
         begin
@@ -2378,7 +2378,7 @@ describe "Execution Optimizations" do
           ] of Arrow::ColumnArray
         )
 
-        full_schema_for = ->(jt : Querious::JoinType) do
+        full_schema_for = ->(jt : Colonnade::JoinType) do
           l_null = jt.right? || jt.full?
           r_null = jt.left? || jt.full?
           fields = l_schema.fields.map { |f| l_null ? f.with_nullable(true) : f }
@@ -2402,7 +2402,7 @@ describe "Execution Optimizations" do
           rows.sort_by! { |x| {x[0] || Int64::MIN, x[1] || "", x[2] || Int64::MIN} }
         end
 
-        env = Querious::RuntimeEnv.new(memory_pool: pool)
+        env = Colonnade::RuntimeEnv.new(memory_pool: pool)
 
         begin
           # Project reordered subset [4 (rv), 5 (rstr), 1 (lv)] — dropping both keys (0, 3) and lstr (2)
@@ -2410,15 +2410,15 @@ describe "Execution Optimizations" do
 
           # 1. Inner join with BOTH build_left = false AND build_left = true (plus unique dense & non-unique)
           [false, true].each do |bl|
-            fschema = full_schema_for.call(Querious::JoinType::Inner)
-            j = Querious::Physical::HashJoinExec.new(
-              Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
-              Querious::Physical::MemorySourceExec.new(r_schema, [r_batch]),
-              [0], [0], Querious::JoinType::Inner, fschema,
+            fschema = full_schema_for.call(Colonnade::JoinType::Inner)
+            j = Colonnade::Physical::HashJoinExec.new(
+              Colonnade::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+              Colonnade::Physical::MemorySourceExec.new(r_schema, [r_batch]),
+              [0], [0], Colonnade::JoinType::Inner, fschema,
               build_left: bl, output_projection: proj
             )
             j.schema.column_names.should eq(["rv", "rstr", "lv"])
-            bs = j.execute(0, Querious::TaskContext.new(env)).collect_batches
+            bs = j.execute(0, Colonnade::TaskContext.new(env)).collect_batches
             begin
               collect_i64_str.call(bs).should eq([
                 {100_i64, "r1", 10_i64},
@@ -2441,14 +2441,14 @@ describe "Execution Optimizations" do
           )
           begin
             [false, true].each do |bl|
-              fschema = full_schema_for.call(Querious::JoinType::Inner)
-              j = Querious::Physical::HashJoinExec.new(
-                Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
-                Querious::Physical::MemorySourceExec.new(r_schema, [uniq_r]),
-                [0], [0], Querious::JoinType::Inner, fschema,
+              fschema = full_schema_for.call(Colonnade::JoinType::Inner)
+              j = Colonnade::Physical::HashJoinExec.new(
+                Colonnade::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+                Colonnade::Physical::MemorySourceExec.new(r_schema, [uniq_r]),
+                [0], [0], Colonnade::JoinType::Inner, fschema,
                 build_left: bl, output_projection: proj
               )
-              bs = j.execute(0, Querious::TaskContext.new(env)).collect_batches
+              bs = j.execute(0, Colonnade::TaskContext.new(env)).collect_batches
               begin
                 collect_i64_str.call(bs).should eq([
                   {100_i64, "r1", 10_i64},
@@ -2463,14 +2463,14 @@ describe "Execution Optimizations" do
           end
 
           # 3. Left join (with non-empty right AND with empty right build side)
-          left_fschema = full_schema_for.call(Querious::JoinType::Left)
-          jl = Querious::Physical::HashJoinExec.new(
-            Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
-            Querious::Physical::MemorySourceExec.new(r_schema, [r_batch]),
-            [0], [0], Querious::JoinType::Left, left_fschema,
+          left_fschema = full_schema_for.call(Colonnade::JoinType::Left)
+          jl = Colonnade::Physical::HashJoinExec.new(
+            Colonnade::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+            Colonnade::Physical::MemorySourceExec.new(r_schema, [r_batch]),
+            [0], [0], Colonnade::JoinType::Left, left_fschema,
             output_projection: proj
           )
-          bs = jl.execute(0, Querious::TaskContext.new(env)).collect_batches
+          bs = jl.execute(0, Colonnade::TaskContext.new(env)).collect_batches
           begin
             collect_i64_str.call(bs).should eq([
               {nil, nil, 30_i64},
@@ -2483,13 +2483,13 @@ describe "Execution Optimizations" do
             bs.each(&.release)
           end
 
-          jl_empty = Querious::Physical::HashJoinExec.new(
-            Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
-            Querious::Physical::MemorySourceExec.new(r_schema, [empty_r_batch]),
-            [0], [0], Querious::JoinType::Left, left_fschema,
+          jl_empty = Colonnade::Physical::HashJoinExec.new(
+            Colonnade::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+            Colonnade::Physical::MemorySourceExec.new(r_schema, [empty_r_batch]),
+            [0], [0], Colonnade::JoinType::Left, left_fschema,
             output_projection: proj
           )
-          bs = jl_empty.execute(0, Querious::TaskContext.new(env)).collect_batches
+          bs = jl_empty.execute(0, Colonnade::TaskContext.new(env)).collect_batches
           begin
             collect_i64_str.call(bs).should eq([
               {nil, nil, 10_i64},
@@ -2502,14 +2502,14 @@ describe "Execution Optimizations" do
           end
 
           # 4. Right join (emits unmatched right rows with projected schema & null left cols)
-          right_fschema = full_schema_for.call(Querious::JoinType::Right)
-          jr = Querious::Physical::HashJoinExec.new(
-            Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
-            Querious::Physical::MemorySourceExec.new(r_schema, [r_batch]),
-            [0], [0], Querious::JoinType::Right, right_fschema,
+          right_fschema = full_schema_for.call(Colonnade::JoinType::Right)
+          jr = Colonnade::Physical::HashJoinExec.new(
+            Colonnade::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+            Colonnade::Physical::MemorySourceExec.new(r_schema, [r_batch]),
+            [0], [0], Colonnade::JoinType::Right, right_fschema,
             output_projection: proj
           )
-          bs = jr.execute(0, Querious::TaskContext.new(env)).collect_batches
+          bs = jr.execute(0, Colonnade::TaskContext.new(env)).collect_batches
           begin
             collect_i64_str.call(bs).should eq([
               {100_i64, "r1", 10_i64},
@@ -2523,14 +2523,14 @@ describe "Execution Optimizations" do
           end
 
           # 5. Full outer join (both unmatched left AND unmatched right with projected schema)
-          full_fschema = full_schema_for.call(Querious::JoinType::Full)
-          jf = Querious::Physical::HashJoinExec.new(
-            Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
-            Querious::Physical::MemorySourceExec.new(r_schema, [r_batch]),
-            [0], [0], Querious::JoinType::Full, full_fschema,
+          full_fschema = full_schema_for.call(Colonnade::JoinType::Full)
+          jf = Colonnade::Physical::HashJoinExec.new(
+            Colonnade::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+            Colonnade::Physical::MemorySourceExec.new(r_schema, [r_batch]),
+            [0], [0], Colonnade::JoinType::Full, full_fschema,
             output_projection: proj
           )
-          bs = jf.execute(0, Querious::TaskContext.new(env)).collect_batches
+          bs = jf.execute(0, Colonnade::TaskContext.new(env)).collect_batches
           begin
             collect_i64_str.call(bs).should eq([
               {nil, nil, 30_i64},
@@ -2546,14 +2546,14 @@ describe "Execution Optimizations" do
           end
 
           # 6. LeftSemi & LeftAnti with output_projection=[2] (only lstr, dropping k and lv)
-          semi_j = Querious::Physical::HashJoinExec.new(
-            Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
-            Querious::Physical::MemorySourceExec.new(r_schema, [r_batch]),
-            [0], [0], Querious::JoinType::LeftSemi, full_schema_for.call(Querious::JoinType::LeftSemi),
+          semi_j = Colonnade::Physical::HashJoinExec.new(
+            Colonnade::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+            Colonnade::Physical::MemorySourceExec.new(r_schema, [r_batch]),
+            [0], [0], Colonnade::JoinType::LeftSemi, full_schema_for.call(Colonnade::JoinType::LeftSemi),
             output_projection: [2]
           )
           semi_j.schema.column_names.should eq(["lstr"])
-          bs = semi_j.execute(0, Querious::TaskContext.new(env)).collect_batches
+          bs = semi_j.execute(0, Colonnade::TaskContext.new(env)).collect_batches
           begin
             vals = [] of String?
             bs.each do |b|
@@ -2565,14 +2565,14 @@ describe "Execution Optimizations" do
             bs.each(&.release)
           end
 
-          anti_j = Querious::Physical::HashJoinExec.new(
-            Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
-            Querious::Physical::MemorySourceExec.new(r_schema, [r_batch]),
-            [0], [0], Querious::JoinType::LeftAnti, full_schema_for.call(Querious::JoinType::LeftAnti),
+          anti_j = Colonnade::Physical::HashJoinExec.new(
+            Colonnade::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+            Colonnade::Physical::MemorySourceExec.new(r_schema, [r_batch]),
+            [0], [0], Colonnade::JoinType::LeftAnti, full_schema_for.call(Colonnade::JoinType::LeftAnti),
             output_projection: [2]
           )
           anti_j.schema.column_names.should eq(["lstr"])
-          bs = anti_j.execute(0, Querious::TaskContext.new(env)).collect_batches
+          bs = anti_j.execute(0, Colonnade::TaskContext.new(env)).collect_batches
           begin
             vals = [] of String?
             bs.each do |b|
@@ -2585,16 +2585,16 @@ describe "Execution Optimizations" do
           end
 
           # 7. Grace hash spill with output_projection on Full join
-          disk = Querious::DiskManager.new
+          disk = Colonnade::DiskManager.new
           begin
-            spill_env = Querious::RuntimeEnv.new(memory_pool: pool, disk_manager: disk, spill_memory_budget: 1_i64)
-            j_spill = Querious::Physical::HashJoinExec.new(
-              Querious::Physical::MemorySourceExec.new(l_schema, [l_batch]),
-              Querious::Physical::MemorySourceExec.new(r_schema, [r_batch]),
-              [0], [0], Querious::JoinType::Full, full_fschema,
+            spill_env = Colonnade::RuntimeEnv.new(memory_pool: pool, disk_manager: disk, spill_memory_budget: 1_i64)
+            j_spill = Colonnade::Physical::HashJoinExec.new(
+              Colonnade::Physical::MemorySourceExec.new(l_schema, [l_batch]),
+              Colonnade::Physical::MemorySourceExec.new(r_schema, [r_batch]),
+              [0], [0], Colonnade::JoinType::Full, full_fschema,
               output_projection: proj
             )
-            bs = j_spill.execute(0, Querious::TaskContext.new(spill_env)).collect_batches
+            bs = j_spill.execute(0, Colonnade::TaskContext.new(spill_env)).collect_batches
             begin
               collect_i64_str.call(bs).should eq([
                 {nil, nil, 30_i64},
