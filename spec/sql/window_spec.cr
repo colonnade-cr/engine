@@ -1,9 +1,9 @@
 require "../spec_helper"
 
-describe "Querious SQL Window Functions (OVER)" do
+describe "Colonnade SQL Window Functions (OVER)" do
   it "evaluates ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, running SUM/AVG, and partition COUNT" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       schema = Arrow::Schema.new([
         Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
         Arrow::Field.new("ts", Arrow::DataType.int64, nullable: false),

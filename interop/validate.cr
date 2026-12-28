@@ -1,7 +1,7 @@
 require "file_utils"
 require "json"
 require "process"
-require "../src/querious-engine"
+require "../src/colonnade-engine"
 
 record QuerySpec,
   id : String,
@@ -280,7 +280,7 @@ def extract_cell(col : Arrow::ColumnArray, row : Int32) : NormCell
   end
 end
 
-def querious_query(session : Querious::Session, sql : String) : Array(Array(NormCell))
+def colonnade_query(session : Colonnade::Session, sql : String) : Array(Array(NormCell))
   batches = session.collect(session.sql(sql))
   rows = [] of Array(NormCell)
   begin
@@ -306,7 +306,7 @@ end
 
 def compare_rows(q_rows : Array(Array(NormCell)), d_rows : Array(Array(NormCell)), ordered : Bool) : String?
   unless q_rows.size == d_rows.size
-    return "row count mismatch: querious=#{q_rows.size}, duckdb=#{d_rows.size}"
+    return "row count mismatch: colonnade=#{q_rows.size}, duckdb=#{d_rows.size}"
   end
   return nil if q_rows.empty?
 
@@ -317,11 +317,11 @@ def compare_rows(q_rows : Array(Array(NormCell)), d_rows : Array(Array(NormCell)
     qr = q_cmp[r]
     dr = d_cmp[r]
     unless qr.size == dr.size
-      return "column count mismatch at row #{r}: querious=#{qr.size}, duckdb=#{dr.size}"
+      return "column count mismatch at row #{r}: colonnade=#{qr.size}, duckdb=#{dr.size}"
     end
     qr.size.times do |c|
       unless qr[c].approx_eq?(dr[c])
-        return "cell mismatch at row #{r}, col #{c}: querious=#{qr[c]}, duckdb=#{dr[c]}\n  querious row: #{qr}\n  duckdb row:   #{dr}"
+        return "cell mismatch at row #{r}, col #{c}: colonnade=#{qr[c]}, duckdb=#{dr[c]}\n  colonnade row: #{qr}\n  duckdb row:   #{dr}"
       end
     end
   end
@@ -417,10 +417,10 @@ def build_queries : Array(QuerySpec)
   q
 end
 
-puts "=== querious-engine <-> DuckDB CLI Differential SQL Validation ==="
+puts "=== colonnade-engine <-> DuckDB CLI Differential SQL Validation ==="
 
 duckdb_bin = Process.find_executable("duckdb") || raise "duckdb CLI not found in PATH"
-work_dir = File.tempname("querious_engine_duckdb_diff")
+work_dir = File.tempname("colonnade_engine_duckdb_diff")
 Dir.mkdir_p(work_dir)
 pool = Arrow::MemoryPool.new
 
@@ -452,7 +452,7 @@ begin
       );
   SQL
 
-  session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+  session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
   session.register_csv("customers", "file://#{customers_csv}")
   session.register_csv("orders", "file://#{orders_csv}")
   session.register_csv("events", "file://#{events_csv}")
@@ -469,7 +469,7 @@ begin
 
     queries.each do |spec|
       begin
-        q_rows = querious_query(session, spec.sql)
+        q_rows = colonnade_query(session, spec.sql)
         d_rows = duckdb_query(duckdb_bin, db_path, spec.duckdb_sql || spec.sql)
         if err = compare_rows(q_rows, d_rows, spec.ordered)
           failures << "[FAIL] #{spec.id} (#{spec.category}): #{err}\n  SQL: #{spec.sql}"
@@ -499,4 +499,4 @@ ensure
   FileUtils.rm_rf(work_dir)
 end
 
-puts "PASS: querious-engine DuckDB differential SQL validation succeeded!"
+puts "PASS: colonnade-engine DuckDB differential SQL validation succeeded!"

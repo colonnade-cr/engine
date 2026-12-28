@@ -1,9 +1,9 @@
 require "../spec_helper"
 
-describe "Querious VortexTable & VortexScanExec SQL Integration" do
+describe "Colonnade VortexTable & VortexScanExec SQL Integration" do
   it "roundtrips SQL via Session#write_vortex and register_vortex with zone-map pruning, projection pushdown, and random access" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       schema = Arrow::Schema.new([
         Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
         Arrow::Field.new("price", Arrow::DataType.float64, nullable: false),
@@ -28,7 +28,7 @@ describe "Querious VortexTable & VortexScanExec SQL Integration" do
 
       src = session.register_batches("src", schema, [b1, b2, b3])
       begin
-        opts = Querious::Vortex::WriterOptions.new(chunk_rows: 3)
+        opts = Colonnade::Vortex::WriterOptions.new(chunk_rows: 3)
         session.write_vortex(session.sql("SELECT * FROM src"), "mem://sales.vortex", opts).should eq(9_i64)
 
         vtx = session.register_vortex("vtx_sales", "mem://sales.vortex")
@@ -89,29 +89,29 @@ describe "Querious VortexTable & VortexScanExec SQL Integration" do
         ] of Arrow::ColumnArray)
       end
 
-      store = Querious::IOStore::MemoryObjectStore.new
+      store = Colonnade::IOStore::MemoryObjectStore.new
       store.open_write("multi_chunk.vortex") do |io|
-        Querious::Vortex::Writer.write_batches(
+        Colonnade::Vortex::Writer.write_batches(
           schema,
           batches,
           io,
-          options: Querious::Vortex::WriterOptions.new(chunk_rows: 10),
+          options: Colonnade::Vortex::WriterOptions.new(chunk_rows: 10),
           pool: pool,
         )
       end
       batches.each(&.release)
 
-      vtx_tbl = Querious::Vortex::VortexTable.new(store, "multi_chunk.vortex", memory_pool: pool)
+      vtx_tbl = Colonnade::Vortex::VortexTable.new(store, "multi_chunk.vortex", memory_pool: pool)
       vtx_tbl.metadata.num_chunks.should eq(8)
 
-      base_exec = vtx_tbl.scan(nil, [] of Querious::LogicalExpr, nil).as(Querious::Vortex::VortexScanExec)
+      base_exec = vtx_tbl.scan(nil, [] of Colonnade::LogicalExpr, nil).as(Colonnade::Vortex::VortexScanExec)
       base_exec.output_partitioning.partition_count.should eq(1)
 
-      part_exec = base_exec.with_target_partitions(4).as(Querious::Vortex::VortexScanExec)
+      part_exec = base_exec.with_target_partitions(4).as(Colonnade::Vortex::VortexScanExec)
       part_exec.output_partitioning.partition_count.should eq(4)
       part_exec.explain.should contain("partitions=4")
 
-      ctx = Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      ctx = Colonnade::TaskContext.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       total_rows = 0_i64
       total_sum = 0_i64
       4.times do |p|
@@ -127,8 +127,8 @@ describe "Querious VortexTable & VortexScanExec SQL Integration" do
       total_sum.should eq((1..80).sum.to_i64)
       ctx.scanned_bytes.should be > 0_i64
 
-      par_env = Querious::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: 4)
-      par_session = Querious::Session.new(par_env)
+      par_env = Colonnade::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: 4)
+      par_session = Colonnade::Session.new(par_env)
       par_session.register_table("vtx_par", vtx_tbl)
       q = par_session.sql("SELECT grp, SUM(val) AS s, COUNT(*) AS c FROM vtx_par GROUP BY grp ORDER BY grp")
       phys = par_session.create_physical_plan(q)
@@ -151,12 +151,12 @@ describe "Querious VortexTable & VortexScanExec SQL Integration" do
         res.each(&.release)
       end
 
-      tight_session = Querious::Session.new(
-        Querious::RuntimeEnv.new(memory_pool: pool),
-        config: Querious::SessionConfig.new(scan_bytes_limit: 64_i64),
+      tight_session = Colonnade::Session.new(
+        Colonnade::RuntimeEnv.new(memory_pool: pool),
+        config: Colonnade::SessionConfig.new(scan_bytes_limit: 64_i64),
       )
       tight_session.register_table("vtx_tight", vtx_tbl)
-      expect_raises(Querious::ScanLimitError) do
+      expect_raises(Colonnade::ScanLimitError) do
         tight_session.collect(tight_session.sql("SELECT grp, val FROM vtx_tight"))
       end
     end
@@ -164,7 +164,7 @@ describe "Querious VortexTable & VortexScanExec SQL Integration" do
 
   it "prunes SQL predicates on OR, !=, IN, NOT IN, BETWEEN, NOT BETWEEN, IS NULL, and IS NOT NULL" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       schema = Arrow::Schema.new([
         Arrow::Field.new("k", Arrow::DataType.int64, nullable: true),
         Arrow::Field.new("tag", Arrow::DataType.utf8_view, nullable: true),
@@ -183,10 +183,10 @@ describe "Querious VortexTable & VortexScanExec SQL Integration" do
         Arrow::Utf8ViewArray.from_nullable(["x", "y", "z"], pool: pool),
       ] of Arrow::ColumnArray)
 
-      store = Querious::IOStore::MemoryObjectStore.new
+      store = Colonnade::IOStore::MemoryObjectStore.new
       session.object_stores.register("zp", store)
       store.open_write("prune.vortex") do |io|
-        Querious::Vortex::Writer.write_batches(schema, [b0, b1, b2], io, Querious::Vortex::WriterOptions.new(chunk_rows: 3), pool: pool)
+        Colonnade::Vortex::Writer.write_batches(schema, [b0, b1, b2], io, Colonnade::Vortex::WriterOptions.new(chunk_rows: 3), pool: pool)
       end
       b0.release
       b1.release
@@ -245,7 +245,7 @@ describe "Querious VortexTable & VortexScanExec SQL Integration" do
       ] of Arrow::ColumnArray)
 
       io = IO::Memory.new
-      writer = Querious::Vortex::Writer.new(io, schema, Querious::Vortex::WriterOptions.new(chunk_rows: 500))
+      writer = Colonnade::Vortex::Writer.new(io, schema, Colonnade::Vortex::WriterOptions.new(chunk_rows: 500))
       begin
         writer.write_batch(batch, pool)
         writer.finish(pool)
@@ -253,10 +253,10 @@ describe "Querious VortexTable & VortexScanExec SQL Integration" do
         batch.release
       end
 
-      store = Querious::IOStore::MemoryObjectStore.new
+      store = Colonnade::IOStore::MemoryObjectStore.new
       store.put("spans.vortex", io.to_slice)
 
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       session.object_stores.register("mem", store)
       tbl = session.register_vortex("spans", "mem://spans.vortex")
 
@@ -278,20 +278,20 @@ describe "Querious VortexTable & VortexScanExec SQL Integration" do
       end
 
       # VortexScanExec#with_preserve_dictionary fed into HashAggregateExec
-      agg_input = tbl.scan([2, 4], [] of Querious::LogicalExpr, nil).as(Querious::Vortex::VortexScanExec).with_preserve_dictionary(true)
+      agg_input = tbl.scan([2, 4], [] of Colonnade::LogicalExpr, nil).as(Colonnade::Vortex::VortexScanExec).with_preserve_dictionary(true)
       agg_schema = Arrow::Schema.new([
         Arrow::Field.new("service", Arrow::DataType.utf8_view, nullable: true),
         Arrow::Field.new("cnt", Arrow::DataType.int64, nullable: false),
         Arrow::Field.new("sum_lat", Arrow::DataType.int64, nullable: true),
       ])
-      agg_plan = Querious::Physical::HashAggregateExec.new(
+      agg_plan = Colonnade::Physical::HashAggregateExec.new(
         agg_input,
-        [Querious::PhysicalColumn.new("service", 0, Arrow::DataType.utf8_view, true)] of Querious::PhysicalExpr,
+        [Colonnade::PhysicalColumn.new("service", 0, Arrow::DataType.utf8_view, true)] of Colonnade::PhysicalExpr,
         [
-          Querious::Physical::PhysicalAggregateSpec.new(Querious::AggregateFunc::Count, nil, "cnt"),
-          Querious::Physical::PhysicalAggregateSpec.new(
-            Querious::AggregateFunc::Sum,
-            Querious::PhysicalColumn.new("latency", 1, Arrow::DataType.int64, false),
+          Colonnade::Physical::PhysicalAggregateSpec.new(Colonnade::AggregateFunc::Count, nil, "cnt"),
+          Colonnade::Physical::PhysicalAggregateSpec.new(
+            Colonnade::AggregateFunc::Sum,
+            Colonnade::PhysicalColumn.new("latency", 1, Arrow::DataType.int64, false),
             "sum_lat",
           ),
         ],
@@ -305,7 +305,7 @@ describe "Querious VortexTable & VortexScanExec SQL Integration" do
         expected_sums[raw_svcs[i]] += raw_lat[i]
       end
 
-      ctx = Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      ctx = Colonnade::TaskContext.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       actual_counts = Hash(String?, Int64).new
       actual_sums = Hash(String?, Int64).new
       agg_stream = agg_plan.execute(0, ctx)

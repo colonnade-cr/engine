@@ -38,7 +38,7 @@ private def random_rows(rng : Random, count : Int32, keys : Int32) : Array(JoinR
 end
 
 # Joins by comparing every pair of rows, as the reference result.
-private def nested_loop(type : Querious::JoinType, left : Array(JoinRow), right : Array(JoinRow), filtered : Bool, text : Bool) : Array(String)
+private def nested_loop(type : Colonnade::JoinType, left : Array(JoinRow), right : Array(JoinRow), filtered : Bool, text : Bool) : Array(String)
   fmt = ->(row : JoinRow) { [text ? row[0].try { |v| "key-with-a-long-prefix-#{v}" } : row[0], row[1]].map(&.to_s).join("|") }
   empty = "|"
   rows = [] of String
@@ -60,7 +60,7 @@ private def nested_loop(type : Querious::JoinType, left : Array(JoinRow), right 
   rows.sort!
 end
 
-private def check_join(type : Querious::JoinType, left : Array(JoinRow), right : Array(JoinRow), *, build_left : Bool, partitions : Int32, filtered : Bool = false, text : Bool = false)
+private def check_join(type : Colonnade::JoinType, left : Array(JoinRow), right : Array(JoinRow), *, build_left : Bool, partitions : Int32, filtered : Bool = false, text : Bool = false)
   pool = Arrow::MemoryPool.new
   key_type = text ? Arrow::DataType.utf8_view : Arrow::DataType.int64
   l_schema = Arrow::Schema.new([Arrow::Field.new("lk", key_type), Arrow::Field.new("lv", Arrow::DataType.int64)])
@@ -68,19 +68,19 @@ private def check_join(type : Querious::JoinType, left : Array(JoinRow), right :
   l_batches = text ? text_batches(pool, l_schema, left, 7) : int_batches(pool, l_schema, left, 7)
   r_batches = text ? text_batches(pool, r_schema, right, 7) : int_batches(pool, r_schema, right, 7)
   begin
-    l_src = Querious::Physical::MemorySourceExec.new(l_schema, l_batches, partitions: build_left ? 1 : partitions)
-    r_src = Querious::Physical::MemorySourceExec.new(r_schema, r_batches, partitions: build_left ? partitions : 1)
+    l_src = Colonnade::Physical::MemorySourceExec.new(l_schema, l_batches, partitions: build_left ? 1 : partitions)
+    r_src = Colonnade::Physical::MemorySourceExec.new(r_schema, r_batches, partitions: build_left ? partitions : 1)
     semi = type.left_semi? || type.left_anti?
     out_schema = semi ? l_schema : Arrow::Schema.new(l_schema.fields + r_schema.fields)
     filter = if filtered
                pair = Arrow::Schema.new([l_schema[1], r_schema[1]])
-               predicate = Querious::PhysicalExprCompiler.compile(Querious.col("lv") < Querious.col("rv"), pair)
-               Querious::Physical::JoinFilter.new(predicate, [1], [1], pair)
+               predicate = Colonnade::PhysicalExprCompiler.compile(Colonnade.col("lv") < Colonnade.col("rv"), pair)
+               Colonnade::Physical::JoinFilter.new(predicate, [1], [1], pair)
              end
-    join = Querious::Physical::HashJoinExec.new(l_src, r_src, [0], [0], type, out_schema, build_left: build_left, filter: filter)
-    plan = join.output_partitions > 1 ? Querious::Physical::CoalescePartitionsExec.new(join) : join
-    env = Querious::RuntimeEnv.new(memory_pool: pool)
-    batches = plan.execute(0, Querious::TaskContext.new(env)).collect_batches
+    join = Colonnade::Physical::HashJoinExec.new(l_src, r_src, [0], [0], type, out_schema, build_left: build_left, filter: filter)
+    plan = join.output_partitions > 1 ? Colonnade::Physical::CoalescePartitionsExec.new(join) : join
+    env = Colonnade::RuntimeEnv.new(memory_pool: pool)
+    batches = plan.execute(0, Colonnade::TaskContext.new(env)).collect_batches
     begin
       output_rows(batches).should eq(nested_loop(type, left, right, filtered, text))
     ensure
@@ -93,7 +93,7 @@ private def check_join(type : Querious::JoinType, left : Array(JoinRow), right :
 end
 
 describe "HashJoinExec build side" do
-  Querious::JoinType.each do |type|
+  Colonnade::JoinType.each do |type|
     [true, false].each do |build_left|
       it "gives the same #{type} rows as a nested loop with build_left=#{build_left}" do
         rng = Random.new(type.value * 2 + (build_left ? 1 : 0))

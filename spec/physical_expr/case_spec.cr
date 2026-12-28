@@ -3,7 +3,7 @@ require "../spec_helper"
 private def results(sql : String, partitions : Int32 = 1) : Array(Array(String))
   rows = [] of Array(String)
   with_checked_pool do |pool|
-    session = Querious::Session.new(Querious::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: partitions))
+    session = Colonnade::Session.new(Colonnade::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: partitions))
     schema = Arrow::Schema.new([
       Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
       Arrow::Field.new("a", Arrow::DataType.int64, nullable: true),
@@ -33,7 +33,7 @@ private def results(sql : String, partitions : Int32 = 1) : Array(Array(String))
   rows
 end
 
-describe Querious::PhysicalCase do
+describe Colonnade::PhysicalCase do
   it "takes the first true branch, and NULL if there is none" do
     a = ->(i : Int32) { i % 4 == 3 ? nil : i % 4 }
     results("SELECT id, CASE WHEN a = 0 THEN 100 WHEN a < 2 THEN id WHEN a IS NULL THEN a + 1 END AS r FROM t").should eq(

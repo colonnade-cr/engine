@@ -16,37 +16,37 @@ describe "SymmetricHashJoinExec StateStore Checkpointing" do
 
   it "aligns CheckpointBarrier across both sides, snapshots to StateStore, and restores join continuity with zero leaks" do
     with_checked_pool do |pool|
-      store = Querious::MemoryStateStore.new
-      env = Querious::RuntimeEnv.new(memory_pool: pool, state_store: store)
+      store = Colonnade::MemoryStateStore.new
+      env = Colonnade::RuntimeEnv.new(memory_pool: pool, state_store: store)
 
       # Phase 1:
       # Left sends L1(id=1:"L1", id=2:"L2"), CheckpointBarrier(1), then post-barrier L_post(id=3:"L3-post")
       # Right sends R1(id=1:"R1"), CheckpointBarrier(1), then terminates (simulating crash right after barrier).
       # Barrier alignment MUST snapshot ONLY L1 & R1 (NOT L_post!), emit exactly one CheckpointBarrier(1).
-      l_ch1 = Channel(Querious::StreamMessage).new(8)
-      r_ch1 = Channel(Querious::StreamMessage).new(8)
+      l_ch1 = Channel(Colonnade::StreamMessage).new(8)
+      r_ch1 = Channel(Colonnade::StreamMessage).new(8)
 
       l_ch1.send(Arrow::RecordBatch.new(left_schema, [
         Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
         Arrow::Utf8ViewArray.from_values(["L1", "L2"], pool: pool),
       ] of Arrow::ColumnArray))
-      l_ch1.send(Querious::CheckpointBarrier.new(1_u64))
+      l_ch1.send(Colonnade::CheckpointBarrier.new(1_u64))
       l_ch1.send(Arrow::RecordBatch.new(left_schema, [
         Arrow::Int64Array.from_values([3_i64], pool: pool),
         Arrow::Utf8ViewArray.from_values(["L3-post"], pool: pool),
       ] of Arrow::ColumnArray))
-      l_ch1.send(Querious::EndOfStream.new)
+      l_ch1.send(Colonnade::EndOfStream.new)
 
       r_ch1.send(Arrow::RecordBatch.new(right_schema, [
         Arrow::Int64Array.from_values([1_i64], pool: pool),
         Arrow::Utf8ViewArray.from_values(["R1"], pool: pool),
       ] of Arrow::ColumnArray))
-      r_ch1.send(Querious::CheckpointBarrier.new(1_u64))
-      r_ch1.send(Querious::EndOfStream.new)
+      r_ch1.send(Colonnade::CheckpointBarrier.new(1_u64))
+      r_ch1.send(Colonnade::EndOfStream.new)
 
-      l_src1 = Querious::Physical::ChannelSourceExec.new(left_schema, l_ch1)
-      r_src1 = Querious::Physical::ChannelSourceExec.new(right_schema, r_ch1)
-      shj1 = Querious::Physical::SymmetricHashJoinExec.new(
+      l_src1 = Colonnade::Physical::ChannelSourceExec.new(left_schema, l_ch1)
+      r_src1 = Colonnade::Physical::ChannelSourceExec.new(right_schema, r_ch1)
+      shj1 = Colonnade::Physical::SymmetricHashJoinExec.new(
         l_src1, r_src1, [0], [0], out_schema,
         state_store: store,
         operator_id: "orders_users_shj"
@@ -54,7 +54,7 @@ describe "SymmetricHashJoinExec StateStore Checkpointing" do
 
       phase1_matches = [] of {Int64, String, String}
       phase1_barriers = [] of UInt64
-      ctx1 = Querious::TaskContext.new(env)
+      ctx1 = Colonnade::TaskContext.new(env)
       shj1.execute(0, ctx1).each_message do |msg|
         case msg
         when Arrow::RecordBatch
@@ -63,7 +63,7 @@ describe "SymmetricHashJoinExec StateStore Checkpointing" do
           rv = msg["r_val"].as(Arrow::Utf8ViewArray)
           msg.row_count.times { |i| phase1_matches << {ids[i].not_nil!, lv[i].not_nil!, rv[i].not_nil!} }
           msg.release
-        when Querious::CheckpointBarrier
+        when Colonnade::CheckpointBarrier
           phase1_barriers << msg.epoch
         end
       end
@@ -82,24 +82,24 @@ describe "SymmetricHashJoinExec StateStore Checkpointing" do
       # - Right sends id=2:"R2" (must match restored L2!), id=3:"R3" (must NOT match pre-crash L3-post because L3-post was after barrier!)
       # - Left sends id=1:"L1-new" (must match restored R1!), id=4:"L4"
       # - Right sends id=4:"R4" (matches L4)
-      l_ch2 = Channel(Querious::StreamMessage).new(8)
-      r_ch2 = Channel(Querious::StreamMessage).new(8)
+      l_ch2 = Channel(Colonnade::StreamMessage).new(8)
+      r_ch2 = Channel(Colonnade::StreamMessage).new(8)
 
       l_ch2.send(Arrow::RecordBatch.new(left_schema, [
         Arrow::Int64Array.from_values([1_i64, 4_i64], pool: pool),
         Arrow::Utf8ViewArray.from_values(["L1-new", "L4"], pool: pool),
       ] of Arrow::ColumnArray))
-      l_ch2.send(Querious::EndOfStream.new)
+      l_ch2.send(Colonnade::EndOfStream.new)
 
       r_ch2.send(Arrow::RecordBatch.new(right_schema, [
         Arrow::Int64Array.from_values([2_i64, 3_i64, 4_i64], pool: pool),
         Arrow::Utf8ViewArray.from_values(["R2", "R3", "R4"], pool: pool),
       ] of Arrow::ColumnArray))
-      r_ch2.send(Querious::EndOfStream.new)
+      r_ch2.send(Colonnade::EndOfStream.new)
 
-      l_src2 = Querious::Physical::ChannelSourceExec.new(left_schema, l_ch2)
-      r_src2 = Querious::Physical::ChannelSourceExec.new(right_schema, r_ch2)
-      shj2 = Querious::Physical::SymmetricHashJoinExec.new(
+      l_src2 = Colonnade::Physical::ChannelSourceExec.new(left_schema, l_ch2)
+      r_src2 = Colonnade::Physical::ChannelSourceExec.new(right_schema, r_ch2)
+      shj2 = Colonnade::Physical::SymmetricHashJoinExec.new(
         l_src2, r_src2, [0], [0], out_schema,
         state_store: store,
         operator_id: "orders_users_shj"
@@ -109,7 +109,7 @@ describe "SymmetricHashJoinExec StateStore Checkpointing" do
 
       # Re-point to epoch 1 (restore_from_checkpoint(99) did not overwrite valid restore_epoch)
       phase2_matches = [] of {Int64, String, String}
-      ctx2 = Querious::TaskContext.new(env)
+      ctx2 = Colonnade::TaskContext.new(env)
       shj2.execute(0, ctx2).each_batch do |b|
         ids = b["l_id"].as(Arrow::Int64Array)
         lv = b["l_val"].as(Arrow::Utf8ViewArray)
@@ -126,22 +126,22 @@ describe "SymmetricHashJoinExec StateStore Checkpointing" do
       ])
 
       # Phase 2B: Auto-restore via `TaskContext(restore_epoch: 1_u64)`
-      l_ch3 = Channel(Querious::StreamMessage).new(4)
-      r_ch3 = Channel(Querious::StreamMessage).new(4)
-      l_ch3.send(Querious::EndOfStream.new)
+      l_ch3 = Channel(Colonnade::StreamMessage).new(4)
+      r_ch3 = Channel(Colonnade::StreamMessage).new(4)
+      l_ch3.send(Colonnade::EndOfStream.new)
       r_ch3.send(Arrow::RecordBatch.new(right_schema, [
         Arrow::Int64Array.from_values([2_i64], pool: pool),
         Arrow::Utf8ViewArray.from_values(["R2-auto"], pool: pool),
       ] of Arrow::ColumnArray))
-      r_ch3.send(Querious::EndOfStream.new)
+      r_ch3.send(Colonnade::EndOfStream.new)
 
-      shj3 = Querious::Physical::SymmetricHashJoinExec.new(
-        Querious::Physical::ChannelSourceExec.new(left_schema, l_ch3),
-        Querious::Physical::ChannelSourceExec.new(right_schema, r_ch3),
+      shj3 = Colonnade::Physical::SymmetricHashJoinExec.new(
+        Colonnade::Physical::ChannelSourceExec.new(left_schema, l_ch3),
+        Colonnade::Physical::ChannelSourceExec.new(right_schema, r_ch3),
         [0], [0], out_schema,
         operator_id: "orders_users_shj"
       )
-      ctx3 = Querious::TaskContext.new(env, state_store: store, restore_epoch: 1_u64)
+      ctx3 = Colonnade::TaskContext.new(env, state_store: store, restore_epoch: 1_u64)
       auto_matches = [] of {Int64, String, String}
       shj3.execute(0, ctx3).each_batch do |b|
         ids = b["l_id"].as(Arrow::Int64Array)
@@ -155,11 +155,11 @@ describe "SymmetricHashJoinExec StateStore Checkpointing" do
   end
 
   it "persists watermarks to FileStateStore and evicts restored expired batches after watermark advances" do
-    tmp_dir = File.join(Dir.tempdir, "querious-shj-ckpt-#{Process.pid}-#{Random.rand(100_000)}")
+    tmp_dir = File.join(Dir.tempdir, "colonnade-shj-ckpt-#{Process.pid}-#{Random.rand(100_000)}")
     begin
       with_checked_pool do |pool|
-        store = Querious::FileStateStore.new(tmp_dir)
-        env = Querious::RuntimeEnv.new(memory_pool: pool, state_store: store)
+        store = Colonnade::FileStateStore.new(tmp_dir)
+        env = Colonnade::RuntimeEnv.new(memory_pool: pool, state_store: store)
 
         clicks_schema = Arrow::Schema.new([
           Arrow::Field.new("click_ts", Arrow::DataType.timestamp, nullable: false),
@@ -172,39 +172,39 @@ describe "SymmetricHashJoinExec StateStore Checkpointing" do
         ])
         join_schema = Arrow::Schema.new(clicks_schema.fields + imps_schema.fields)
         # imp_ts <= click_ts <= imp_ts + 10
-        interval = Querious::IntervalBound.new("click_ts", "imp_ts", 0_i64, 10_i64)
+        interval = Colonnade::IntervalBound.new("click_ts", "imp_ts", 0_i64, 10_i64)
 
         # Phase 1: buffer click(ts=55, ad=2) and imp(ts=10, ad=1), advance both watermarks to 40, checkpoint epoch 1
-        c_ch1 = Channel(Querious::StreamMessage).new(8)
-        i_ch1 = Channel(Querious::StreamMessage).new(8)
+        c_ch1 = Channel(Colonnade::StreamMessage).new(8)
+        i_ch1 = Channel(Colonnade::StreamMessage).new(8)
 
         c_ch1.send(Arrow::RecordBatch.new(clicks_schema, [
           Arrow::Int64Array.from_values([15_i64, 55_i64], pool: pool, data_type: Arrow::DataType.timestamp),
           Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
         ] of Arrow::ColumnArray))
-        c_ch1.send(Querious::Watermark.new(40_i64))
-        c_ch1.send(Querious::CheckpointBarrier.new(1_u64))
-        c_ch1.send(Querious::EndOfStream.new)
+        c_ch1.send(Colonnade::Watermark.new(40_i64))
+        c_ch1.send(Colonnade::CheckpointBarrier.new(1_u64))
+        c_ch1.send(Colonnade::EndOfStream.new)
 
         i_ch1.send(Arrow::RecordBatch.new(imps_schema, [
           Arrow::Int64Array.from_values([10_i64], pool: pool, data_type: Arrow::DataType.timestamp),
           Arrow::Int64Array.from_values([1_i64], pool: pool),
           Arrow::Utf8ViewArray.from_values(["camp-1"], pool: pool),
         ] of Arrow::ColumnArray))
-        i_ch1.send(Querious::Watermark.new(40_i64))
-        i_ch1.send(Querious::CheckpointBarrier.new(1_u64))
-        i_ch1.send(Querious::EndOfStream.new)
+        i_ch1.send(Colonnade::Watermark.new(40_i64))
+        i_ch1.send(Colonnade::CheckpointBarrier.new(1_u64))
+        i_ch1.send(Colonnade::EndOfStream.new)
 
-        shj1 = Querious::Physical::SymmetricHashJoinExec.new(
-          Querious::Physical::ChannelSourceExec.new(clicks_schema, c_ch1),
-          Querious::Physical::ChannelSourceExec.new(imps_schema, i_ch1),
+        shj1 = Colonnade::Physical::SymmetricHashJoinExec.new(
+          Colonnade::Physical::ChannelSourceExec.new(clicks_schema, c_ch1),
+          Colonnade::Physical::ChannelSourceExec.new(imps_schema, i_ch1),
           [1], [1], join_schema,
           interval: interval,
           state_store: store,
           operator_id: "ad_join"
         )
         p1_rows = 0
-        shj1.execute(0, Querious::TaskContext.new(env)).each_batch do |b|
+        shj1.execute(0, Colonnade::TaskContext.new(env)).each_batch do |b|
           p1_rows += b.row_count
           b.release
         end
@@ -217,30 +217,30 @@ describe "SymmetricHashJoinExec StateStore Checkpointing" do
         #   So late imp(ts=50, ad=2) arrives after eviction and must NOT match click(ts=55, ad=2).
         # Step B: Send fresh in-window click(ts=115, ad=9) + imp(ts=110, ad=9) => MUST match!
         # Step C: Also send stale Watermark(30) => must NOT regress emitted watermark below restored 40!
-        c_ch2 = Channel(Querious::StreamMessage).new(8)
-        i_ch2 = Channel(Querious::StreamMessage).new(8)
+        c_ch2 = Channel(Colonnade::StreamMessage).new(8)
+        i_ch2 = Channel(Colonnade::StreamMessage).new(8)
 
         # Synchronize so right sends Watermark(100) before sending late imp(ts=50, ad=2),
         # and left sends stale Watermark(30) + Watermark(100) + fresh click(115, ad=9).
-        i_ch2.send(Querious::Watermark.new(100_i64))
+        i_ch2.send(Colonnade::Watermark.new(100_i64))
         i_ch2.send(Arrow::RecordBatch.new(imps_schema, [
           Arrow::Int64Array.from_values([50_i64, 110_i64], pool: pool, data_type: Arrow::DataType.timestamp),
           Arrow::Int64Array.from_values([2_i64, 9_i64], pool: pool),
           Arrow::Utf8ViewArray.from_values(["camp-2-late", "camp-9"], pool: pool),
         ] of Arrow::ColumnArray))
-        i_ch2.send(Querious::EndOfStream.new)
+        i_ch2.send(Colonnade::EndOfStream.new)
 
-        c_ch2.send(Querious::Watermark.new(30_i64))
-        c_ch2.send(Querious::Watermark.new(100_i64))
+        c_ch2.send(Colonnade::Watermark.new(30_i64))
+        c_ch2.send(Colonnade::Watermark.new(100_i64))
         c_ch2.send(Arrow::RecordBatch.new(clicks_schema, [
           Arrow::Int64Array.from_values([115_i64], pool: pool, data_type: Arrow::DataType.timestamp),
           Arrow::Int64Array.from_values([9_i64], pool: pool),
         ] of Arrow::ColumnArray))
-        c_ch2.send(Querious::EndOfStream.new)
+        c_ch2.send(Colonnade::EndOfStream.new)
 
-        shj2 = Querious::Physical::SymmetricHashJoinExec.new(
-          Querious::Physical::ChannelSourceExec.new(clicks_schema, c_ch2),
-          Querious::Physical::ChannelSourceExec.new(imps_schema, i_ch2),
+        shj2 = Colonnade::Physical::SymmetricHashJoinExec.new(
+          Colonnade::Physical::ChannelSourceExec.new(clicks_schema, c_ch2),
+          Colonnade::Physical::ChannelSourceExec.new(imps_schema, i_ch2),
           [1], [1], join_schema,
           interval: interval,
           state_store: store,
@@ -250,14 +250,14 @@ describe "SymmetricHashJoinExec StateStore Checkpointing" do
 
         p2_matches = [] of {Int64, String}
         p2_wms = [] of Int64
-        shj2.execute(0, Querious::TaskContext.new(env)).each_message do |msg|
+        shj2.execute(0, Colonnade::TaskContext.new(env)).each_message do |msg|
           case msg
           when Arrow::RecordBatch
             aids = msg["ad_id"].as(Arrow::Int64Array)
             camps = msg["camp"].as(Arrow::Utf8ViewArray)
             msg.row_count.times { |i| p2_matches << {aids[i].not_nil!, camps[i].not_nil!} }
             msg.release
-          when Querious::Watermark
+          when Colonnade::Watermark
             p2_wms << msg.timestamp
           end
         end
@@ -274,46 +274,46 @@ describe "SymmetricHashJoinExec StateStore Checkpointing" do
 
   it "handles back-to-back barriers, EOS during alignment, and early cancellation with zero MemoryPool leaks" do
     with_checked_pool do |pool|
-      store = Querious::MemoryStateStore.new
-      env = Querious::RuntimeEnv.new(memory_pool: pool, state_store: store)
+      store = Colonnade::MemoryStateStore.new
+      env = Colonnade::RuntimeEnv.new(memory_pool: pool, state_store: store)
 
       # Case 1: Back-to-back barriers (epoch 1 and epoch 2) on left while right ends after epoch 1
-      l_ch = Channel(Querious::StreamMessage).new(10)
-      r_ch = Channel(Querious::StreamMessage).new(10)
+      l_ch = Channel(Colonnade::StreamMessage).new(10)
+      r_ch = Channel(Colonnade::StreamMessage).new(10)
 
       l_ch.send(Arrow::RecordBatch.new(left_schema, [
         Arrow::Int64Array.from_values([1_i64], pool: pool),
         Arrow::Utf8ViewArray.from_values(["A"], pool: pool),
       ] of Arrow::ColumnArray))
-      l_ch.send(Querious::CheckpointBarrier.new(1_u64))
+      l_ch.send(Colonnade::CheckpointBarrier.new(1_u64))
       l_ch.send(Arrow::RecordBatch.new(left_schema, [
         Arrow::Int64Array.from_values([2_i64], pool: pool),
         Arrow::Utf8ViewArray.from_values(["B"], pool: pool),
       ] of Arrow::ColumnArray))
-      l_ch.send(Querious::CheckpointBarrier.new(2_u64))
-      l_ch.send(Querious::EndOfStream.new)
+      l_ch.send(Colonnade::CheckpointBarrier.new(2_u64))
+      l_ch.send(Colonnade::EndOfStream.new)
 
       r_ch.send(Arrow::RecordBatch.new(right_schema, [
         Arrow::Int64Array.from_values([1_i64], pool: pool),
         Arrow::Utf8ViewArray.from_values(["X"], pool: pool),
       ] of Arrow::ColumnArray))
-      r_ch.send(Querious::CheckpointBarrier.new(1_u64))
-      r_ch.send(Querious::EndOfStream.new) # Ends without sending barrier 2 -> unblocks barrier 2 cleanly
+      r_ch.send(Colonnade::CheckpointBarrier.new(1_u64))
+      r_ch.send(Colonnade::EndOfStream.new) # Ends without sending barrier 2 -> unblocks barrier 2 cleanly
 
-      shj = Querious::Physical::SymmetricHashJoinExec.new(
-        Querious::Physical::ChannelSourceExec.new(left_schema, l_ch),
-        Querious::Physical::ChannelSourceExec.new(right_schema, r_ch),
+      shj = Colonnade::Physical::SymmetricHashJoinExec.new(
+        Colonnade::Physical::ChannelSourceExec.new(left_schema, l_ch),
+        Colonnade::Physical::ChannelSourceExec.new(right_schema, r_ch),
         [0], [0], out_schema,
         state_store: store,
         operator_id: "multi_ep"
       )
 
       barriers = [] of UInt64
-      shj.execute(0, Querious::TaskContext.new(env)).each_message do |msg|
+      shj.execute(0, Colonnade::TaskContext.new(env)).each_message do |msg|
         case msg
         when Arrow::RecordBatch
           msg.release
-        when Querious::CheckpointBarrier
+        when Colonnade::CheckpointBarrier
           barriers << msg.epoch
         end
       end
@@ -323,28 +323,28 @@ describe "SymmetricHashJoinExec StateStore Checkpointing" do
       store.get(2_u64, "multi_ep/checkpoint/2", 0).should_not be_nil
 
       # Case 2: Early close while buffered post-barrier batches exist -> zero leaks!
-      l_ch2 = Channel(Querious::StreamMessage).new(8)
-      r_ch2 = Channel(Querious::StreamMessage).new(8)
-      l_ch2.send(Querious::CheckpointBarrier.new(1_u64))
+      l_ch2 = Channel(Colonnade::StreamMessage).new(8)
+      r_ch2 = Channel(Colonnade::StreamMessage).new(8)
+      l_ch2.send(Colonnade::CheckpointBarrier.new(1_u64))
       l_ch2.send(Arrow::RecordBatch.new(left_schema, [
         Arrow::Int64Array.from_values([10_i64, 20_i64], pool: pool),
         Arrow::Utf8ViewArray.from_values(["buf1", "buf2"], pool: pool),
       ] of Arrow::ColumnArray))
-      l_ch2.send(Querious::EndOfStream.new)
+      l_ch2.send(Colonnade::EndOfStream.new)
       r_ch2.send(Arrow::RecordBatch.new(right_schema, [
         Arrow::Int64Array.from_values([10_i64], pool: pool),
         Arrow::Utf8ViewArray.from_values(["r10"], pool: pool),
       ] of Arrow::ColumnArray))
-      r_ch2.send(Querious::EndOfStream.new)
+      r_ch2.send(Colonnade::EndOfStream.new)
 
-      shj_early = Querious::Physical::SymmetricHashJoinExec.new(
-        Querious::Physical::ChannelSourceExec.new(left_schema, l_ch2),
-        Querious::Physical::ChannelSourceExec.new(right_schema, r_ch2),
+      shj_early = Colonnade::Physical::SymmetricHashJoinExec.new(
+        Colonnade::Physical::ChannelSourceExec.new(left_schema, l_ch2),
+        Colonnade::Physical::ChannelSourceExec.new(right_schema, r_ch2),
         [0], [0], out_schema,
         state_store: store,
         operator_id: "early_close"
       )
-      stream = shj_early.execute(0, Querious::TaskContext.new(env))
+      stream = shj_early.execute(0, Colonnade::TaskContext.new(env))
       stream.close
       # Wait deterministically for background pump fibers to drain & release on closed mux
       deadline = Time.instant + 1.second

@@ -1,8 +1,8 @@
 require "../spec_helper"
 
-describe Querious::Physical::RowPartitions do
+describe Colonnade::Physical::RowPartitions do
   it "lists the rows of every group in order" do
-    groups = Querious::Physical::RowPartitions.new(Slice[2, 0, 2, 3, 0, 2], 5)
+    groups = Colonnade::Physical::RowPartitions.new(Slice[2, 0, 2, 3, 0, 2], 5)
     groups.size.should eq(5)
     groups.map(&.to_a).should eq([[1, 4], [] of Int32, [0, 2, 5], [3], [] of Int32])
 
@@ -11,7 +11,7 @@ describe Querious::Physical::RowPartitions do
     groups.first.to_a.should eq([1, 4])
     copy.first.to_a.should eq([4, 1])
 
-    Querious::Physical::RowPartitions.single(3).map(&.to_a).should eq([[0, 1, 2]])
+    Colonnade::Physical::RowPartitions.single(3).map(&.to_a).should eq([[0, 1, 2]])
   end
 
   it "computes windows per partition, whichever thread has it" do
@@ -22,7 +22,7 @@ describe Querious::Physical::RowPartitions do
     end.to_set
     [1, 4].each do |partitions|
       with_checked_pool do |pool|
-        session = Querious::Session.new(Querious::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: partitions))
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: partitions))
         schema = Arrow::Schema.new(%w(g o id).map { |name| Arrow::Field.new(name, Arrow::DataType.int64, nullable: false) })
         batches = rows.each_slice(300).map do |slice|
           Arrow::RecordBatch.new(schema, Array.new(3) { |c| Arrow::Int64Array.from_values(slice.map { |row| [row[0], row[1], row[2]][c] }, pool: pool).as(Arrow::ColumnArray) })
@@ -48,7 +48,7 @@ describe Querious::Physical::RowPartitions do
 
   it "ranks NaN like ORDER BY sorts it" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       schema = Arrow::Schema.new([Arrow::Field.new("v", Arrow::DataType.float64, nullable: true), Arrow::Field.new("id", Arrow::DataType.int64, nullable: false)])
       values = [Float64::NAN, 1.0, nil, Float64::NAN, Float64::INFINITY]
       session.register_batches("t", schema, [Arrow::RecordBatch.new(schema, [Arrow::Float64Array.from_nullable(values, pool: pool), Arrow::Int64Array.from_values((0_i64...5_i64).to_a, pool: pool)] of Arrow::ColumnArray)])

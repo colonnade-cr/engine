@@ -1,10 +1,10 @@
 require "../spec_helper"
 
 private def repartition(batches : Array(Arrow::RecordBatch), schema : Arrow::Schema, keys : Array(String), partitions : Int32, pool : Arrow::MemoryPool) : Array(Array(Arrow::RecordBatch))
-  source = Querious::Physical::MemorySourceExec.new(schema, batches)
-  exprs = keys.map { |key| Querious::PhysicalExprCompiler.compile(Querious.col(key), schema).as(Querious::PhysicalExpr) }
-  plan = Querious::Physical::RepartitionExec.new(source, Querious::Partitioning::Hash.new(exprs, partitions))
-  context = Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: pool, default_channel_capacity: 64))
+  source = Colonnade::Physical::MemorySourceExec.new(schema, batches)
+  exprs = keys.map { |key| Colonnade::PhysicalExprCompiler.compile(Colonnade.col(key), schema).as(Colonnade::PhysicalExpr) }
+  plan = Colonnade::Physical::RepartitionExec.new(source, Colonnade::Partitioning::Hash.new(exprs, partitions))
+  context = Colonnade::TaskContext.new(Colonnade::RuntimeEnv.new(memory_pool: pool, default_channel_capacity: 64))
   streams = Array.new(partitions) { |p| plan.execute(p, context) }
   streams.map(&.collect_batches)
 end

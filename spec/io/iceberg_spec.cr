@@ -1,11 +1,11 @@
 require "http/server"
 require "../spec_helper"
 
-describe "Querious Apache Iceberg v2 IO & REST Catalog Adapter" do
+describe "Colonnade Apache Iceberg v2 IO & REST Catalog Adapter" do
   it "writes via Session#write_iceberg, queries via SQL, and supports time-travel & position deletes" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-      store = Querious::IOStore::MemoryObjectStore.new
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      store = Colonnade::IOStore::MemoryObjectStore.new
       session.register_object_store("mem", store)
 
       schema = Arrow::Schema.new([
@@ -76,16 +76,16 @@ describe "Querious Apache Iceberg v2 IO & REST Catalog Adapter" do
 
   it "prunes partitioned Iceberg files and handles schema evolution with null-fill in SQL" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-      store = Querious::IOStore::MemoryObjectStore.new
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      store = Colonnade::IOStore::MemoryObjectStore.new
       session.register_object_store("mem", store)
 
       v1_schema = Arrow::Schema.new([
         Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
         Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
       ])
-      spec = Querious::Iceberg::PartitionSpec.identity(v1_schema, ["region"])
-      tbl = Querious::Iceberg::IcebergTable.create(store, "wh/metrics", v1_schema, partition_spec: spec)
+      spec = Colonnade::Iceberg::PartitionSpec.identity(v1_schema, ["region"])
+      tbl = Colonnade::Iceberg::IcebergTable.create(store, "wh/metrics", v1_schema, partition_spec: spec)
 
       b_us = Arrow::RecordBatch.new(v1_schema, [
         Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
@@ -118,12 +118,12 @@ describe "Querious Apache Iceberg v2 IO & REST Catalog Adapter" do
       end
 
       # Verify partition + stats pruning on IcebergScanExec
-      filter = Querious::BinaryExpr.new(
-        Querious::ColumnExpr.new("region"),
-        Querious::BinaryOp::Eq,
-        Querious::LiteralExpr.new(Querious::ScalarValue.new(Arrow::DataType.utf8_view, "eu")),
+      filter = Colonnade::BinaryExpr.new(
+        Colonnade::ColumnExpr.new("region"),
+        Colonnade::BinaryOp::Eq,
+        Colonnade::LiteralExpr.new(Colonnade::ScalarValue.new(Arrow::DataType.utf8_view, "eu")),
       )
-      exec = tbl.scan(nil, [filter] of Querious::LogicalExpr, nil).as(Querious::Iceberg::IcebergScanExec)
+      exec = tbl.scan(nil, [filter] of Colonnade::LogicalExpr, nil).as(Colonnade::Iceberg::IcebergScanExec)
       exec.pruned_files.should eq(2)
       exec.active_files.size.should eq(1)
 
@@ -148,8 +148,8 @@ describe "Querious Apache Iceberg v2 IO & REST Catalog Adapter" do
 
   it "federates SQL queries through IcebergRestCatalog backed by IcebergRestServer" do
     with_checked_pool do |pool|
-      store = Querious::IOStore::MemoryObjectStore.new
-      rest_handler = Querious::Catalogs::IcebergRestServer.new(
+      store = Colonnade::IOStore::MemoryObjectStore.new
+      rest_handler = Colonnade::Catalogs::IcebergRestServer.new(
         store,
         warehouse_uri: "mem://wh",
         prefix: "prod",
@@ -162,10 +162,10 @@ describe "Querious Apache Iceberg v2 IO & REST Catalog Adapter" do
       Fiber.yield
 
       begin
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
         session.register_object_store("mem", store)
 
-        cat = Querious::Catalogs::IcebergRestCatalog.new(
+        cat = Colonnade::Catalogs::IcebergRestCatalog.new(
           "http://127.0.0.1:#{addr.port}",
           client_id: "svc",
           client_secret: "secret123",

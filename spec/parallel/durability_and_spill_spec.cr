@@ -1,10 +1,10 @@
 require "../spec_helper"
 require "file_utils"
 
-describe "Querious Durability (StateStore & BarrierAligner) and Disk Spilling" do
+describe "Colonnade Durability (StateStore & BarrierAligner) and Disk Spilling" do
   it "persists, commits, recovers, and prunes checkpoints in MemoryStateStore and FileStateStore" do
     # 1. MemoryStateStore
-    mem = Querious::MemoryStateStore.new
+    mem = Colonnade::MemoryStateStore.new
     mem.put(1_u64, "agg_1", 0, "state-v1".to_slice)
     mem.commit_epoch(1_u64)
     mem.put(2_u64, "agg_1", 0, "state-v2".to_slice)
@@ -16,9 +16,9 @@ describe "Querious Durability (StateStore & BarrierAligner) and Disk Spilling" d
     mem.get(1_u64, "agg_1", 0).should be_nil
 
     # 2. FileStateStore (atomic rename commits)
-    tmp_dir = File.join(Dir.tempdir, "querious-chk-spec-#{Process.pid}-#{Random.rand(100_000)}")
+    tmp_dir = File.join(Dir.tempdir, "colonnade-chk-spec-#{Process.pid}-#{Random.rand(100_000)}")
     begin
-      fs = Querious::FileStateStore.new(tmp_dir)
+      fs = Colonnade::FileStateStore.new(tmp_dir)
       fs.put(1_u64, "hash_agg", 0, "epoch1-bytes".to_slice)
       fs.latest_epoch.should be_nil # uncommitted yet
       fs.commit_epoch(1_u64)
@@ -47,29 +47,29 @@ describe "Querious Durability (StateStore & BarrierAligner) and Disk Spilling" d
         ] of Arrow::ColumnArray)
       end
 
-      aligner = Querious::BarrierAligner.new(2)
+      aligner = Colonnade::BarrierAligner.new(2)
       emitted = [] of String
 
-      record = ->(m : Querious::StreamMessage) do
+      record = ->(m : Colonnade::StreamMessage) do
         case m
         when Arrow::RecordBatch
           emitted << "batch(#{m["v"].as(Arrow::Int64Array)[0]})"
           m.release
-        when Querious::CheckpointBarrier
+        when Colonnade::CheckpointBarrier
           emitted << "barrier(#{m.epoch})"
         end
       end
 
       # Channel 0 sends pre-barrier batch(1), then barrier(1), then post-barrier batch(2) (MUST buffer!)
       aligner.process(0, make_b.call(1_i64)) { |m| record.call(m) }
-      aligner.process(0, Querious::CheckpointBarrier.new(1_u64)) { |m| record.call(m) }
+      aligner.process(0, Colonnade::CheckpointBarrier.new(1_u64)) { |m| record.call(m) }
       aligner.blocked?(0).should be_true
       aligner.process(0, make_b.call(2_i64)) { |m| record.call(m) }
       emitted.should eq(["batch(1)"]) # batch(2) buffered until channel 1 reaches barrier(1)!
 
       # Channel 1 sends pre-barrier batch(10), then barrier(1) -> barrier aligns, then batch(2) replays!
       aligner.process(1, make_b.call(10_i64)) { |m| record.call(m) }
-      aligner.process(1, Querious::CheckpointBarrier.new(1_u64)) { |m| record.call(m) }
+      aligner.process(1, Colonnade::CheckpointBarrier.new(1_u64)) { |m| record.call(m) }
 
       emitted.should eq(["batch(1)", "batch(10)", "barrier(1)", "batch(2)"])
       aligner.release
@@ -78,7 +78,7 @@ describe "Querious Durability (StateStore & BarrierAligner) and Disk Spilling" d
 
   it "spills and merges sorted runs via ExternalSortExec on Fiber::ExecutionContext::Isolated with zero leaks" do
     with_checked_pool do |pool|
-      disk = Querious::DiskManager.new
+      disk = Colonnade::DiskManager.new
       begin
         schema = Arrow::Schema.new([
           Arrow::Field.new("k", Arrow::DataType.int64, nullable: true),
@@ -101,17 +101,17 @@ describe "Querious Durability (StateStore & BarrierAligner) and Disk Spilling" d
           ] of Arrow::ColumnArray),
         ]
 
-        src = Querious::Physical::MemorySourceExec.new(schema, batches)
-        k_col = Querious::PhysicalColumn.new("k", 0, Arrow::DataType.int64, true)
-        ext_sort = Querious::Physical::ExternalSortExec.new(
+        src = Colonnade::Physical::MemorySourceExec.new(schema, batches)
+        k_col = Colonnade::PhysicalColumn.new("k", 0, Arrow::DataType.int64, true)
+        ext_sort = Colonnade::Physical::ExternalSortExec.new(
           src,
-          [Querious::Physical::PhysicalSortExpr.new(k_col, asc: false, nulls_first: true)],
+          [Colonnade::Physical::PhysicalSortExpr.new(k_col, asc: false, nulls_first: true)],
           disk_manager: disk,
           memory_budget_bytes: 64_i64,
           output_batch_size: 4
         )
 
-        ctx = Querious::TaskContext.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        ctx = Colonnade::TaskContext.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
         out_keys = [] of Int64?
         out_labels = [] of String?
 

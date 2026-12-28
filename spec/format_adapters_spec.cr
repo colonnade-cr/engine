@@ -1,9 +1,9 @@
 require "./spec_helper"
 
-describe "Querious Engine Arrow Format Adapters (Arrow IPC, Parquet, Avro, ORC)" do
+describe "Colonnade Engine Arrow Format Adapters (Arrow IPC, Parquet, Avro, ORC)" do
   it "roundtrips SQL via Session#write_arrow_ipc and register_arrow_ipc (File and Stream)" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       schema = Arrow::Schema.new([
         Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
         Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: true),
@@ -37,7 +37,7 @@ describe "Querious Engine Arrow Format Adapters (Arrow IPC, Parquet, Avro, ORC)"
 
   it "roundtrips SQL via Session#write_parquet and register_parquet with min/max & Bloom pruning" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       schema = Arrow::Schema.new([
         Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
         Arrow::Field.new("price", Arrow::DataType.float64, nullable: false),
@@ -98,7 +98,7 @@ describe "Querious Engine Arrow Format Adapters (Arrow IPC, Parquet, Avro, ORC)"
 
   it "roundtrips SQL via Session#write_avro and register_avro" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       schema = Arrow::Schema.new([
         Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
         Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
@@ -128,7 +128,7 @@ describe "Querious Engine Arrow Format Adapters (Arrow IPC, Parquet, Avro, ORC)"
 
   it "roundtrips SQL via Session#write_orc and register_orc with stripe pruning" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       schema = Arrow::Schema.new([
         Arrow::Field.new("id", Arrow::DataType.int64, nullable: true),
         Arrow::Field.new("dept", Arrow::DataType.utf8_view, nullable: true),
