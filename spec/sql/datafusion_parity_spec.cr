@@ -1,6 +1,6 @@
 require "../spec_helper"
 
-private def collect_i64(session : Colonnade::Session, sql : String, col : Int32 = 0) : Array(Int64?)
+private def collect_i64(session : QueryFlow::Session, sql : String, col : Int32 = 0) : Array(Int64?)
   out = [] of Int64?
   batches = session.collect(session.sql(sql))
   begin
@@ -19,7 +19,7 @@ private def collect_i64(session : Colonnade::Session, sql : String, col : Int32 
   out
 end
 
-private def collect_str(session : Colonnade::Session, sql : String, col : Int32 = 0) : Array(String?)
+private def collect_str(session : QueryFlow::Session, sql : String, col : Int32 = 0) : Array(String?)
   out = [] of String?
   batches = session.collect(session.sql(sql))
   begin
@@ -38,7 +38,7 @@ private def collect_str(session : Colonnade::Session, sql : String, col : Int32 
   out
 end
 
-private def exec_ddl(session : Colonnade::Session, sql : String) : Nil
+private def exec_ddl(session : QueryFlow::Session, sql : String) : Nil
   batches = session.collect(session.sql(sql))
   batches.each(&.release)
 end
@@ -46,8 +46,8 @@ end
 describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schema & DataFrame Parity" do
   it "executes DDL/DML/Utility statements (CREATE TABLE/VIEW/EXTERNAL, CTAS, INSERT, DROP, VALUES, COPY, SHOW, DESCRIBE, SET)" do
     with_checked_pool do |pool|
-      mem_store = Colonnade::IOStore::MemoryObjectStore.new
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      mem_store = QueryFlow::IOStore::MemoryObjectStore.new
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       session.register_object_store("mem", mem_store)
 
       # Standalone VALUES and FROM (VALUES ...)
@@ -104,7 +104,7 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
 
   it "executes WITH RECURSIVE CTEs (counting, cycle safety via UNION, max iterations limit, CTE column aliases)" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
 
       # Counting 1..6 with UNION ALL and CTE column alias list
       res = collect_i64(session, <<-SQL)
@@ -133,7 +133,7 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
 
         # Max iteration bound raises ExecutionError on unbounded UNION ALL
         exec_ddl(session, "SET max_recursive_cte_iterations = 5")
-        expect_raises(Colonnade::ExecutionError, /maximum iterations/) do
+        expect_raises(QueryFlow::ExecutionError, /maximum iterations/) do
           batches = session.collect(session.sql(<<-SQL))
             WITH RECURSIVE inf(n) AS (
               SELECT 1
@@ -152,7 +152,7 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
 
   it "executes GROUPING SETS, ROLLUP, CUBE, and GROUPING()" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       exec_ddl(session, "CREATE TABLE sales (region VARCHAR, cat VARCHAR, amt BIGINT)")
       collect_i64(session, "INSERT INTO sales VALUES ('E', 'A', 10), ('E', 'B', 20), ('W', 'A', 30)").should eq([3_i64])
       begin
@@ -202,7 +202,7 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
 
   it "executes USING, NATURAL JOIN, non-equi outer joins, correlated IN/NOT IN & scalar subqueries, scalar >1 row error, and ident normalization" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       exec_ddl(session, "CREATE TABLE a (id BIGINT, val BIGINT)")
       exec_ddl(session, "CREATE TABLE b (id BIGINT, score BIGINT)")
       collect_i64(session, "INSERT INTO a VALUES (1, 10), (2, 20), (3, 30)").should eq([3_i64])
@@ -242,7 +242,7 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
         collect_i64(session, "SELECT (SELECT SUM(b.score) FROM b WHERE b.id = a.id) AS s FROM a ORDER BY a.id").should eq([5_i64, 25_i64, nil])
 
         # Uncorrelated scalar subquery returning >1 row MUST raise ExecutionError
-        expect_raises(Colonnade::ExecutionError, /more than one row/) do
+        expect_raises(QueryFlow::ExecutionError, /more than one row/) do
           bs = session.collect(session.sql("SELECT (SELECT id FROM b)"))
           bs.each(&.release)
         end
@@ -266,7 +266,7 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
 
   it "applies all new Logical Optimizer Rules (SimplifyExpressions, CSE, EliminateCrossJoin, EliminateOuterJoin, EliminateDuplicatedExpr, UnwrapCastInComparison)" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       exec_ddl(session, "CREATE TABLE t1 (id INT, x BIGINT)")
       exec_ddl(session, "CREATE TABLE t2 (id INT, y BIGINT)")
       collect_i64(session, "INSERT INTO t1 VALUES (1, 10), (2, 20), (3, 30)").should eq([3_i64])
@@ -311,7 +311,7 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
 
   it "executes SortMergeJoinExec, SortPreservingMergeExec, BoundedWindowAggExec, and physical optimizer rules (AggregateStatistics, CoalesceBatches, EnforceSorting)" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       exec_ddl(session, "CREATE TABLE left_m (k BIGINT, lv BIGINT)")
       exec_ddl(session, "CREATE TABLE right_m (k BIGINT, rv BIGINT)")
       collect_i64(session, "INSERT INTO left_m VALUES (3, 30), (1, 10), (2, 20), (4, 40)").should eq([4_i64])
@@ -338,11 +338,11 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
           Arrow::Field.new("k_right", Arrow::DataType.int64, nullable: true),
           Arrow::Field.new("rv", Arrow::DataType.int64, nullable: true),
         ])
-        smj = Colonnade::Physical::SortMergeJoinExec.new(l_exec, r_exec, [0], [0], Colonnade::JoinType::Left, out_schema)
-        opt_smj = Colonnade::PhysicalOptimizer.default.optimize(smj, Colonnade::PhysicalOptimizerConfig.new)
+        smj = QueryFlow::Physical::SortMergeJoinExec.new(l_exec, r_exec, [0], [0], QueryFlow::JoinType::Left, out_schema)
+        opt_smj = QueryFlow::PhysicalOptimizer.default.optimize(smj, QueryFlow::PhysicalOptimizerConfig.new)
         opt_smj.explain.scan("SortExec").size.should eq(2)
 
-        ctx = Colonnade::TaskContext.new(session.runtime_env)
+        ctx = QueryFlow::TaskContext.new(session.runtime_env)
         smj_batches = opt_smj.execute(0, ctx).collect_batches
         begin
           pairs = [] of {Int64?, Int64?}
@@ -360,16 +360,16 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
         bw_schema = Arrow::Schema.new(l_exec.schema.fields + [
           Arrow::Field.new("rn", Arrow::DataType.int64, nullable: false),
         ])
-        wspec = Colonnade::Physical::PhysicalWindowSpec.new(
-          Colonnade::WindowFunc::RowNumber,
-          [] of Colonnade::PhysicalExpr,
-          [] of Colonnade::PhysicalExpr,
-          [Colonnade::Physical::PhysicalSortExpr.new(Colonnade::PhysicalColumn.new("k", 0, Arrow::DataType.int64, false))],
+        wspec = QueryFlow::Physical::PhysicalWindowSpec.new(
+          QueryFlow::WindowFunc::RowNumber,
+          [] of QueryFlow::PhysicalExpr,
+          [] of QueryFlow::PhysicalExpr,
+          [QueryFlow::Physical::PhysicalSortExpr.new(QueryFlow::PhysicalColumn.new("k", 0, Arrow::DataType.int64, false))],
           "rn",
           Arrow::DataType.int64,
         )
-        bw = Colonnade::Physical::BoundedWindowAggExec.new(l_exec, [wspec], bw_schema)
-        opt_bw = Colonnade::PhysicalOptimizer.default.optimize(bw, Colonnade::PhysicalOptimizerConfig.new)
+        bw = QueryFlow::Physical::BoundedWindowAggExec.new(l_exec, [wspec], bw_schema)
+        opt_bw = QueryFlow::PhysicalOptimizer.default.optimize(bw, QueryFlow::PhysicalOptimizerConfig.new)
         opt_bw.explain.includes?("SortExec").should be_true
         bw_batches = opt_bw.execute(0, ctx).collect_batches
         begin
@@ -388,9 +388,9 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
         p0 = Arrow::RecordBatch.new(s_schema, [Arrow::Int64Array.from_values([1_i64, 4_i64, 7_i64], pool: pool)] of Arrow::ColumnArray)
         p1 = Arrow::RecordBatch.new(s_schema, [Arrow::Int64Array.from_values([2_i64, 3_i64, 9_i64], pool: pool)] of Arrow::ColumnArray)
         begin
-          src = Colonnade::Physical::MemorySourceExec.new(s_schema, [p0, p1], partitions: 2)
-          se = [Colonnade::Physical::PhysicalSortExpr.new(Colonnade::PhysicalColumn.new("v", 0, Arrow::DataType.int64, false))]
-          spm = Colonnade::Physical::SortPreservingMergeExec.new(src, se)
+          src = QueryFlow::Physical::MemorySourceExec.new(s_schema, [p0, p1], partitions: 2)
+          se = [QueryFlow::Physical::PhysicalSortExpr.new(QueryFlow::PhysicalColumn.new("v", 0, Arrow::DataType.int64, false))]
+          spm = QueryFlow::Physical::SortPreservingMergeExec.new(src, se)
           merged = spm.execute(0, ctx).collect_batches
           begin
             vals = [] of Int64
@@ -415,8 +415,8 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
 
   it "snapshots and restores HashAggregateExec state on CheckpointBarrier via StateStore" do
     with_checked_pool do |pool|
-      store = Colonnade::MemoryStateStore.new
-      env = Colonnade::RuntimeEnv.new(memory_pool: pool, state_store: store)
+      store = QueryFlow::MemoryStateStore.new
+      env = QueryFlow::RuntimeEnv.new(memory_pool: pool, state_store: store)
       schema = Arrow::Schema.new([
         Arrow::Field.new("k", Arrow::DataType.utf8_view, nullable: false),
         Arrow::Field.new("v", Arrow::DataType.int64, nullable: false),
@@ -427,44 +427,44 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
       ])
 
       # Phase 1: stream 1 batch + CheckpointBarrier(epoch: 1) then terminate early
-      ch1 = Channel(Colonnade::StreamMessage).new(4)
+      ch1 = Channel(QueryFlow::StreamMessage).new(4)
       b1 = Arrow::RecordBatch.new(schema, [
         Arrow::Utf8ViewArray.from_nullable(["a", "b"], pool: pool),
         Arrow::Int64Array.from_values([10_i64, 20_i64], pool: pool),
       ] of Arrow::ColumnArray)
       ch1.send(b1)
-      ch1.send(Colonnade::CheckpointBarrier.new(1_u64))
-      ch1.send(Colonnade::EndOfStream.new)
+      ch1.send(QueryFlow::CheckpointBarrier.new(1_u64))
+      ch1.send(QueryFlow::EndOfStream.new)
 
-      src1 = Colonnade::Physical::ChannelSourceExec.new(schema, ch1)
-      grp = [Colonnade::PhysicalColumn.new("k", 0, Arrow::DataType.utf8_view, false).as(Colonnade::PhysicalExpr)]
-      spec = [Colonnade::Physical::PhysicalAggregateSpec.new(Colonnade::AggregateFunc::Sum, Colonnade::PhysicalColumn.new("v", 1, Arrow::DataType.int64, false), "s")]
-      agg1 = Colonnade::Physical::HashAggregateExec.new(src1, grp, spec, out_schema, emit_mode: Colonnade::EmitMode::Final, operator_id: "agg_ckpt")
+      src1 = QueryFlow::Physical::ChannelSourceExec.new(schema, ch1)
+      grp = [QueryFlow::PhysicalColumn.new("k", 0, Arrow::DataType.utf8_view, false).as(QueryFlow::PhysicalExpr)]
+      spec = [QueryFlow::Physical::PhysicalAggregateSpec.new(QueryFlow::AggregateFunc::Sum, QueryFlow::PhysicalColumn.new("v", 1, Arrow::DataType.int64, false), "s")]
+      agg1 = QueryFlow::Physical::HashAggregateExec.new(src1, grp, spec, out_schema, emit_mode: QueryFlow::EmitMode::Final, operator_id: "agg_ckpt")
 
-      ctx1 = Colonnade::TaskContext.new(env, state_store: store)
+      ctx1 = QueryFlow::TaskContext.new(env, state_store: store)
       s1 = agg1.execute(0, ctx1)
       begin
         loop do
           m = s1.next_message
           m.release if m.is_a?(Arrow::RecordBatch)
-          break if m.is_a?(Colonnade::EndOfStream)
+          break if m.is_a?(QueryFlow::EndOfStream)
         end
       ensure
         s1.close
       end
 
       # Phase 2: restore from epoch 1 and feed delta batch ("a" += 5)
-      ch2 = Channel(Colonnade::StreamMessage).new(4)
+      ch2 = Channel(QueryFlow::StreamMessage).new(4)
       b2 = Arrow::RecordBatch.new(schema, [
         Arrow::Utf8ViewArray.from_nullable(["a"], pool: pool),
         Arrow::Int64Array.from_values([5_i64], pool: pool),
       ] of Arrow::ColumnArray)
       ch2.send(b2)
-      ch2.send(Colonnade::EndOfStream.new)
+      ch2.send(QueryFlow::EndOfStream.new)
 
-      src2 = Colonnade::Physical::ChannelSourceExec.new(schema, ch2)
-      agg2 = Colonnade::Physical::HashAggregateExec.new(src2, grp, spec, out_schema, emit_mode: Colonnade::EmitMode::Final, operator_id: "agg_ckpt")
-      ctx2 = Colonnade::TaskContext.new(env, state_store: store, restore_epoch: 1_u64)
+      src2 = QueryFlow::Physical::ChannelSourceExec.new(schema, ch2)
+      agg2 = QueryFlow::Physical::HashAggregateExec.new(src2, grp, spec, out_schema, emit_mode: QueryFlow::EmitMode::Final, operator_id: "agg_ckpt")
+      ctx2 = QueryFlow::TaskContext.new(env, state_store: store, restore_epoch: 1_u64)
       res = agg2.execute(0, ctx2).collect_batches
       begin
         totals = {} of String => Int64?
@@ -483,11 +483,11 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
 
   it "dispatches custom UDAF, UDWF, and UDTF via SQL" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
 
       # Register UDAF: sum_plus_100
       session.register_udaf("sum_plus_100", Arrow::DataType.int64) do |_p|
-        Colonnade::SumGroupsAccumulator(Int64, Int64).new
+        QueryFlow::SumGroupsAccumulator(Int64, Int64).new
       end
 
       # Register UDWF: double_val(v) OVER (...)
@@ -504,7 +504,7 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
         sch = Arrow::Schema.new([Arrow::Field.new("n", Arrow::DataType.int64, nullable: false)])
         vals = (s..e).to_a
         batch = Arrow::RecordBatch.new(sch, [Arrow::Int64Array.from_values(vals, pool: p)] of Arrow::ColumnArray)
-        Colonnade::MemoryTable.new(sch, [batch])
+        QueryFlow::MemoryTable.new(sch, [batch])
       end
 
       # Note: UDTF MemoryTable holds batch; test UDAF + UDWF over VALUES first, then UDTF with explicit release
@@ -516,7 +516,7 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
         s = args[0].value.as(Int64)
         e = args[1].value.as(Int64)
         sch = Arrow::Schema.new([Arrow::Field.new("n", Arrow::DataType.int64, nullable: false)])
-        Colonnade::InlineRangeTable.new(sch, s, e)
+        QueryFlow::InlineRangeTable.new(sch, s, e)
       end
       collect_i64(session, "SELECT x FROM seq_tvf(1, 4) AS g(x) ORDER BY x").should eq([1_i64, 2_i64, 3_i64, 4_i64])
     end
@@ -524,8 +524,8 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
 
   it "exposes built-in information_schema.{tables,columns,schemata} when enabled" do
     with_checked_pool do |pool|
-      cfg = Colonnade::SessionConfig.new(information_schema: true)
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool), config: cfg)
+      cfg = QueryFlow::SessionConfig.new(information_schema: true)
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool), config: cfg)
       exec_ddl(session, "CREATE TABLE users (id BIGINT NOT NULL, email VARCHAR)")
       begin
         schs = collect_str(session, "SELECT schema_name FROM information_schema.schemata ORDER BY schema_name")
@@ -545,8 +545,8 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
 
   it "supports full DataFrame API (select_columns, with_column, with_column_renamed, drop_columns, sort, distinct, set ops, cross_join, window, cache, show, count, write_csv, write_ipc)" do
     with_checked_pool do |pool|
-      mem_store = Colonnade::IOStore::MemoryObjectStore.new
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      mem_store = QueryFlow::IOStore::MemoryObjectStore.new
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       session.register_object_store("mem", mem_store)
 
       exec_ddl(session, "CREATE TABLE df_t (id BIGINT, v BIGINT, extra VARCHAR)")
@@ -555,10 +555,10 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
         df = session.dataframe("df_t")
           .drop_columns(:extra)
           .distinct
-          .with_column(:doubled, Colonnade.col(:v) * Colonnade.lit(2_i64))
+          .with_column(:doubled, QueryFlow.col(:v) * QueryFlow.lit(2_i64))
           .with_column_renamed(:v, :val)
           .select_columns(:id, :val, :doubled)
-          .sort(Colonnade.col(:id))
+          .sort(QueryFlow.col(:id))
 
         df.count.should eq(3_i64)
         table_str = df.show
@@ -585,11 +585,11 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
 
         # cross_join & window
         d1.cross_join(d2).count.should eq(4_i64)
-        win_expr = Colonnade::WindowExpr.new(
-          Colonnade::WindowFunc::RowNumber,
-          [] of Colonnade::LogicalExpr,
-          [] of Colonnade::LogicalExpr,
-          [Colonnade::SortExpr.new(Colonnade.col(:id))],
+        win_expr = QueryFlow::WindowExpr.new(
+          QueryFlow::WindowFunc::RowNumber,
+          [] of QueryFlow::LogicalExpr,
+          [] of QueryFlow::LogicalExpr,
+          [QueryFlow::SortExpr.new(QueryFlow.col(:id))],
         ).alias("rn")
         wdf = session.dataframe("df_t").select_columns(:id).distinct.window(win_expr)
         wdf.count.should eq(3_i64)
@@ -601,7 +601,7 @@ describe "DataFusion SQL, Optimizer, Operators, Extensibility, information_schem
 end
 
 # Lightweight stateless TableProvider helper for UDTF testing with zero leaks
-module Colonnade
+module QueryFlow
   class InlineRangeTable
     include TableProvider
     getter schema : Arrow::Schema

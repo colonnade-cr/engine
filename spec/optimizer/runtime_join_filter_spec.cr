@@ -1,18 +1,18 @@
 require "../spec_helper"
 
-private alias Rules = Colonnade::PhysicalOptimizerRules
+private alias Rules = QueryFlow::PhysicalOptimizerRules
 
 # A session whose plans do not filter inside scans.
-private def plain_optimizer : Colonnade::PhysicalOptimizer
-  rules = Colonnade::PhysicalOptimizer.default.rules
-  Colonnade::PhysicalOptimizer.new(rules.reject { |rule| rule.is_a?(Rules::PushFilterIntoScan | Rules::PushRuntimeJoinFilters) })
+private def plain_optimizer : QueryFlow::PhysicalOptimizer
+  rules = QueryFlow::PhysicalOptimizer.default.rules
+  QueryFlow::PhysicalOptimizer.new(rules.reject { |rule| rule.is_a?(Rules::PushFilterIntoScan | Rules::PushRuntimeJoinFilters) })
 end
 
 private def int_table(session, pool, name : String, columns : Array(String), rows : Array(Array(Int64?))) : Nil
   schema = Arrow::Schema.new(columns.map { |c| Arrow::Field.new(c, Arrow::DataType.int64, nullable: true) })
   arrays = columns.map_with_index { |_, ci| Arrow::Int64Array.from_nullable(rows.map(&.[ci]), pool: pool).as(Arrow::ColumnArray) }
   session.register_batches("src_#{name}", schema, [Arrow::RecordBatch.new(schema, arrays)])
-  options = Colonnade::IOFormat::Parquet::WriterOptions.new(row_group_size: 60)
+  options = QueryFlow::IOFormat::Parquet::WriterOptions.new(row_group_size: 60)
   session.write_parquet(session.sql("SELECT * FROM src_#{name}"), "mem://#{name}.parquet", options)
   session.deregister_table("src_#{name}", release_memory: true)
   session.register_parquet(name, "mem://#{name}.parquet")
@@ -20,9 +20,9 @@ end
 
 private def with_sessions(partitions : Int32, seed : Int32, &)
   with_checked_pool do |pool|
-    config = Colonnade::SessionConfig.new(target_partitions: partitions)
-    sessions = {Colonnade::PhysicalOptimizer.default, plain_optimizer}.map do |optimizer|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool), config: config, physical_optimizer: optimizer)
+    config = QueryFlow::SessionConfig.new(target_partitions: partitions)
+    sessions = {QueryFlow::PhysicalOptimizer.default, plain_optimizer}.map do |optimizer|
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool), config: config, physical_optimizer: optimizer)
       rng = Random.new(seed)
       key = ->(limit : Int32) { (rng.rand(15) == 0 ? nil : rng.rand(limit).to_i64).as(Int64?) }
       int_table(session, pool, "fact", ["f_id", "f_dim", "f_mid", "f_v"], Array.new(500) { |i| [i.to_i64, key.call(200), key.call(80), rng.rand(100).to_i64] of Int64? })
@@ -100,10 +100,10 @@ describe Rules::PushRuntimeJoinFilters do
 
   it "passes on errors of the build side" do
     with_sessions(4, 1) do |filtering, _|
-      context = Colonnade::TaskContext.new(filtering.runtime_env, scan_bytes_limit: 10_i64)
+      context = QueryFlow::TaskContext.new(filtering.runtime_env, scan_bytes_limit: 10_i64)
       plan = filtering.create_physical_plan(filtering.sql("SELECT * FROM fact JOIN dim ON f_dim = d_id WHERE d_kind = 3").build)
       plan.explain.should contain("runtime_filters=[f_dim]")
-      expect_raises(Colonnade::ScanLimitError) { plan.execute(0, context).collect_batches }
+      expect_raises(QueryFlow::ScanLimitError) { plan.execute(0, context).collect_batches }
       10.times { Fiber.yield }
     end
   end

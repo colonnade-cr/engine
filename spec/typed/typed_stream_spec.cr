@@ -1,14 +1,14 @@
 require "../spec_helper"
 
-Colonnade.define_schema RegionSummaryRow,
+QueryFlow.define_schema RegionSummaryRow,
   region: String,
   revenue: Float64,
   orders: Int64
 
-describe "Colonnade.define_schema compile-time typed streams" do
+describe "QueryFlow.define_schema compile-time typed streams" do
   it "streams compile-time typed Row structs from SQL queries with zero leaked buffers" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       schema = Arrow::Schema.new([
         Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: true),
         Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
@@ -42,7 +42,7 @@ describe "Colonnade.define_schema compile-time typed streams" do
 
   it "validates schema types up front and closes the stream cleanly on mismatch" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       bad_schema = Arrow::Schema.new([
         Arrow::Field.new("region", Arrow::DataType.int64, nullable: false), # wrong type!
         Arrow::Field.new("revenue", Arrow::DataType.float64, nullable: false),
@@ -50,7 +50,7 @@ describe "Colonnade.define_schema compile-time typed streams" do
       ])
       tbl = session.register_batches("bad", bad_schema, [] of Arrow::RecordBatch)
 
-      expect_raises(Colonnade::TypeError, /expected column region/) do
+      expect_raises(QueryFlow::TypeError, /expected column region/) do
         session.stream_typed(RegionSummaryRow, session.sql("SELECT * FROM bad"))
       end
 

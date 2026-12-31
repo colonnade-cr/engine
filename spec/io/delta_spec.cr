@@ -1,10 +1,10 @@
 require "../spec_helper"
 
-describe "Colonnade Delta Lake IO Adapter" do
+describe "QueryFlow Delta Lake IO Adapter" do
   it "writes via Session#write_delta, queries via SQL, and time-travels across versions" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
-      store = Colonnade::IOStore::MemoryObjectStore.new
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
+      store = QueryFlow::IOStore::MemoryObjectStore.new
       session.register_object_store("mem", store)
 
       schema = Arrow::Schema.new([
@@ -98,8 +98,8 @@ describe "Colonnade Delta Lake IO Adapter" do
 
   it "prunes Delta files via JSON min/max stats and partition values during SQL pushdown" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
-      store = Colonnade::IOStore::MemoryObjectStore.new
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
+      store = QueryFlow::IOStore::MemoryObjectStore.new
       session.register_object_store("mem", store)
 
       schema = Arrow::Schema.new([
@@ -107,7 +107,7 @@ describe "Colonnade Delta Lake IO Adapter" do
         Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
       ])
 
-      log = Colonnade::IOFormat::Delta::DeltaLog.new(store, "events")
+      log = QueryFlow::IOFormat::Delta::DeltaLog.new(store, "events")
       [
         {1_i64..10_i64, "us"},
         {101_i64..110_i64, "eu"},
@@ -129,12 +129,12 @@ describe "Colonnade Delta Lake IO Adapter" do
       tbl = session.register_delta("events", "mem://events")
 
       # Verify file-level pruning directly on DeltaScanExec
-      filter = Colonnade::BinaryExpr.new(
-        Colonnade::ColumnExpr.new("id"),
-        Colonnade::BinaryOp::Gte,
-        Colonnade::LiteralExpr.new(Colonnade::ScalarValue.new(Arrow::DataType.int64, 200_i64)),
+      filter = QueryFlow::BinaryExpr.new(
+        QueryFlow::ColumnExpr.new("id"),
+        QueryFlow::BinaryOp::Gte,
+        QueryFlow::LiteralExpr.new(QueryFlow::ScalarValue.new(Arrow::DataType.int64, 200_i64)),
       )
-      exec = tbl.scan(nil, [filter] of Colonnade::LogicalExpr, nil).as(Colonnade::Delta::DeltaScanExec)
+      exec = tbl.scan(nil, [filter] of QueryFlow::LogicalExpr, nil).as(QueryFlow::Delta::DeltaScanExec)
       exec.pruned_files.should eq(2)
       exec.active_files.size.should eq(1)
 
@@ -152,8 +152,8 @@ describe "Colonnade Delta Lake IO Adapter" do
 
   it "supports schema evolution via overwrite and bounded incremental DeltaStreamTable" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
-      store = Colonnade::IOStore::MemoryObjectStore.new
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
+      store = QueryFlow::IOStore::MemoryObjectStore.new
       session.register_object_store("mem", store)
 
       s1 = Arrow::Schema.new([
@@ -164,7 +164,7 @@ describe "Colonnade Delta Lake IO Adapter" do
         Arrow::Field.new("tag", Arrow::DataType.utf8_view, nullable: true),
       ])
 
-      log = Colonnade::Delta::DeltaLog.new(store, "evo")
+      log = QueryFlow::Delta::DeltaLog.new(store, "evo")
       b1 = Arrow::RecordBatch.new(s1, [Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool)] of Arrow::ColumnArray)
       b2 = Arrow::RecordBatch.new(s2, [
         Arrow::Int64Array.from_values([3_i64, 4_i64], pool: pool),
@@ -190,7 +190,7 @@ describe "Colonnade Delta Lake IO Adapter" do
       end
 
       # Bounded DeltaStreamTable starting at v1 reads only v1's added file
-      stream_tbl = Colonnade::Delta::DeltaStreamTable.new(log, starting_version: 1_i64, bounded: true)
+      stream_tbl = QueryFlow::Delta::DeltaStreamTable.new(log, starting_version: 1_i64, bounded: true)
       session.register_table("evo_stream", stream_tbl)
       sout = session.collect(session.sql("SELECT COUNT(*) AS cnt FROM evo_stream"))
       begin

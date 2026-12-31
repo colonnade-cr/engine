@@ -12,12 +12,12 @@ describe "LIKE patterns with several literal segments" do
       cells = values.map(&.as(String?)) + [nil.as(String?)]
       col = Arrow::Utf8ViewArray.from_nullable(cells, pool: pool)
       batch = Arrow::RecordBatch.new(schema, [col.as(Arrow::ColumnArray)])
-      column = Colonnade::PhysicalColumn.new("s", 0, Arrow::DataType.utf8_view, true)
+      column = QueryFlow::PhysicalColumn.new("s", 0, Arrow::DataType.utf8_view, true)
 
       patterns.each do |pattern|
-        re = Colonnade::PhysicalLike.compile_like_regex(pattern, false)
+        re = QueryFlow::PhysicalLike.compile_like_regex(pattern, false)
         [false, true].each do |negated|
-          like = Colonnade::PhysicalLike.new(column, Colonnade::PhysicalLiteral.new(Colonnade::ScalarValue.from(pattern)), negated: negated)
+          like = QueryFlow::PhysicalLike.new(column, QueryFlow::PhysicalLiteral.new(QueryFlow::ScalarValue.from(pattern)), negated: negated)
           expected = values.map { |v| v.matches?(re) != negated }
 
           mask = like.evaluate(batch, pool).as(Arrow::BooleanArray)

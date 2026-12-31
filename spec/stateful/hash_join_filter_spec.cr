@@ -85,7 +85,7 @@ describe "HashJoinExec with a residual filter" do
       it "matches a nested loop for every join type on #{label} with #{partitions} partition(s)" do
         rng = Random.new(42)
         with_checked_pool do |pool|
-          session = Colonnade::Session.new(Colonnade::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: partitions))
+          session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: partitions))
           { {400, 150}, {300, 0}, {0, 100} }.each do |left_count, right_count|
             left = random_rows(rng, left_count, 40)
             right = random_rows(rng, right_count, 60)
@@ -118,7 +118,7 @@ describe "HashJoinExec with a residual filter" do
 
   it "plans outer joins with ON filters as hash joins" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       register(session, pool, "l", random_rows(Random.new(1), 10, 5))
       register(session, pool, "r", random_rows(Random.new(2), 10, 5))
       plan = session.create_physical_plan(session.optimize(session.sql("SELECT l.v FROM l LEFT JOIN r ON l.k = r.k AND l.v < r.v"))).explain

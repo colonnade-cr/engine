@@ -1,10 +1,10 @@
 require "./spec_helper"
 
-describe "Colonnade ObjectStore, Streaming CSV & Binary QIPC I/O" do
+describe "QueryFlow ObjectStore, Streaming CSV & Binary QIPC I/O" do
   it "infers CSV schema, executes SQL with projection pushdown, and roundtrips via MemoryObjectStore" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
-      mem_store = Colonnade::IOStore::MemoryObjectStore.new
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
+      mem_store = QueryFlow::IOStore::MemoryObjectStore.new
       session.register_object_store("s3", mem_store)
 
       csv_data = <<-CSV
@@ -40,7 +40,7 @@ describe "Colonnade ObjectStore, Streaming CSV & Binary QIPC I/O" do
 
   it "roundtrips lossless QIPC binary streams with Timestamp, Utf8View, nulls, and projection pushdown" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       schema = Arrow::Schema.new([
         Arrow::Field.new("ts", Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"), nullable: false),
         Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: true),

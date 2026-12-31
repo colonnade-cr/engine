@@ -2,7 +2,7 @@ require "../spec_helper"
 
 private def with_sales(partitions : Int32, values : Array({Int64?, String?, Int64?, Int128?}), &)
   with_checked_pool do |pool|
-    session = Colonnade::Session.new(Colonnade::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: partitions))
+    session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: partitions))
     schema = Arrow::Schema.new([
       Arrow::Field.new("g", Arrow::DataType.int64, nullable: true),
       Arrow::Field.new("s", Arrow::DataType.utf8_view, nullable: true),

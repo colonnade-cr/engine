@@ -1,6 +1,6 @@
 require "../spec_helper"
 
-private alias RuntimeFilter = Colonnade::Physical::RuntimeFilter
+private alias RuntimeFilter = QueryFlow::Physical::RuntimeFilter
 
 private def check_filter(array : Arrow::PrimitiveArray(T).class, keys : Array(T?), probes : Array(T?)) forall T
   with_checked_pool do |pool|
@@ -71,30 +71,30 @@ describe RuntimeFilter do
   end
 end
 
-describe Colonnade::Physical::RuntimeFilterSlot do
+describe QueryFlow::Physical::RuntimeFilterSlot do
   it "hands the first resolution to everyone waiting" do
-    slot = Colonnade::Physical::RuntimeFilterSlot.new
+    slot = QueryFlow::Physical::RuntimeFilterSlot.new
     results = Channel(RuntimeFilter?).new
-    3.times { spawn { results.send(slot.wait(Colonnade::CancellationToken.new)) } }
+    3.times { spawn { results.send(slot.wait(QueryFlow::CancellationToken.new)) } }
     filter = RuntimeFilter.none
     slot.resolve(filter)
     slot.resolve(nil)
     3.times { results.receive.should be(filter) }
-    slot.wait(Colonnade::CancellationToken.new).should be(filter)
+    slot.wait(QueryFlow::CancellationToken.new).should be(filter)
   end
 
   it "stops waiting on cancellation" do
-    token = Colonnade::CancellationToken.new
+    token = QueryFlow::CancellationToken.new
     results = Channel(RuntimeFilter?).new
-    spawn { results.send(Colonnade::Physical::RuntimeFilterSlot.new.wait(token)) }
+    spawn { results.send(QueryFlow::Physical::RuntimeFilterSlot.new.wait(token)) }
     token.cancel
     results.receive.should be_nil
   end
 
   it "is found through the contexts derived from the one that carries it" do
-    context = Colonnade::TaskContext.new
-    outer = Colonnade::Physical::RuntimeFilterSlot.new
-    inner = Colonnade::Physical::RuntimeFilterSlot.new
+    context = QueryFlow::TaskContext.new
+    outer = QueryFlow::Physical::RuntimeFilterSlot.new
+    inner = QueryFlow::Physical::RuntimeFilterSlot.new
     probe = context.with_runtime_filters({1_u64 => outer}).scoped.with_runtime_filters({2_u64 => inner})
     probe.runtime_filter(1_u64).should be(outer)
     probe.runtime_filter(2_u64).should be(inner)

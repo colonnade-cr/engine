@@ -1,10 +1,10 @@
 require "../spec_helper"
 
-describe "Colonnade DuckLake IO & Catalog Adapter" do
+describe "QueryFlow DuckLake IO & Catalog Adapter" do
   it "executes federated SQL over Session#register_ducklake with stats pruning and metadata tables" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
-      store = Colonnade::IOStore::MemoryObjectStore.new
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
+      store = QueryFlow::IOStore::MemoryObjectStore.new
       session.register_object_store("mem", store)
 
       cat = session.register_ducklake("lake", "mem://ducklake")
@@ -37,12 +37,12 @@ describe "Colonnade DuckLake IO & Catalog Adapter" do
 
       # Verify file-level min/max stats pruning via DuckLakeScanExec
       tbl = cat.table("sales", "orders")
-      filter = Colonnade::BinaryExpr.new(
-        Colonnade::ColumnExpr.new("id"),
-        Colonnade::BinaryOp::Gte,
-        Colonnade::LiteralExpr.new(Colonnade::ScalarValue.new(Arrow::DataType.int64, 50_i64)),
+      filter = QueryFlow::BinaryExpr.new(
+        QueryFlow::ColumnExpr.new("id"),
+        QueryFlow::BinaryOp::Gte,
+        QueryFlow::LiteralExpr.new(QueryFlow::ScalarValue.new(Arrow::DataType.int64, 50_i64)),
       )
-      exec = tbl.scan(nil, [filter] of Colonnade::LogicalExpr, nil).as(Colonnade::DuckLake::DuckLakeScanExec)
+      exec = tbl.scan(nil, [filter] of QueryFlow::LogicalExpr, nil).as(QueryFlow::DuckLake::DuckLakeScanExec)
       exec.pruned_files.should eq(1)
       exec.active_files.size.should eq(1)
 
@@ -82,10 +82,10 @@ describe "Colonnade DuckLake IO & Catalog Adapter" do
 
   it "supports ACID time-travel, column-ID schema evolution, and positional deletes in SQL" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
-      store = Colonnade::IOStore::MemoryObjectStore.new
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
+      store = QueryFlow::IOStore::MemoryObjectStore.new
 
-      cat = Colonnade::Catalogs::DuckLakeCatalog.open(store, data_prefix: "lake")
+      cat = QueryFlow::Catalogs::DuckLakeCatalog.open(store, data_prefix: "lake")
       cat.create_schema("analytics")
 
       s_v1 = Arrow::Schema.new([

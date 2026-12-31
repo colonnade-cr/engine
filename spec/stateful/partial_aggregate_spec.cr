@@ -13,7 +13,7 @@ describe "partial aggregation of mostly unique keys" do
       end.to_set
 
       with_checked_pool do |pool|
-        session = Colonnade::Session.new(Colonnade::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: 2))
+        session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: 2))
         schema = Arrow::Schema.new([
           Arrow::Field.new("k", Arrow::DataType.int64, nullable: true), Arrow::Field.new("s", Arrow::DataType.utf8_view, nullable: false),
           Arrow::Field.new("v", Arrow::DataType.int64, nullable: true), Arrow::Field.new("f", Arrow::DataType.float64, nullable: false),

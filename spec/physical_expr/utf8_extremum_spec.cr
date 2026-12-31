@@ -1,18 +1,18 @@
 require "../spec_helper"
 
-describe Colonnade::Utf8ExtremumGroupsAccumulator do
+describe QueryFlow::Utf8ExtremumGroupsAccumulator do
   it "matches values compared one at a time, across batches and nulls" do
     with_checked_pool do |pool|
       rng = Random.new(3)
       modes = {
-        Colonnade::ExtremumGroupsAccumulator::Mode::Min   => ->(a : String, b : String) { b < a },
-        Colonnade::ExtremumGroupsAccumulator::Mode::Max   => ->(a : String, b : String) { b > a },
-        Colonnade::ExtremumGroupsAccumulator::Mode::First => ->(_a : String, _b : String) { false },
-        Colonnade::ExtremumGroupsAccumulator::Mode::Last  => ->(_a : String, _b : String) { true },
+        QueryFlow::ExtremumGroupsAccumulator::Mode::Min   => ->(a : String, b : String) { b < a },
+        QueryFlow::ExtremumGroupsAccumulator::Mode::Max   => ->(a : String, b : String) { b > a },
+        QueryFlow::ExtremumGroupsAccumulator::Mode::First => ->(_a : String, _b : String) { false },
+        QueryFlow::ExtremumGroupsAccumulator::Mode::Last  => ->(_a : String, _b : String) { true },
       }
       modes.each do |mode, replaces|
         [true, false].each do |indexed|
-          acc = Colonnade::Utf8ExtremumGroupsAccumulator.new(mode, pool)
+          acc = QueryFlow::Utf8ExtremumGroupsAccumulator.new(mode, pool)
           expected = Array(String?).new(6, nil)
           4.times do |round|
             groups = 3 + round # The last group never gets a value.

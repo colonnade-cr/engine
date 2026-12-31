@@ -1,6 +1,6 @@
 require "../spec_helper"
 
-include Colonnade::DSL
+include QueryFlow::DSL
 
 private def make_events_batch(
   schema : Arrow::Schema,
@@ -17,7 +17,7 @@ private def make_events_batch(
   Arrow::RecordBatch.new(schema, [ts_col, reg_col, price_col, qty_col] of Arrow::ColumnArray)
 end
 
-describe "Colonnade Streaming Execution Engine" do
+describe "QueryFlow Streaming Execution Engine" do
   events_schema = Arrow::Schema.new([
     Arrow::Field.new("ts", Arrow::DataType.timestamp, nullable: false),
     Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
@@ -27,7 +27,7 @@ describe "Colonnade Streaming Execution Engine" do
 
   it "executes a bounded Session pipeline with optimization, coercion, and zero memory leaks" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
 
       b1 = make_events_batch(events_schema, pool, [100_i64, 200_i64, 300_i64], ["east", "west", "east"], [10.0, 50.0, 20.0], [2_i64, 1_i64, 3_i64])
       b2 = make_events_batch(events_schema, pool, [400_i64, 500_i64], ["east", "north"], [30.0, 40.0], [4_i64, 5_i64])
@@ -55,9 +55,9 @@ describe "Colonnade Streaming Execution Engine" do
   it "streams live batches, monotonic Watermarks, and CheckpointBarriers from an unbounded ChannelTable" do
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("streaming-spec", maximum: 2)
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
 
-      ch = Channel(Colonnade::StreamMessage).new(4)
+      ch = Channel(QueryFlow::StreamMessage).new(4)
       session.register_stream("live_events", events_schema, ch)
 
       # Producer fiber feeds 3 live batches + a CheckpointBarrier + EndOfStream
@@ -67,10 +67,10 @@ describe "Colonnade Streaming Execution Engine" do
         # Batch 2: max ts = 1500, lateness = 200 -> Watermark(1300); NO matching "east" rows,
         # yet Watermark(1300) MUST still advance because Filter stays above WatermarkAssign!
         ch.send(make_events_batch(events_schema, pool, [1500_i64], ["west"], [99.0], [1_i64]))
-        ch.send(Colonnade::CheckpointBarrier.new(1_u64))
+        ch.send(QueryFlow::CheckpointBarrier.new(1_u64))
         # Batch 3: out-of-order max ts = 1200 -> watermark does NOT regress; 1 matching "east" row
         ch.send(make_events_batch(events_schema, pool, [1200_i64], ["east"], [5.0], [4_i64]))
-        ch.send(Colonnade::EndOfStream.new)
+        ch.send(QueryFlow::EndOfStream.new)
       end
 
       query = session.table("live_events")
@@ -88,9 +88,9 @@ describe "Colonnade Streaming Execution Engine" do
         when Arrow::RecordBatch
           seen_revs.concat(msg["rev"].as(Arrow::Float64Array).to_a.compact)
           msg.release
-        when Colonnade::Watermark
+        when QueryFlow::Watermark
           seen_watermarks << msg.timestamp
-        when Colonnade::CheckpointBarrier
+        when QueryFlow::CheckpointBarrier
           seen_barriers << msg.epoch
         end
       end
@@ -104,9 +104,9 @@ describe "Colonnade Streaming Execution Engine" do
   it "cancels an unbounded producer cleanly on Limit without deadlocking or leaking buffers" do
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("cancel-spec", maximum: 2)
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
 
-      ch = Channel(Colonnade::StreamMessage).new(2)
+      ch = Channel(QueryFlow::StreamMessage).new(2)
       session.register_stream("infinite_events", events_schema, ch)
 
       producer_exited = Channel(Bool).new(1)
@@ -147,16 +147,16 @@ describe "Colonnade Streaming Execution Engine" do
       ys = Arrow::Int64Array.from_values([100_i64, 100_i64, 100_i64, 100_i64, 100_i64], pool: pool)
       batch = Arrow::RecordBatch.new(div_schema, [xs, ys] of Arrow::ColumnArray)
 
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       tbl = session.register_batches("nums", div_schema, [batch])
 
       # First filter creates a SelectionVector (60% selectivity -> stays lazy, not compacted);
       # second filter divides `y / x` and MUST NOT see the excluded `x == 0` rows!
-      src = Colonnade::Physical::MemorySourceExec.new(div_schema, [batch])
-      f1 = Colonnade::Physical::FilterExec.new(src, Colonnade::PhysicalExprCompiler.compile(col("x").neq(0_i64), div_schema))
-      f2 = Colonnade::Physical::FilterExec.new(f1, Colonnade::PhysicalExprCompiler.compile((col("y") / col("x")) >= 20_i64, div_schema))
+      src = QueryFlow::Physical::MemorySourceExec.new(div_schema, [batch])
+      f1 = QueryFlow::Physical::FilterExec.new(src, QueryFlow::PhysicalExprCompiler.compile(col("x").neq(0_i64), div_schema))
+      f2 = QueryFlow::Physical::FilterExec.new(f1, QueryFlow::PhysicalExprCompiler.compile((col("y") / col("x")) >= 20_i64, div_schema))
 
-      task_ctx = Colonnade::TaskContext.new(session.runtime_env)
+      task_ctx = QueryFlow::TaskContext.new(session.runtime_env)
       out_batches = f2.execute(0, task_ctx).collect_batches
       results = [] of Int64
       out_batches.each do |b|
@@ -175,31 +175,31 @@ describe "Colonnade Streaming Execution Engine" do
   it "coalesces small batches and flushes before Watermarks and on max_latency timeout" do
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("coalesce-spec", maximum: 2)
-      env = Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx)
+      env = QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx)
 
-      ch = Channel(Colonnade::StreamMessage).new(8)
-      src = Colonnade::Physical::ChannelSourceExec.new(events_schema, ch)
-      coalesce = Colonnade::Physical::CoalesceBatchesExec.new(src, target_batch_size: 100, max_latency: 15.milliseconds)
+      ch = Channel(QueryFlow::StreamMessage).new(8)
+      src = QueryFlow::Physical::ChannelSourceExec.new(events_schema, ch)
+      coalesce = QueryFlow::Physical::CoalesceBatchesExec.new(src, target_batch_size: 100, max_latency: 15.milliseconds)
 
       ctx.spawn do
         # Two tiny batches -> should coalesce into 1 batch of 3 rows and flush BEFORE Watermark(500)
         ch.send(make_events_batch(events_schema, pool, [100_i64, 200_i64], ["east", "east"], [1.0, 2.0], [1_i64, 1_i64]))
         ch.send(make_events_batch(events_schema, pool, [300_i64], ["east"], [3.0], [1_i64]))
-        ch.send(Colonnade::Watermark.new(500_i64))
+        ch.send(QueryFlow::Watermark.new(500_i64))
         # One tiny batch followed by idle pause -> flushed by max_latency timer!
         ch.send(make_events_batch(events_schema, pool, [600_i64], ["west"], [4.0], [1_i64]))
         sleep 40.milliseconds
-        ch.send(Colonnade::EndOfStream.new)
+        ch.send(QueryFlow::EndOfStream.new)
       end
 
       order = [] of String
-      stream = coalesce.execute(0, Colonnade::TaskContext.new(env))
+      stream = coalesce.execute(0, QueryFlow::TaskContext.new(env))
       stream.each_message do |msg|
         case msg
         when Arrow::RecordBatch
           order << "batch(#{msg.row_count})"
           msg.release
-        when Colonnade::Watermark
+        when QueryFlow::Watermark
           order << "wm(#{msg.timestamp})"
         end
       end
@@ -210,16 +210,16 @@ describe "Colonnade Streaming Execution Engine" do
 
   it "propagates producer exceptions cleanly through ChannelBatchStream without leaking" do
     with_checked_pool do |pool|
-      env = Colonnade::RuntimeEnv.new(memory_pool: pool)
-      task_ctx = Colonnade::TaskContext.new(env)
+      env = QueryFlow::RuntimeEnv.new(memory_pool: pool)
+      task_ctx = QueryFlow::TaskContext.new(env)
 
-      stream = Colonnade::ChannelBatchStream.spawn(events_schema, task_ctx) do |sender|
+      stream = QueryFlow::ChannelBatchStream.spawn(events_schema, task_ctx) do |sender|
         b = make_events_batch(events_schema, pool, [1_i64], ["east"], [1.0], [1_i64])
         sender.send(b)
-        raise Colonnade::Error.new("upstream boom")
+        raise QueryFlow::Error.new("upstream boom")
       end
 
-      expect_raises(Colonnade::Error, "upstream boom") do
+      expect_raises(QueryFlow::Error, "upstream boom") do
         stream.each_batch(&.release)
       end
     end
