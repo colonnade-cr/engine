@@ -1,26 +1,26 @@
 require "../spec_helper"
 
-include Colonnade::DSL
+include QueryFlow::DSL
 
 private class PushdownTestTable
-  include Colonnade::TableProvider
+  include QueryFlow::TableProvider
 
   getter schema : Arrow::Schema
-  @mode : Colonnade::FilterPushdown
+  @mode : QueryFlow::FilterPushdown
 
-  def initialize(@schema : Arrow::Schema, @mode : Colonnade::FilterPushdown)
+  def initialize(@schema : Arrow::Schema, @mode : QueryFlow::FilterPushdown)
   end
 
-  def supports_filter_pushdown(filters : Array(Colonnade::LogicalExpr)) : Array(Colonnade::FilterPushdown)
-    Array(Colonnade::FilterPushdown).new(filters.size, @mode)
+  def supports_filter_pushdown(filters : Array(QueryFlow::LogicalExpr)) : Array(QueryFlow::FilterPushdown)
+    Array(QueryFlow::FilterPushdown).new(filters.size, @mode)
   end
 
-  def scan(projection : Array(Int32)?, filters : Array(Colonnade::LogicalExpr), fetch : Int64?) : Colonnade::ExecutionPlan
-    Colonnade::Physical::EmptyExec.new(projection ? @schema.project(projection) : @schema)
+  def scan(projection : Array(Int32)?, filters : Array(QueryFlow::LogicalExpr), fetch : Int64?) : QueryFlow::ExecutionPlan
+    QueryFlow::Physical::EmptyExec.new(projection ? @schema.project(projection) : @schema)
   end
 end
 
-describe Colonnade::LogicalOptimizer do
+describe QueryFlow::LogicalOptimizer do
   schema = Arrow::Schema.new([
     Arrow::Field.new("ts", Arrow::DataType.timestamp, nullable: false),
     Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
@@ -30,31 +30,31 @@ describe Colonnade::LogicalOptimizer do
   ])
 
   it "folds constant expressions and eliminates always-true / always-false filters" do
-    tbl = PushdownTestTable.new(schema, Colonnade::FilterPushdown::Unsupported)
-    opt = Colonnade::LogicalOptimizer.default
+    tbl = PushdownTestTable.new(schema, QueryFlow::FilterPushdown::Unsupported)
+    opt = QueryFlow::LogicalOptimizer.default
 
     # Always-true filter disappears
-    p1 = Colonnade::LogicalPlanBuilder.scan("sales", tbl)
+    p1 = QueryFlow::LogicalPlanBuilder.scan("sales", tbl)
       .filter((lit(2_i64) + lit(3_i64)).eq(5_i64))
       .build
     opt1 = opt.optimize(p1)
-    opt1.should be_a(Colonnade::Plan::TableScan)
+    opt1.should be_a(QueryFlow::Plan::TableScan)
 
     # Always-false filter collapses entire plan to EmptyRelation
-    p2 = Colonnade::LogicalPlanBuilder.scan("sales", tbl)
+    p2 = QueryFlow::LogicalPlanBuilder.scan("sales", tbl)
       .filter((col("price") > 10.0).and(false))
       .project("region", "price")
       .build
     opt2 = opt.optimize(p2)
-    opt2.should be_a(Colonnade::Plan::EmptyRelation)
+    opt2.should be_a(QueryFlow::Plan::EmptyRelation)
     opt2.schema.column_names.should eq(["region", "price"])
   end
 
   it "pushes filters past Projection (remapping aliases) and prunes unused columns" do
-    tbl = PushdownTestTable.new(schema, Colonnade::FilterPushdown::Exact)
-    opt = Colonnade::LogicalOptimizer.default
+    tbl = PushdownTestTable.new(schema, QueryFlow::FilterPushdown::Exact)
+    opt = QueryFlow::LogicalOptimizer.default
 
-    plan = Colonnade::LogicalPlanBuilder.scan("sales", tbl)
+    plan = QueryFlow::LogicalPlanBuilder.scan("sales", tbl)
       .project(col("region").alias("r"), (col("price") * col("qty")).alias("rev"))
       .filter(col("r").eq("east").and(col("rev") > 100.0))
       .build
@@ -71,10 +71,10 @@ describe Colonnade::LogicalOptimizer do
   end
 
   it "keeps residual Filter when TableProvider reports Inexact pushdown" do
-    tbl = PushdownTestTable.new(schema, Colonnade::FilterPushdown::Inexact)
-    opt = Colonnade::LogicalOptimizer.default
+    tbl = PushdownTestTable.new(schema, QueryFlow::FilterPushdown::Inexact)
+    opt = QueryFlow::LogicalOptimizer.default
 
-    plan = Colonnade::LogicalPlanBuilder.scan("sales", tbl)
+    plan = QueryFlow::LogicalPlanBuilder.scan("sales", tbl)
       .filter(col("price") > 50.0)
       .project("price")
       .build
@@ -88,10 +88,10 @@ describe Colonnade::LogicalOptimizer do
   end
 
   it "never pushes Filter below WatermarkAssign and preserves the watermark column" do
-    tbl = PushdownTestTable.new(schema, Colonnade::FilterPushdown::Exact)
-    opt = Colonnade::LogicalOptimizer.default
+    tbl = PushdownTestTable.new(schema, QueryFlow::FilterPushdown::Exact)
+    opt = QueryFlow::LogicalOptimizer.default
 
-    plan = Colonnade::LogicalPlanBuilder.scan("events", tbl)
+    plan = QueryFlow::LogicalPlanBuilder.scan("events", tbl)
       .with_watermark("ts", 5.seconds)
       .filter(col("region").eq("west"))
       .project("price")
@@ -111,10 +111,10 @@ describe Colonnade::LogicalOptimizer do
   end
 
   it "composes nested Limits and pushes Limit past Projection into TableScan" do
-    tbl = PushdownTestTable.new(schema, Colonnade::FilterPushdown::Unsupported)
-    opt = Colonnade::LogicalOptimizer.default
+    tbl = PushdownTestTable.new(schema, QueryFlow::FilterPushdown::Unsupported)
+    opt = QueryFlow::LogicalOptimizer.default
 
-    plan = Colonnade::LogicalPlanBuilder.scan("sales", tbl)
+    plan = QueryFlow::LogicalPlanBuilder.scan("sales", tbl)
       .project("region", "price")
       .limit(fetch: 50, skip: 10)
       .limit(fetch: 20, skip: 5)

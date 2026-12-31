@@ -1,6 +1,6 @@
 require "../spec_helper"
 
-private def collect_col_i64(session : Colonnade::Session, sql : String, col : Int32 = 0) : Array(Int64?)
+private def collect_col_i64(session : QueryFlow::Session, sql : String, col : Int32 = 0) : Array(Int64?)
   out = [] of Int64?
   batches = session.collect(session.sql(sql))
   begin
@@ -14,7 +14,7 @@ private def collect_col_i64(session : Colonnade::Session, sql : String, col : In
   out
 end
 
-private def collect_col_f64(session : Colonnade::Session, sql : String, col : Int32 = 0) : Array(Float64?)
+private def collect_col_f64(session : QueryFlow::Session, sql : String, col : Int32 = 0) : Array(Float64?)
   out = [] of Float64?
   batches = session.collect(session.sql(sql))
   begin
@@ -28,7 +28,7 @@ private def collect_col_f64(session : Colonnade::Session, sql : String, col : In
   out
 end
 
-private def collect_col_bool(session : Colonnade::Session, sql : String, col : Int32 = 0) : Array(Bool?)
+private def collect_col_bool(session : QueryFlow::Session, sql : String, col : Int32 = 0) : Array(Bool?)
   out = [] of Bool?
   batches = session.collect(session.sql(sql))
   begin
@@ -42,7 +42,7 @@ private def collect_col_bool(session : Colonnade::Session, sql : String, col : I
   out
 end
 
-private def collect_col_str(session : Colonnade::Session, sql : String, col : Int32 = 0) : Array(String?)
+private def collect_col_str(session : QueryFlow::Session, sql : String, col : Int32 = 0) : Array(String?)
   out = [] of String?
   batches = session.collect(session.sql(sql))
   begin
@@ -59,7 +59,7 @@ end
 describe "DataFusion Core Correctness Fixes" do
   it "evaluates Boolean=Boolean, Utf8View, BinaryView, Decimal128, IS [NOT] DISTINCT FROM, %, ||, bitwise ops, IS [NOT] TRUE|FALSE, NULL operands, ARRAY[...], a[i], s.field" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
 
       struct_dt = Arrow::DataType.struct_type([
         {"x", Arrow::DataType.int64},
@@ -126,7 +126,7 @@ describe "DataFusion Core Correctness Fixes" do
 
   it "produces valid NULL arrays in outer joins over List, Struct, Map, Dictionary, Decimal128, BinaryView, Interval, Null" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
 
       l_schema = Arrow::Schema.new([
         Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
@@ -155,10 +155,10 @@ describe "DataFusion Core Correctness Fixes" do
       ])
 
       r_id = Arrow::Int64Array.from_values([1_i64], pool: pool)
-      r_lst = Colonnade::ScalarValue.null(list_dt).to_array(1, pool)
-      r_st = Colonnade::ScalarValue.null(struct_dt).to_array(1, pool)
-      r_mp = Colonnade::ScalarValue.null(map_dt).to_array(1, pool)
-      r_dc = Colonnade::ScalarValue.null(dict_dt).to_array(1, pool)
+      r_lst = QueryFlow::ScalarValue.null(list_dt).to_array(1, pool)
+      r_st = QueryFlow::ScalarValue.null(struct_dt).to_array(1, pool)
+      r_mp = QueryFlow::ScalarValue.null(map_dt).to_array(1, pool)
+      r_dc = QueryFlow::ScalarValue.null(dict_dt).to_array(1, pool)
       r_dec = Arrow::Decimal128Array.from_nullable([999_i128], precision: 10_u8, scale: 2_i8, pool: pool)
       r_bin = Arrow::BinaryViewArray.from_nullable([Bytes[42]], pool: pool)
       r_iv = Arrow::IntervalArray.from_month_day_nano([Arrow::IntervalMonthDayNano.new(1, 2, 3_i64)], pool: pool)
@@ -191,7 +191,7 @@ describe "DataFusion Core Correctness Fixes" do
 
   it "enforces SQL-standard WindowExec default peer-group frame, NULL-safe & exact Int64 RANGE offsets, and NTILE/PERCENT_RANK/CUME_DIST/NTH_VALUE" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       schema = Arrow::Schema.new([
         Arrow::Field.new("k", Arrow::DataType.int64, nullable: true),
         Arrow::Field.new("v", Arrow::DataType.int64, nullable: true),
@@ -245,7 +245,7 @@ describe "DataFusion Core Correctness Fixes" do
 
   it "rescales Timestamp units, casts Date32/Decimal128/Binary/Interval, and computes Timestamp/Date32 +/- INTERVAL" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
 
       # Date32 + 1 month / -1 week / Cast Date32 <-> Timestamp / Timestamp unit rescaling
       batches = session.collect(session.sql(<<-SQL))
@@ -279,14 +279,14 @@ describe "DataFusion Core Correctness Fixes" do
       in_arr = Arrow::Int64Array.from_values([1_700_000_000_i64], data_type: ts_s_dt, pool: pool)
       in_batch = Arrow::RecordBatch.new(in_schema, [in_arr] of Arrow::ColumnArray)
       begin
-        cast_ms = Colonnade::PhysicalCast.new(Colonnade::PhysicalColumn.new("t", 0, ts_s_dt, false), ts_ms_dt)
+        cast_ms = QueryFlow::PhysicalCast.new(QueryFlow::PhysicalColumn.new("t", 0, ts_s_dt, false), ts_ms_dt)
         ms_arr = cast_ms.evaluate(in_batch, pool).as(Arrow::Int64Array)
         begin
           ms_arr[0].should eq(1_700_000_000_000_i64)
           ms_schema = Arrow::Schema.new([Arrow::Field.new("t", ts_ms_dt)])
           ms_batch = Arrow::RecordBatch.new(ms_schema, [ms_arr.retain] of Arrow::ColumnArray)
           begin
-            cast_ns = Colonnade::PhysicalCast.new(Colonnade::PhysicalColumn.new("t", 0, ts_ms_dt, false), ts_ns_dt)
+            cast_ns = QueryFlow::PhysicalCast.new(QueryFlow::PhysicalColumn.new("t", 0, ts_ms_dt, false), ts_ns_dt)
             ns_arr = cast_ns.evaluate(ms_batch, pool).as(Arrow::Int64Array)
             begin
               ns_arr[0].should eq(1_700_000_000_000_000_000_i64)
@@ -307,7 +307,7 @@ describe "DataFusion Core Correctness Fixes" do
 
   it "fixes accumulators (MIN/MAX Bool/Date32/Decimal128, ARRAY_AGG preserving NULLs, SUM(UInt64) no wrap) and adds new aggregates + FILTER + ORDER BY + DISTINCT" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       dec_dt = Arrow::DataType.decimal128(10_u8, 2_i8)
       schema = Arrow::Schema.new([
         Arrow::Field.new("g", Arrow::DataType.int64, nullable: false),
@@ -400,7 +400,7 @@ describe "DataFusion Core Correctness Fixes" do
 
   it "broadcasts 0-arg non-volatile UDFs and invokes volatile 0-arg UDFs per row" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       const_calls = 0
       session.register_udf("const_42", Arrow::DataType.int64, nullable: false, volatile: false) do |_args, p|
         const_calls += 1
@@ -430,7 +430,7 @@ describe "DataFusion Core Correctness Fixes" do
 
   it "sorts spilled runs with binary min-heap ExternalSortExec including complex types (List, Struct, Decimal128, BinaryView)" do
     with_checked_pool do |pool|
-      dm = Colonnade::DiskManager.new
+      dm = QueryFlow::DiskManager.new
       begin
         dec_dt = Arrow::DataType.decimal128(10_u8, 2_i8)
         list_dt = Arrow::DataType.list(Arrow::DataType.int64)
@@ -465,8 +465,8 @@ describe "DataFusion Core Correctness Fixes" do
           Arrow::RecordBatch.new(schema, [k_arr, d_arr, b_arr, l_arr, s_arr] of Arrow::ColumnArray)
         end
 
-        env = Colonnade::RuntimeEnv.new(memory_pool: pool, disk_manager: dm, spill_memory_budget: 1_i64)
-        session = Colonnade::Session.new(env)
+        env = QueryFlow::RuntimeEnv.new(memory_pool: pool, disk_manager: dm, spill_memory_budget: 1_i64)
+        session = QueryFlow::Session.new(env)
         tbl = session.register_batches("ext_t", schema, batches)
         begin
           out_batches = session.collect(session.sql("SELECT k, dec, bin, lst, st FROM ext_t ORDER BY k"))

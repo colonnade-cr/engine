@@ -15,30 +15,30 @@ private class ScanCounter
 end
 
 private class CountingMultiPartitionTable
-  include Colonnade::TableProvider
+  include QueryFlow::TableProvider
 
   getter schema : Arrow::Schema
   getter batches : Array(Arrow::RecordBatch)
   getter scan_executions = ScanCounter.new
-  @stats : Colonnade::TableStatistics?
+  @stats : QueryFlow::TableStatistics?
 
   def initialize(@schema, @batches, @stats = nil)
   end
 
-  def statistics : Colonnade::TableStatistics?
+  def statistics : QueryFlow::TableStatistics?
     @stats
   end
 
   def scan(
     projection : Array(Int32)?,
-    filters : Array(Colonnade::LogicalExpr),
+    filters : Array(QueryFlow::LogicalExpr),
     fetch : Int64?,
-  ) : Colonnade::ExecutionPlan
+  ) : QueryFlow::ExecutionPlan
     CountingMultiPartExec.new(@schema, @batches, projection, fetch, @scan_executions, @stats)
   end
 end
 
-private class CountingMultiPartExec < Colonnade::ExecutionPlan
+private class CountingMultiPartExec < QueryFlow::ExecutionPlan
   getter schema : Arrow::Schema
 
   def initialize(
@@ -47,31 +47,31 @@ private class CountingMultiPartExec < Colonnade::ExecutionPlan
     @projection : Array(Int32)?,
     @fetch : Int64?,
     @counter : ScanCounter,
-    @stats : Colonnade::TableStatistics?,
+    @stats : QueryFlow::TableStatistics?,
   )
     @schema = @projection ? @full_schema.project(@projection.not_nil!) : @full_schema
   end
 
-  def boundedness : Colonnade::Boundedness
-    Colonnade::Boundedness::Bounded
+  def boundedness : QueryFlow::Boundedness
+    QueryFlow::Boundedness::Bounded
   end
 
-  def statistics : Colonnade::TableStatistics?
+  def statistics : QueryFlow::TableStatistics?
     @stats
   end
 
-  def output_partitioning : Colonnade::Partitioning
-    Colonnade::Partitioning::Unknown.new(Math.max(1, @batches.size))
+  def output_partitioning : QueryFlow::Partitioning
+    QueryFlow::Partitioning::Unknown.new(Math.max(1, @batches.size))
   end
 
-  def children : Array(Colonnade::ExecutionPlan)
-    [] of Colonnade::ExecutionPlan
+  def children : Array(QueryFlow::ExecutionPlan)
+    [] of QueryFlow::ExecutionPlan
   end
 
-  def execute(partition : Int32, context : Colonnade::TaskContext) : Colonnade::RecordBatchStream
+  def execute(partition : Int32, context : QueryFlow::TaskContext) : QueryFlow::RecordBatchStream
     @counter.inc if partition == 0
     slice = partition < @batches.size ? [@batches[partition]] : [] of Arrow::RecordBatch
-    Colonnade::Physical::MemorySourceExec.new(@full_schema, slice, @projection, @fetch).execute(0, context)
+    QueryFlow::Physical::MemorySourceExec.new(@full_schema, slice, @projection, @fetch).execute(0, context)
   end
 
   def describe(io : IO, indent : Int32 = 0) : Nil
@@ -81,7 +81,7 @@ end
 
 describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts, Thread Safety" do
   it "keeps MemoryCatalogProvider and MemorySchemaProvider thread-safe under concurrent register/lookup" do
-    cat = Colonnade::MemoryCatalogProvider.new
+    cat = QueryFlow::MemoryCatalogProvider.new
     schema_p = cat.schema?("public").not_nil!
     t_schema = Arrow::Schema.new([
       Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
@@ -92,7 +92,7 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
       spawn do
         25.times do |i|
           name = "tbl_#{w}_#{i}"
-          schema_p.register_table(name, Colonnade::MemoryTable.new(t_schema, [] of Arrow::RecordBatch))
+          schema_p.register_table(name, QueryFlow::MemoryTable.new(t_schema, [] of Arrow::RecordBatch))
           schema_p.table?(name).should_not be_nil
           schema_p.table_names.size.should be > 0
         end
@@ -105,32 +105,32 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
 
   it "uses TableStatistics & ColumnStatistics in OptimizeJoinBuildSide and FilterExec selectivity" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       schema = Arrow::Schema.new([
         Arrow::Field.new("k", Arrow::DataType.int64, nullable: false),
         Arrow::Field.new("v", Arrow::DataType.utf8_view, nullable: false),
       ])
 
       # Both tables have 1 batch of 2 rows in memory, but custom stats report left=10 rows (100B) and right=1_000_000 rows (10MB)
-      small_stats = Colonnade::TableStatistics.new(
+      small_stats = QueryFlow::TableStatistics.new(
         row_count: 10_i64,
         total_byte_size: 100_i64,
         column_statistics: {
-          "k" => Colonnade::ColumnStatistics.new(
-            min_value: Colonnade::ScalarValue.from(1_i64),
-            max_value: Colonnade::ScalarValue.from(10_i64),
+          "k" => QueryFlow::ColumnStatistics.new(
+            min_value: QueryFlow::ScalarValue.from(1_i64),
+            max_value: QueryFlow::ScalarValue.from(10_i64),
             null_count: 0_i64,
             distinct_count: 10_i64,
           ),
         }
       )
-      large_stats = Colonnade::TableStatistics.new(
+      large_stats = QueryFlow::TableStatistics.new(
         row_count: 1_000_000_i64,
         total_byte_size: 10_000_000_i64,
         column_statistics: {
-          "k" => Colonnade::ColumnStatistics.new(
-            min_value: Colonnade::ScalarValue.from(1_i64),
-            max_value: Colonnade::ScalarValue.from(1_000_000_i64),
+          "k" => QueryFlow::ColumnStatistics.new(
+            min_value: QueryFlow::ScalarValue.from(1_i64),
+            max_value: QueryFlow::ScalarValue.from(1_000_000_i64),
             null_count: 0_i64,
             distinct_count: 100_000_i64,
           ),
@@ -166,7 +166,7 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
 
   it "pushes filters through Join, Aggregate, and Window in FilterPushdown" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       schema = Arrow::Schema.new([
         Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
         Arrow::Field.new("grp", Arrow::DataType.utf8_view, nullable: false),
@@ -226,8 +226,8 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
 
   it "materializes multi-referenced CTEs once via SharedCteExec and supports multi-partition leaf scans in CombinePartialFinalAggregate" do
     with_checked_pool do |pool|
-      env = Colonnade::RuntimeEnv.new(memory_pool: pool, target_partitions: 2)
-      session = Colonnade::Session.new(env)
+      env = QueryFlow::RuntimeEnv.new(memory_pool: pool, target_partitions: 2)
+      session = QueryFlow::Session.new(env)
       schema = Arrow::Schema.new([
         Arrow::Field.new("k", Arrow::DataType.int64, nullable: false),
         Arrow::Field.new("v", Arrow::DataType.int64, nullable: false),
@@ -273,7 +273,7 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
         end
 
         # 3. RuntimeEnv.default_parallel constructs cleanly
-        par_env = Colonnade::RuntimeEnv.default_parallel(memory_pool: pool)
+        par_env = QueryFlow::RuntimeEnv.default_parallel(memory_pool: pool)
         par_env.target_partitions.should be >= 1
       ensure
         b1.release
@@ -284,7 +284,7 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
 
   it "streams ExternalSortExec, HashAggregateExec, and HashJoinExec spills to disk and supports nested spill codec" do
     with_checked_pool do |pool|
-      disk = Colonnade::DiskManager.new
+      disk = QueryFlow::DiskManager.new
       begin
         # 1. ColumnarSpillCodec round-trip for Int8/16/UInt8/16/32/64 + ListArray + StructArray + accurate string byte estimation
         nested_schema = Arrow::Schema.new([
@@ -301,7 +301,7 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
         ] of Arrow::ColumnArray)
         begin
           # estimate_batch_bytes accounts for the 1500+ string outline bytes!
-          Colonnade::ColumnarSpillCodec.estimate_batch_bytes(nb).should be >= 1500_i64
+          QueryFlow::ColumnarSpillCodec.estimate_batch_bytes(nb).should be >= 1500_i64
           sf = disk.spill_batches([nb], pool)
           reader = disk.open_spill_reader(sf, nested_schema, pool)
           begin
@@ -325,9 +325,9 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
         end
 
         # 2. Wired ExternalSortExec + HashAggregateExec spill + HashJoinExec Grace Hash Join spill via RuntimeEnv + SessionConfig
-        env = Colonnade::RuntimeEnv.new(memory_pool: pool, disk_manager: disk, spill_memory_budget: 256_i64)
-        cfg = Colonnade::SessionConfig.new(spill_memory_budget: 256_i64, batch_size: 4)
-        session = Colonnade::Session.new(env, config: cfg)
+        env = QueryFlow::RuntimeEnv.new(memory_pool: pool, disk_manager: disk, spill_memory_budget: 256_i64)
+        cfg = QueryFlow::SessionConfig.new(spill_memory_budget: 256_i64, batch_size: 4)
+        session = QueryFlow::Session.new(env, config: cfg)
 
         s_schema = Arrow::Schema.new([
           Arrow::Field.new("k", Arrow::DataType.int32, nullable: false),
@@ -412,11 +412,11 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
       ] of Arrow::ColumnArray)
 
       # 1. max_groups raises CardinalityLimitError
-      cfg_card = Colonnade::SessionConfig.new(max_groups: 5_i64)
-      s_card = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool), config: cfg_card)
+      cfg_card = QueryFlow::SessionConfig.new(max_groups: 5_i64)
+      s_card = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool), config: cfg_card)
       t1 = s_card.register_batches("data", schema, [batch.retain])
       begin
-        expect_raises(Colonnade::CardinalityLimitError) do
+        expect_raises(QueryFlow::CardinalityLimitError) do
           s_card.collect(s_card.sql("SELECT k, SUM(v) FROM data GROUP BY k"))
         end
       ensure
@@ -424,18 +424,18 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
       end
 
       # 2. Cooperative cancellation aborts blocking operators immediately
-      s_cancel = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      s_cancel = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       t2 = s_cancel.register_batches("data", schema, [batch.retain])
       begin
-        tok = Colonnade::CancellationToken.new
+        tok = QueryFlow::CancellationToken.new
         tok.cancel("user aborted")
-        expect_raises(Colonnade::QueryCancelledError, /user aborted/) do
+        expect_raises(QueryFlow::QueryCancelledError, /user aborted/) do
           s_cancel.execute_stream(s_cancel.sql("SELECT k, SUM(v) FROM data GROUP BY k"), tok).collect_batches
         end
-        expect_raises(Colonnade::QueryCancelledError) do
+        expect_raises(QueryFlow::QueryCancelledError) do
           s_cancel.execute_stream(s_cancel.sql("SELECT k, v FROM data ORDER BY v DESC"), tok).collect_batches
         end
-        expect_raises(Colonnade::QueryCancelledError) do
+        expect_raises(QueryFlow::QueryCancelledError) do
           s_cancel.execute_stream(s_cancel.sql("SELECT k, ROW_NUMBER() OVER (ORDER BY v) FROM data"), tok).collect_batches
         end
       ensure
@@ -443,11 +443,11 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
       end
 
       # 3. Expired query_timeout raises QueryTimeoutError
-      cfg_to = Colonnade::SessionConfig.new(query_timeout: -1.millisecond)
-      s_to = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool), config: cfg_to)
+      cfg_to = QueryFlow::SessionConfig.new(query_timeout: -1.millisecond)
+      s_to = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool), config: cfg_to)
       t3 = s_to.register_batches("data", schema, [batch.retain])
       begin
-        expect_raises(Colonnade::QueryTimeoutError) do
+        expect_raises(QueryFlow::QueryTimeoutError) do
           s_to.collect(s_to.sql("SELECT k, SUM(v) FROM data GROUP BY k"))
         end
       ensure
@@ -461,13 +461,13 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
   it "enforces per-query scan_bytes_limit (ScanLimitError), memory_limit_bytes, multi-worker DiskManager, RuntimeEnv#spawn_work, and Session thread safety" do
     with_checked_pool do |pool|
       # 1. Multi-worker DiskManager concurrent spill/read/delete with zero leaks
-      disk = Colonnade::DiskManager.new(io_workers: 4)
+      disk = QueryFlow::DiskManager.new(io_workers: 4)
       disk.io_workers.should eq(4)
       begin
         s_schema = Arrow::Schema.new([
           Arrow::Field.new("v", Arrow::DataType.int64, nullable: false),
         ])
-        env_par = Colonnade::RuntimeEnv.default_parallel(memory_pool: pool)
+        env_par = QueryFlow::RuntimeEnv.default_parallel(memory_pool: pool)
         done = Channel(Nil).new(8)
         8.times do |w|
           env_par.spawn_work do
@@ -511,21 +511,21 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
 
       begin
         # TaskContext atomic counter
-        ctx = Colonnade::TaskContext.new(Colonnade::RuntimeEnv.new(memory_pool: pool), scan_bytes_limit: 500_i64)
+        ctx = QueryFlow::TaskContext.new(QueryFlow::RuntimeEnv.new(memory_pool: pool), scan_bytes_limit: 500_i64)
         ctx.record_scan_bytes!(200_i64).should eq(200_i64)
         ctx.scanned_bytes.should eq(200_i64)
-        err = expect_raises(Colonnade::ScanLimitError) { ctx.record_scan_bytes!(400_i64) }
+        err = expect_raises(QueryFlow::ScanLimitError) { ctx.record_scan_bytes!(400_i64) }
         err.scanned_bytes.should eq(600_i64)
         err.limit_bytes.should eq(500_i64)
 
         # Session with tight scan_bytes_limit aborts MemorySourceExec cleanly
-        s_scan = Colonnade::Session.new(
-          Colonnade::RuntimeEnv.new(memory_pool: pool),
-          config: Colonnade::SessionConfig.new(scan_bytes_limit: 512_i64)
+        s_scan = QueryFlow::Session.new(
+          QueryFlow::RuntimeEnv.new(memory_pool: pool),
+          config: QueryFlow::SessionConfig.new(scan_bytes_limit: 512_i64)
         )
         t_scan = s_scan.register_batches("big", schema, batches.map(&.retain))
         begin
-          expect_raises(Colonnade::ScanLimitError) do
+          expect_raises(QueryFlow::ScanLimitError) do
             s_scan.collect(s_scan.sql("SELECT k, payload FROM big"))
           end
         ensure
@@ -533,26 +533,26 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
         end
 
         # ChannelSourceExec enforces scan_bytes_limit cleanly
-        ch = Channel(Colonnade::StreamMessage).new(4)
+        ch = Channel(QueryFlow::StreamMessage).new(4)
         ch.send(batches[0].retain)
-        ch.send(Colonnade::EndOfStream.new)
-        s_ch = Colonnade::Session.new(
-          Colonnade::RuntimeEnv.new(memory_pool: pool),
-          config: Colonnade::SessionConfig.new(scan_bytes_limit: 128_i64)
+        ch.send(QueryFlow::EndOfStream.new)
+        s_ch = QueryFlow::Session.new(
+          QueryFlow::RuntimeEnv.new(memory_pool: pool),
+          config: QueryFlow::SessionConfig.new(scan_bytes_limit: 128_i64)
         )
         s_ch.register_stream("live_big", schema, ch)
-        expect_raises(Colonnade::ScanLimitError) do
+        expect_raises(QueryFlow::ScanLimitError) do
           s_ch.collect(s_ch.table("live_big"))
         end
 
         # 3. Per-query memory_limit_bytes enforces MemoryLimitError cleanly
-        s_mem = Colonnade::Session.new(
-          Colonnade::RuntimeEnv.new(memory_pool: pool),
-          config: Colonnade::SessionConfig.new(memory_limit_bytes: 128_i64)
+        s_mem = QueryFlow::Session.new(
+          QueryFlow::RuntimeEnv.new(memory_pool: pool),
+          config: QueryFlow::SessionConfig.new(memory_limit_bytes: 128_i64)
         )
         t_mem = s_mem.register_batches("big_mem", schema, batches.map(&.retain))
         begin
-          expect_raises(Colonnade::MemoryLimitError) do
+          expect_raises(QueryFlow::MemoryLimitError) do
             s_mem.collect(s_mem.sql("SELECT k, COUNT(*) FROM big_mem GROUP BY k"))
           end
         ensure
@@ -560,12 +560,12 @@ describe "Production Readiness: CBO, FilterPushdown, SharedCTE, Spill, Timeouts,
         end
 
         # 4. Concurrent Session#dialect= and Session#config= thread safety
-        s_conc = Colonnade::Session.new(Colonnade::RuntimeEnv.default_parallel(memory_pool: pool))
+        s_conc = QueryFlow::Session.new(QueryFlow::RuntimeEnv.default_parallel(memory_pool: pool))
         conc_done = Channel(Nil).new(4)
         4.times do |i|
           s_conc.runtime_env.spawn_work do
             20.times do |j|
-              s_conc.config = Colonnade::SessionConfig.new(batch_size: 1024 + i * 100 + j)
+              s_conc.config = QueryFlow::SessionConfig.new(batch_size: 1024 + i * 100 + j)
               s_conc.dialect = SqlParser::StreamingDialect.new
               s_conc.config.batch_size.should be >= 1024
               s_conc.dialect.should_not be_nil

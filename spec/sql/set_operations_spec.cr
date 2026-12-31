@@ -5,7 +5,7 @@ require "../spec_helper"
 private def rows_of(sql : String, left, right, partitions : Int32, right_type = Arrow::DataType.int64) : Array(String)
   rows = [] of String
   with_checked_pool do |pool|
-    session = Colonnade::Session.new(Colonnade::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: partitions))
+    session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: partitions))
     {% for name in %w(l r) %}
       type = {{name}} == "r" ? right_type : Arrow::DataType.int64
       schema = Arrow::Schema.new([
@@ -104,13 +104,13 @@ describe "set operations" do
   it "runs in parallel on hash partitions of both inputs" do
     schema = Arrow::Schema.new([Arrow::Field.new("k", Arrow::DataType.int64)])
     narrow = Arrow::Schema.new([Arrow::Field.new("k", Arrow::DataType.int32)])
-    scan = Colonnade::Physical::MemorySourceExec.new(schema, [] of Arrow::RecordBatch)
+    scan = QueryFlow::Physical::MemorySourceExec.new(schema, [] of Arrow::RecordBatch)
     kind = ::SqlParser::SetOpKind::Except
-    except = Colonnade::Physical::SetOpExec.create(scan, scan, kind, schema)
-    except.required_input_distribution.all?(Colonnade::Distribution::HashPartitioned).should be_true
-    other = Colonnade::Physical::MemorySourceExec.new(narrow, [] of Arrow::RecordBatch)
-    except = Colonnade::Physical::SetOpExec.create(scan, other, kind, schema)
-    except.required_input_distribution.all?(Colonnade::Distribution::SinglePartition).should be_true
+    except = QueryFlow::Physical::SetOpExec.create(scan, scan, kind, schema)
+    except.required_input_distribution.all?(QueryFlow::Distribution::HashPartitioned).should be_true
+    other = QueryFlow::Physical::MemorySourceExec.new(narrow, [] of Arrow::RecordBatch)
+    except = QueryFlow::Physical::SetOpExec.create(scan, other, kind, schema)
+    except.required_input_distribution.all?(QueryFlow::Distribution::SinglePartition).should be_true
   end
 end
 

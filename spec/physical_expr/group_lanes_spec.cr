@@ -20,8 +20,8 @@ private def check(array_type : Arrow::PrimitiveArray(T).class, func_type : Arrow
       end
     end
 
-    results = [Colonnade::AggregateFunc::Sum, Colonnade::AggregateFunc::Avg, Colonnade::AggregateFunc::Count, Colonnade::AggregateFunc::CountAll].map do |func|
-      acc = Colonnade::AccumulatorFactory.create(func, func_type, pool)
+    results = [QueryFlow::AggregateFunc::Sum, QueryFlow::AggregateFunc::Avg, QueryFlow::AggregateFunc::Count, QueryFlow::AggregateFunc::CountAll].map do |func|
+      acc = QueryFlow::AccumulatorFactory.create(func, func_type, pool)
       2.times { acc.update_batch(func.count_all? ? nil : array, ids.to_unsafe, rows, groups) }
       result = acc.evaluate(groups, pool)
       read = Array.new(groups) do |g|
@@ -42,7 +42,7 @@ private def check(array_type : Arrow::PrimitiveArray(T).class, func_type : Arrow
   end
 end
 
-describe Colonnade::GroupLanes do
+describe QueryFlow::GroupLanes do
   [1, 2, 4, 16, 17].each do |groups|
     [1, 255, 256, 261, 1000].each do |rows|
       it "aggregates #{rows} rows of #{groups} groups" do
@@ -61,8 +61,8 @@ describe Colonnade::GroupLanes do
 
   it "keeps reporting overflow of UInt64 sums" do
     array = Arrow::UInt64Array.from_nullable(Array.new(300) { UInt64::MAX.as(UInt64?) }).as(Arrow::ColumnArray)
-    acc = Colonnade::AccumulatorFactory.create(Colonnade::AggregateFunc::Sum, Arrow::DataType.uint64, Arrow::MemoryPool.default)
-    expect_raises(Colonnade::ArithmeticError) { acc.update_batch(array, Array.new(300, 0).to_unsafe, 300, 1) }
+    acc = QueryFlow::AccumulatorFactory.create(QueryFlow::AggregateFunc::Sum, Arrow::DataType.uint64, Arrow::MemoryPool.default)
+    expect_raises(QueryFlow::ArithmeticError) { acc.update_batch(array, Array.new(300, 0).to_unsafe, 300, 1) }
     acc.release
     array.release
   end
@@ -78,7 +78,7 @@ describe Colonnade::GroupLanes do
           expected = Array(Int128?).new(groups + 1, nil)
           ids.each_with_index { |id, i| values[i].try { |v| expected[id] = (expected[id] || 0_i128) + v } }
           array = Arrow::Decimal128Array.from_nullable(values, 38, 2, pool: pool).as(Arrow::ColumnArray)
-          acc = Colonnade::AccumulatorFactory.create(Colonnade::AggregateFunc::Sum, type, pool)
+          acc = QueryFlow::AccumulatorFactory.create(QueryFlow::AggregateFunc::Sum, type, pool)
           acc.update_batch(array, ids.to_unsafe, 1000, groups + 1)
           result = acc.evaluate(groups + 1, pool).as(Arrow::Decimal128Array)
           Array.new(groups + 1) { |g| result.null?(g) ? nil : result.raw_value(g) }.should eq(expected)
@@ -88,8 +88,8 @@ describe Colonnade::GroupLanes do
 
       [1, 20].each do |groups|
         array = Arrow::Decimal128Array.from_nullable(Array.new(300) { (10_i128 ** 37 * 9).as(Int128?) }, 38, 2, pool: pool).as(Arrow::ColumnArray)
-        acc = Colonnade::AccumulatorFactory.create(Colonnade::AggregateFunc::Sum, type, pool)
-        expect_raises(Colonnade::ArithmeticError, /SUM.* overflow/) { acc.update_batch(array, Array.new(300, 0).to_unsafe, 300, groups) }
+        acc = QueryFlow::AccumulatorFactory.create(QueryFlow::AggregateFunc::Sum, type, pool)
+        expect_raises(QueryFlow::ArithmeticError, /SUM.* overflow/) { acc.update_batch(array, Array.new(300, 0).to_unsafe, 300, groups) }
         {array, acc}.each(&.release)
       end
     end

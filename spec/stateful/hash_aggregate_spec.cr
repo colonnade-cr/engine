@@ -1,6 +1,6 @@
 require "../spec_helper"
 
-include Colonnade::DSL
+include QueryFlow::DSL
 
 private def make_sales_batch(
   schema : Arrow::Schema,
@@ -16,7 +16,7 @@ private def make_sales_batch(
   ] of Arrow::ColumnArray)
 end
 
-describe Colonnade::Physical::HashAggregateExec do
+describe QueryFlow::Physical::HashAggregateExec do
   sales_schema = Arrow::Schema.new([
     Arrow::Field.new("ts", Arrow::DataType.timestamp, nullable: false),
     Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: true),
@@ -25,7 +25,7 @@ describe Colonnade::Physical::HashAggregateExec do
 
   it "computes bounded grouped aggregations across multiple batches with SQL null semantics" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       b1 = make_sales_batch(sales_schema, pool, [1_i64, 2_i64, 3_i64], ["east", "west", nil], [10.0, 20.0, nil])
       b2 = make_sales_batch(sales_schema, pool, [4_i64, 5_i64], ["east", "east"], [nil, 30.0])
       tbl = session.register_batches("sales", sales_schema, [b1, b2])
@@ -84,7 +84,7 @@ describe Colonnade::Physical::HashAggregateExec do
 
   it "computes global 0-key aggregation on empty input (1 row: COUNT=0, SUM=NULL)" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       tbl = session.register_batches("empty", sales_schema, [] of Arrow::RecordBatch)
 
       plan = session.table("empty").aggregate(
@@ -105,21 +105,21 @@ describe Colonnade::Physical::HashAggregateExec do
   it "streams TumbleWindow aggregations, drops late data, and evicts closed windows on Watermark" do
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("tumble-spec", maximum: 2)
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
 
-      ch = Channel(Colonnade::StreamMessage).new(8)
+      ch = Channel(QueryFlow::StreamMessage).new(8)
       session.register_stream("events", sales_schema, ch)
 
       ctx.spawn do
         # Window size = 10ns: [0, 10) and [10, 20)
         ch.send(make_sales_batch(sales_schema, pool, [2_i64, 5_i64, 12_i64], ["east", "east", "east"], [10.0, 15.0, 100.0]))
         # Advance watermark to 10 -> closes [0, 10) immediately!
-        ch.send(Colonnade::Watermark.new(10_i64))
+        ch.send(QueryFlow::Watermark.new(10_i64))
         # Late event at ts=4 (window [0, 10) already closed!) + on-time event at ts=18
         ch.send(make_sales_batch(sales_schema, pool, [4_i64, 18_i64], ["east", "west"], [999.0, 50.0]))
         # Advance watermark to 20 -> closes [10, 20)
-        ch.send(Colonnade::Watermark.new(20_i64))
-        ch.send(Colonnade::EndOfStream.new)
+        ch.send(QueryFlow::Watermark.new(20_i64))
+        ch.send(QueryFlow::EndOfStream.new)
       end
 
       query = session.table("events").tumble(
@@ -144,7 +144,7 @@ describe Colonnade::Physical::HashAggregateExec do
             emitted << {ws[i].not_nil!, we[i].not_nil!, reg[i], rev[i], cnt[i]}
           end
           msg.release
-        when Colonnade::Watermark
+        when QueryFlow::Watermark
           watermarks << msg.timestamp
         end
       end
@@ -163,7 +163,7 @@ describe Colonnade::Physical::HashAggregateExec do
 
   it "streams overlapping HopWindow aggregations cleanly" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       # Single event at ts=12 with size=10ns, slide=5ns falls into [5, 15) and [10, 20)
       b = make_sales_batch(sales_schema, pool, [12_i64], ["east"], [42.0])
       tbl = session.register_batches("events", sales_schema, [b])
@@ -195,7 +195,7 @@ describe Colonnade::Physical::HashAggregateExec do
 
   it "spills and hash-partition merges in Single, Partial, and Final modes under a tight spill_memory_budget with zero leaks" do
     with_checked_pool do |pool|
-      disk = Colonnade::DiskManager.new
+      disk = QueryFlow::DiskManager.new
       begin
         agg_schema = Arrow::Schema.new([
           Arrow::Field.new("grp", Arrow::DataType.int32, nullable: false),
@@ -223,8 +223,8 @@ describe Colonnade::Physical::HashAggregateExec do
 
         begin
           # 1. Single mode spill via Session (target_partitions: 1)
-          env1 = Colonnade::RuntimeEnv.new(memory_pool: pool, disk_manager: disk, spill_memory_budget: 256_i64, target_partitions: 1)
-          sess1 = Colonnade::Session.new(env1, config: Colonnade::SessionConfig.new(spill_memory_budget: 256_i64, target_partitions: 1))
+          env1 = QueryFlow::RuntimeEnv.new(memory_pool: pool, disk_manager: disk, spill_memory_budget: 256_i64, target_partitions: 1)
+          sess1 = QueryFlow::Session.new(env1, config: QueryFlow::SessionConfig.new(spill_memory_budget: 256_i64, target_partitions: 1))
           t1 = sess1.register_batches("agg_data", agg_schema, batches.map(&.retain))
           begin
             spills_before = disk.spill_files_created
@@ -256,8 +256,8 @@ describe Colonnade::Physical::HashAggregateExec do
           end
 
           # 2. Distributed two-phase Partial -> Repartition(Hash) -> Final mode spill (target_partitions: 4)
-          env4 = Colonnade::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: 4, disk_manager: disk, spill_memory_budget: 256_i64)
-          sess4 = Colonnade::Session.new(env4, config: Colonnade::SessionConfig.new(spill_memory_budget: 256_i64, target_partitions: 4))
+          env4 = QueryFlow::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: 4, disk_manager: disk, spill_memory_budget: 256_i64)
+          sess4 = QueryFlow::Session.new(env4, config: QueryFlow::SessionConfig.new(spill_memory_budget: 256_i64, target_partitions: 4))
           t4 = sess4.register_batches("agg_data", agg_schema, batches.map(&.retain))
           begin
             phys = sess4.create_physical_plan(sess4.sql("SELECT grp, SUM(val) AS s, COUNT(*) AS c, AVG(val) AS a FROM agg_data GROUP BY grp"))
@@ -293,22 +293,22 @@ describe Colonnade::Physical::HashAggregateExec do
           end
 
           # 3. Direct Partial-only and Final-only operator spill verification
-          grp_expr = Colonnade::PhysicalColumn.new("grp", 0, Arrow::DataType.int32, false).as(Colonnade::PhysicalExpr)
-          val_expr = Colonnade::PhysicalColumn.new("val", 1, Arrow::DataType.int64, false).as(Colonnade::PhysicalExpr)
+          grp_expr = QueryFlow::PhysicalColumn.new("grp", 0, Arrow::DataType.int32, false).as(QueryFlow::PhysicalExpr)
+          val_expr = QueryFlow::PhysicalColumn.new("val", 1, Arrow::DataType.int64, false).as(QueryFlow::PhysicalExpr)
           partial_specs = [
-            Colonnade::Physical::PhysicalAggregateSpec.new(Colonnade::AggregateFunc::Sum, val_expr, "s"),
-            Colonnade::Physical::PhysicalAggregateSpec.new(Colonnade::AggregateFunc::CountAll, nil, "c"),
+            QueryFlow::Physical::PhysicalAggregateSpec.new(QueryFlow::AggregateFunc::Sum, val_expr, "s"),
+            QueryFlow::Physical::PhysicalAggregateSpec.new(QueryFlow::AggregateFunc::CountAll, nil, "c"),
           ]
           partial_schema = Arrow::Schema.new([
             Arrow::Field.new("grp", Arrow::DataType.int32, nullable: false),
             Arrow::Field.new("__state_0_0", Arrow::DataType.int64, nullable: true),
             Arrow::Field.new("__state_1_0", Arrow::DataType.int64, nullable: false),
           ])
-          src = Colonnade::Physical::MemorySourceExec.new(agg_schema, batches)
-          partial_exec = Colonnade::Physical::HashAggregateExec.new(
-            src, [grp_expr], partial_specs, partial_schema, nil, Colonnade::Physical::AggregateMode::Partial
+          src = QueryFlow::Physical::MemorySourceExec.new(agg_schema, batches)
+          partial_exec = QueryFlow::Physical::HashAggregateExec.new(
+            src, [grp_expr], partial_specs, partial_schema, nil, QueryFlow::Physical::AggregateMode::Partial
           )
-          ctx = Colonnade::TaskContext.new(env1, disk_manager: disk, spill_memory_budget: 128_i64)
+          ctx = QueryFlow::TaskContext.new(env1, disk_manager: disk, spill_memory_budget: 128_i64)
           spills_before_partial = disk.spill_files_created
           partial_batches = partial_exec.execute(0, ctx).collect_batches
           begin
@@ -317,17 +317,17 @@ describe Colonnade::Physical::HashAggregateExec do
 
             # Now feed partial_batches into a Final-mode HashAggregateExec with tight spill budget!
             final_specs = [
-              Colonnade::Physical::PhysicalAggregateSpec.new(Colonnade::AggregateFunc::Sum, nil, "s", arg_type: Arrow::DataType.int64, state_indices: [1]),
-              Colonnade::Physical::PhysicalAggregateSpec.new(Colonnade::AggregateFunc::CountAll, nil, "c", state_indices: [2]),
+              QueryFlow::Physical::PhysicalAggregateSpec.new(QueryFlow::AggregateFunc::Sum, nil, "s", arg_type: Arrow::DataType.int64, state_indices: [1]),
+              QueryFlow::Physical::PhysicalAggregateSpec.new(QueryFlow::AggregateFunc::CountAll, nil, "c", state_indices: [2]),
             ]
             final_schema = Arrow::Schema.new([
               Arrow::Field.new("grp", Arrow::DataType.int32, nullable: false),
               Arrow::Field.new("s", Arrow::DataType.int64, nullable: true),
               Arrow::Field.new("c", Arrow::DataType.int64, nullable: false),
             ])
-            final_src = Colonnade::Physical::MemorySourceExec.new(partial_schema, partial_batches)
-            final_exec = Colonnade::Physical::HashAggregateExec.new(
-              final_src, [grp_expr], final_specs, final_schema, nil, Colonnade::Physical::AggregateMode::Final
+            final_src = QueryFlow::Physical::MemorySourceExec.new(partial_schema, partial_batches)
+            final_exec = QueryFlow::Physical::HashAggregateExec.new(
+              final_src, [grp_expr], final_specs, final_schema, nil, QueryFlow::Physical::AggregateMode::Final
             )
             spills_before_final = disk.spill_files_created
             final_batches = final_exec.execute(0, ctx).collect_batches
@@ -366,7 +366,7 @@ describe Colonnade::Physical::HashAggregateExec do
   it "releases already-collected batches in RecordBatchStream#collect_batches when a later message raises" do
     with_checked_pool do |pool|
       stream = FailingAfterNBatchesStream.new(sales_schema, pool, ok_batches: 2)
-      expect_raises(Colonnade::Error, /mid-stream failure/) do
+      expect_raises(QueryFlow::Error, /mid-stream failure/) do
         stream.collect_batches
       end
     end
@@ -374,8 +374,8 @@ describe Colonnade::Physical::HashAggregateExec do
 
   it "enforces max_groups CardinalityLimitError in WindowedHashAggStream with zero leaks" do
     with_checked_pool do |pool|
-      cfg = Colonnade::SessionConfig.new(max_groups: 2_i64)
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool), config: cfg)
+      cfg = QueryFlow::SessionConfig.new(max_groups: 2_i64)
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool), config: cfg)
       b = make_sales_batch(
         sales_schema,
         pool,
@@ -391,7 +391,7 @@ describe Colonnade::Physical::HashAggregateExec do
           group_by: ["region"],
           aggs: [col("amount").sum.alias("rev")]
         )
-        expect_raises(Colonnade::CardinalityLimitError) do
+        expect_raises(QueryFlow::CardinalityLimitError) do
           session.collect(query)
         end
       ensure
@@ -418,10 +418,10 @@ describe Colonnade::Physical::HashAggregateExec do
       begin
         # Tight per-query pool fails during accumulator/take allocation and must release all prior allocations
         tight_pool = Arrow::MemoryPool.new(limit_bytes: 2048_i64, max_cache_bytes: 0_i64)
-        src = Colonnade::Physical::MemorySourceExec.new(final_in_schema, [filtered_batch])
-        grp_expr = Colonnade::PhysicalColumn.new("grp", 0, Arrow::DataType.int64, false).as(Colonnade::PhysicalExpr)
-        avg_spec = Colonnade::Physical::PhysicalAggregateSpec.new(
-          Colonnade::AggregateFunc::Avg,
+        src = QueryFlow::Physical::MemorySourceExec.new(final_in_schema, [filtered_batch])
+        grp_expr = QueryFlow::PhysicalColumn.new("grp", 0, Arrow::DataType.int64, false).as(QueryFlow::PhysicalExpr)
+        avg_spec = QueryFlow::Physical::PhysicalAggregateSpec.new(
+          QueryFlow::AggregateFunc::Avg,
           nil,
           "a",
           arg_type: Arrow::DataType.float64,
@@ -431,30 +431,30 @@ describe Colonnade::Physical::HashAggregateExec do
           Arrow::Field.new("grp", Arrow::DataType.int64, nullable: false),
           Arrow::Field.new("a", Arrow::DataType.float64, nullable: true),
         ])
-        final_exec = Colonnade::Physical::HashAggregateExec.new(
-          src, [grp_expr], [avg_spec], out_schema, nil, Colonnade::Physical::AggregateMode::Final
+        final_exec = QueryFlow::Physical::HashAggregateExec.new(
+          src, [grp_expr], [avg_spec], out_schema, nil, QueryFlow::Physical::AggregateMode::Final
         )
-        ctx = Colonnade::TaskContext.new(Colonnade::RuntimeEnv.new(memory_pool: tight_pool))
-        expect_raises(Colonnade::MemoryLimitError) do
+        ctx = QueryFlow::TaskContext.new(QueryFlow::RuntimeEnv.new(memory_pool: tight_pool))
+        expect_raises(QueryFlow::MemoryLimitError) do
           final_exec.execute(0, ctx).collect_batches
         end
         tight_pool.used_bytes.should eq(0_i64)
 
         # 2. ChangelogHashAggStream init error (unsupported retractable aggregate after FlatGroupTable alloc)
-        bad_spec = Colonnade::Physical::PhysicalAggregateSpec.new(
-          Colonnade::AggregateFunc::ApproxCountDistinct,
-          Colonnade::PhysicalColumn.new("s_cnt", 2, Arrow::DataType.int64, false).as(Colonnade::PhysicalExpr),
+        bad_spec = QueryFlow::Physical::PhysicalAggregateSpec.new(
+          QueryFlow::AggregateFunc::ApproxCountDistinct,
+          QueryFlow::PhysicalColumn.new("s_cnt", 2, Arrow::DataType.int64, false).as(QueryFlow::PhysicalExpr),
           "ndv"
         )
         bad_out_schema = Arrow::Schema.new([
           Arrow::Field.new("grp", Arrow::DataType.int64, nullable: false),
           Arrow::Field.new("ndv", Arrow::DataType.int64, nullable: false),
         ])
-        bad_changelog = Colonnade::Physical::HashAggregateExec.new(
-          src, [grp_expr], [bad_spec], bad_out_schema, nil, Colonnade::Physical::AggregateMode::Single, Colonnade::EmitMode::Changes
+        bad_changelog = QueryFlow::Physical::HashAggregateExec.new(
+          src, [grp_expr], [bad_spec], bad_out_schema, nil, QueryFlow::Physical::AggregateMode::Single, QueryFlow::EmitMode::Changes
         )
-        expect_raises(Colonnade::UnsupportedError) do
-          bad_changelog.execute(0, Colonnade::TaskContext.new(Colonnade::RuntimeEnv.new(memory_pool: pool)))
+        expect_raises(QueryFlow::UnsupportedError) do
+          bad_changelog.execute(0, QueryFlow::TaskContext.new(QueryFlow::RuntimeEnv.new(memory_pool: pool)))
         end
       ensure
         filtered_batch.release
@@ -463,16 +463,16 @@ describe Colonnade::Physical::HashAggregateExec do
   end
 end
 
-private class FailingAfterNBatchesStream < Colonnade::RecordBatchStream
+private class FailingAfterNBatchesStream < QueryFlow::RecordBatchStream
   getter schema : Arrow::Schema
   @emitted = 0
 
   def initialize(@schema, @pool : Arrow::MemoryPool, @ok_batches : Int32)
   end
 
-  def next_message : Colonnade::StreamMessage
+  def next_message : QueryFlow::StreamMessage
     if @emitted >= @ok_batches
-      raise Colonnade::Error.new("mid-stream failure")
+      raise QueryFlow::Error.new("mid-stream failure")
     end
     @emitted += 1
     make_sales_batch(@schema, @pool, [@emitted.to_i64], ["east"], [10.0])

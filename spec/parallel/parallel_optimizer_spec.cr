@@ -1,6 +1,6 @@
 require "../spec_helper"
 
-describe "Colonnade Parallel Execution & PhysicalOptimizer" do
+describe "QueryFlow Parallel Execution & PhysicalOptimizer" do
   sales_schema = Arrow::Schema.new([
     Arrow::Field.new("ts", Arrow::DataType.timestamp, nullable: false),
     Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
@@ -9,15 +9,15 @@ describe "Colonnade Parallel Execution & PhysicalOptimizer" do
 
   it "validates streaming plans at plan time (rejects blocking Sort and unwindowed Agg on unbounded streams)" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
-      ch = Channel(Colonnade::StreamMessage).new(4)
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
+      ch = Channel(QueryFlow::StreamMessage).new(4)
       session.register_stream("live", sales_schema, ch)
 
-      expect_raises(Colonnade::UnsupportedError, /blocking SortExec/) do
+      expect_raises(QueryFlow::UnsupportedError, /blocking SortExec/) do
         session.create_physical_plan(session.sql("SELECT * FROM live ORDER BY ts"))
       end
 
-      expect_raises(Colonnade::UnsupportedError, /unwindowed HashAggregateExec/) do
+      expect_raises(QueryFlow::UnsupportedError, /unwindowed HashAggregateExec/) do
         session.create_physical_plan(session.sql("SELECT region, SUM(amount) FROM live GROUP BY region"))
       end
 
@@ -28,8 +28,8 @@ describe "Colonnade Parallel Execution & PhysicalOptimizer" do
   it "inserts RepartitionExec(Hash) and CoalescePartitionsExec automatically and runs 4-partition SQL GROUP BY" do
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("parallel-sql", maximum: 4)
-      env = Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx, target_partitions: 4)
-      session = Colonnade::Session.new(env)
+      env = QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx, target_partitions: 4)
+      session = QueryFlow::Session.new(env)
 
       # 4 batches x 2,500 rows = 10,000 rows across 10 regions
       batches = Array(Arrow::RecordBatch).new(4) do |b|
@@ -89,10 +89,10 @@ describe "Colonnade Parallel Execution & PhysicalOptimizer" do
   it "runs 4-partition parallel streaming TUMBLE window SQL with watermark broadcast and merging" do
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("parallel-tumble", maximum: 4)
-      env = Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx, target_partitions: 4)
-      session = Colonnade::Session.new(env)
+      env = QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx, target_partitions: 4)
+      session = QueryFlow::Session.new(env)
 
-      ch = Channel(Colonnade::StreamMessage).new(8)
+      ch = Channel(QueryFlow::StreamMessage).new(8)
       session.register_stream("events", sales_schema, ch)
 
       ctx.spawn do
@@ -103,8 +103,8 @@ describe "Colonnade Parallel Execution & PhysicalOptimizer" do
           Arrow::Float64Array.from_values([10.0, 20.0, 30.0, 40.0, 15.0], pool: pool),
         ] of Arrow::ColumnArray)
         ch.send(b1)
-        ch.send(Colonnade::Watermark.new(10_i64))
-        ch.send(Colonnade::CheckpointBarrier.new(1_u64))
+        ch.send(QueryFlow::Watermark.new(10_i64))
+        ch.send(QueryFlow::CheckpointBarrier.new(1_u64))
 
         b2 = Arrow::RecordBatch.new(sales_schema, [
           Arrow::Int64Array.from_values([12_i64, 15_i64], pool: pool, data_type: Arrow::DataType.timestamp),
@@ -112,8 +112,8 @@ describe "Colonnade Parallel Execution & PhysicalOptimizer" do
           Arrow::Float64Array.from_values([50.0, 60.0], pool: pool),
         ] of Arrow::ColumnArray)
         ch.send(b2)
-        ch.send(Colonnade::Watermark.new(20_i64))
-        ch.send(Colonnade::EndOfStream.new)
+        ch.send(QueryFlow::Watermark.new(20_i64))
+        ch.send(QueryFlow::EndOfStream.new)
       end
 
       sql = <<-SQL
@@ -134,9 +134,9 @@ describe "Colonnade Parallel Execution & PhysicalOptimizer" do
           rev = msg["rev"].as(Arrow::Float64Array)
           msg.row_count.times { |i| rows << {ws[i].not_nil!, reg[i].not_nil!, rev[i].not_nil!} }
           msg.release
-        when Colonnade::CheckpointBarrier
+        when QueryFlow::CheckpointBarrier
           barriers << msg.epoch
-        when Colonnade::Watermark
+        when QueryFlow::Watermark
           watermarks << msg.timestamp
         end
       end
@@ -157,18 +157,18 @@ describe "Colonnade Parallel Execution & PhysicalOptimizer" do
   end
 
   it "eliminates redundant SortExec in EnforceSorting" do
-    empty_src = Colonnade::Physical::EmptyExec.new(sales_schema)
-    col_ts = Colonnade::PhysicalColumn.new("ts", 0, Arrow::DataType.timestamp, false)
-    s1 = Colonnade::Physical::SortExec.new(empty_src, [Colonnade::Physical::PhysicalSortExpr.new(col_ts, asc: true)])
-    s2 = Colonnade::Physical::SortExec.new(s1, [Colonnade::Physical::PhysicalSortExpr.new(col_ts, asc: true)])
+    empty_src = QueryFlow::Physical::EmptyExec.new(sales_schema)
+    col_ts = QueryFlow::PhysicalColumn.new("ts", 0, Arrow::DataType.timestamp, false)
+    s1 = QueryFlow::Physical::SortExec.new(empty_src, [QueryFlow::Physical::PhysicalSortExpr.new(col_ts, asc: true)])
+    s2 = QueryFlow::Physical::SortExec.new(s1, [QueryFlow::Physical::PhysicalSortExpr.new(col_ts, asc: true)])
 
-    opt = Colonnade::PhysicalOptimizer.default.optimize(s2, Colonnade::PhysicalOptimizerConfig.new)
+    opt = QueryFlow::PhysicalOptimizer.default.optimize(s2, QueryFlow::PhysicalOptimizerConfig.new)
     opt.should be(s1)
   end
 
   it "scales effective_target_partitions adaptively under concurrent active queries and releases slots cleanly" do
     with_checked_pool do |pool|
-      env = Colonnade::RuntimeEnv.new(memory_pool: pool, target_partitions: 8)
+      env = QueryFlow::RuntimeEnv.new(memory_pool: pool, target_partitions: 8)
       env.active_queries.should eq(0)
       env.effective_target_partitions(8).should eq(8)
 
@@ -191,14 +191,14 @@ describe "Colonnade Parallel Execution & PhysicalOptimizer" do
       env.active_queries.should eq(0)
 
       # Verify execute_stream tracks and releases active_queries on completion
-      sess = Colonnade::Session.new(env, config: Colonnade::SessionConfig.new(target_partitions: 4))
+      sess = QueryFlow::Session.new(env, config: QueryFlow::SessionConfig.new(target_partitions: 4))
       b = Arrow::RecordBatch.new(sales_schema, [
         Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool, data_type: Arrow::DataType.timestamp),
         Arrow::Utf8ViewArray.from_values(["north", "south"], pool: pool),
         Arrow::Float64Array.from_values([10.0, 20.0], pool: pool),
       ] of Arrow::ColumnArray)
       begin
-        sess.register_table("s", Colonnade::MemoryTable.new(sales_schema, [b]))
+        sess.register_table("s", QueryFlow::MemoryTable.new(sales_schema, [b]))
         stream = sess.execute_stream(sess.sql("SELECT COUNT(*) FROM s").build)
         env.active_queries.should eq(1)
         res = stream.collect_batches
@@ -212,8 +212,8 @@ describe "Colonnade Parallel Execution & PhysicalOptimizer" do
 
   it "avoids redundant Hash repartitioning for 1-partition bounded HashAggregateExec and handles colliding 1-key and 2-key UTF-8 groups" do
     with_checked_pool do |pool|
-      env = Colonnade::RuntimeEnv.new(memory_pool: pool, target_partitions: 8)
-      sess = Colonnade::Session.new(env, config: Colonnade::SessionConfig.new(target_partitions: 8))
+      env = QueryFlow::RuntimeEnv.new(memory_pool: pool, target_partitions: 8)
+      sess = QueryFlow::Session.new(env, config: QueryFlow::SessionConfig.new(target_partitions: 8))
 
       schema = Arrow::Schema.new([
         Arrow::Field.new("op", Arrow::DataType.utf8_view, nullable: false),
@@ -234,7 +234,7 @@ describe "Colonnade Parallel Execution & PhysicalOptimizer" do
       ] of Arrow::ColumnArray)
       begin
         # Single-batch MemoryTable has 1 partition even with target_partitions=8
-        sess.register_table("logs", Colonnade::MemoryTable.new(schema, [b]))
+        sess.register_table("logs", QueryFlow::MemoryTable.new(schema, [b]))
 
         sql1 = "SELECT op, COUNT(*) AS cnt, SUM(dur) AS total FROM logs GROUP BY op ORDER BY op"
         phys1 = sess.create_physical_plan(sess.sql(sql1).build)
@@ -276,7 +276,7 @@ describe "Colonnade Parallel Execution & PhysicalOptimizer" do
           Arrow::Int64Array.from_values([42_i64], pool: pool),
         ] of Arrow::ColumnArray)
         begin
-          sess.register_table("logs", Colonnade::MemoryTable.new(schema, [b2]))
+          sess.register_table("logs", QueryFlow::MemoryTable.new(schema, [b2]))
           out_re = sess.execute_sql_stream(sql1).collect_batches
           begin
             out_re[0].row_count.should eq(1)

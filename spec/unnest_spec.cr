@@ -1,6 +1,6 @@
 require "./spec_helper"
 
-include Colonnade
+include QueryFlow
 include Arrow
 
 describe Physical::UnnestExec do

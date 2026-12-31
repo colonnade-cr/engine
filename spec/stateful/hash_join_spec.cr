@@ -1,11 +1,11 @@
 require "../spec_helper"
 
-include Colonnade::DSL
+include QueryFlow::DSL
 
-private class CountingBuildExec < Colonnade::ExecutionPlan
+private class CountingBuildExec < QueryFlow::ExecutionPlan
   @counter = Atomic(Int32).new(0)
 
-  def initialize(@inner : Colonnade::ExecutionPlan)
+  def initialize(@inner : QueryFlow::ExecutionPlan)
   end
 
   def count : Int32
@@ -20,19 +20,19 @@ private class CountingBuildExec < Colonnade::ExecutionPlan
     @inner.schema
   end
 
-  def boundedness : Colonnade::Boundedness
+  def boundedness : QueryFlow::Boundedness
     @inner.boundedness
   end
 
-  def output_partitioning : Colonnade::Partitioning
-    Colonnade::Partitioning::Unknown.new(1)
+  def output_partitioning : QueryFlow::Partitioning
+    QueryFlow::Partitioning::Unknown.new(1)
   end
 
-  def children : Array(Colonnade::ExecutionPlan)
-    [@inner] of Colonnade::ExecutionPlan
+  def children : Array(QueryFlow::ExecutionPlan)
+    [@inner] of QueryFlow::ExecutionPlan
   end
 
-  def execute(partition : Int32, context : Colonnade::TaskContext) : Colonnade::RecordBatchStream
+  def execute(partition : Int32, context : QueryFlow::TaskContext) : QueryFlow::RecordBatchStream
     raise ArgumentError.new("expected build partition 0, got #{partition}") unless partition == 0
     @counter.add(1)
     @inner.execute(0, context)
@@ -43,7 +43,7 @@ private class CountingBuildExec < Colonnade::ExecutionPlan
   end
 end
 
-describe "Colonnade HashJoinExec & SymmetricHashJoinExec" do
+describe "QueryFlow HashJoinExec & SymmetricHashJoinExec" do
   orders_schema = Arrow::Schema.new([
     Arrow::Field.new("order_id", Arrow::DataType.int64, nullable: false),
     Arrow::Field.new("user_id", Arrow::DataType.int64, nullable: true),
@@ -57,7 +57,7 @@ describe "Colonnade HashJoinExec & SymmetricHashJoinExec" do
 
   it "supports Inner, Left, Right, Full, LeftSemi, and LeftAnti HashJoin with SQL NULL rules" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
 
       orders_b = Arrow::RecordBatch.new(orders_schema, [
         Arrow::Int64Array.from_values([1_i64, 2_i64, 3_i64, 4_i64], pool: pool),
@@ -75,7 +75,7 @@ describe "Colonnade HashJoinExec & SymmetricHashJoinExec" do
 
       # 1. Inner join: only user_id=10 matches (NULL != NULL)
       inner = session.collect(
-        session.table("orders").join(session.table("users"), on: [{"user_id", "id"}], type: Colonnade::JoinType::Inner)
+        session.table("orders").join(session.table("users"), on: [{"user_id", "id"}], type: QueryFlow::JoinType::Inner)
       )
       inner.size.should eq(1)
       inner[0]["order_id"].as(Arrow::Int64Array).to_a.should eq([1_i64])
@@ -84,7 +84,7 @@ describe "Colonnade HashJoinExec & SymmetricHashJoinExec" do
 
       # 2. Left join: all 4 orders; unmatched get NULL name
       left = session.collect(
-        session.table("orders").join(session.table("users"), on: [{"user_id", "id"}], type: Colonnade::JoinType::Left)
+        session.table("orders").join(session.table("users"), on: [{"user_id", "id"}], type: QueryFlow::JoinType::Left)
       )
       left[0]["order_id"].as(Arrow::Int64Array).to_a.should eq([1_i64, 2_i64, 3_i64, 4_i64])
       left[0]["name"].as(Arrow::Utf8ViewArray).to_a.should eq(["alice", nil, nil, nil])
@@ -92,7 +92,7 @@ describe "Colonnade HashJoinExec & SymmetricHashJoinExec" do
 
       # 3. Full join: 4 left rows + 2 unmatched right rows ("ghost", "charlie")
       full = session.collect(
-        session.table("orders").join(session.table("users"), on: [{"user_id", "id"}], type: Colonnade::JoinType::Full)
+        session.table("orders").join(session.table("users"), on: [{"user_id", "id"}], type: QueryFlow::JoinType::Full)
       )
       full_pairs = [] of {Int64?, String?}
       full.each do |b|
@@ -112,14 +112,14 @@ describe "Colonnade HashJoinExec & SymmetricHashJoinExec" do
 
       # 4. LeftSemi & LeftAnti
       semi = session.collect(
-        session.table("orders").join(session.table("users"), on: [{"user_id", "id"}], type: Colonnade::JoinType::LeftSemi)
+        session.table("orders").join(session.table("users"), on: [{"user_id", "id"}], type: QueryFlow::JoinType::LeftSemi)
       )
       semi[0].schema.column_names.should eq(["order_id", "user_id", "amount"])
       semi[0]["order_id"].as(Arrow::Int64Array).to_a.should eq([1_i64])
       semi.each(&.release)
 
       anti = session.collect(
-        session.table("orders").join(session.table("users"), on: [{"user_id", "id"}], type: Colonnade::JoinType::LeftAnti)
+        session.table("orders").join(session.table("users"), on: [{"user_id", "id"}], type: QueryFlow::JoinType::LeftAnti)
       )
       anti[0]["order_id"].as(Arrow::Int64Array).to_a.should eq([2_i64, 3_i64, 4_i64])
       anti.each(&.release)
@@ -132,7 +132,7 @@ describe "Colonnade HashJoinExec & SymmetricHashJoinExec" do
   it "streams unbounded SymmetricHashJoinExec with event-time interval bounds and watermark eviction" do
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("sym-join-spec", maximum: 2)
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
 
       clicks_schema = Arrow::Schema.new([
         Arrow::Field.new("click_ts", Arrow::DataType.timestamp, nullable: false),
@@ -145,13 +145,13 @@ describe "Colonnade HashJoinExec & SymmetricHashJoinExec" do
         Arrow::Field.new("campaign", Arrow::DataType.utf8_view, nullable: false),
       ])
 
-      clicks_ch = Channel(Colonnade::StreamMessage).new(8)
-      imps_ch = Channel(Colonnade::StreamMessage).new(8)
+      clicks_ch = Channel(QueryFlow::StreamMessage).new(8)
+      imps_ch = Channel(QueryFlow::StreamMessage).new(8)
       session.register_stream("clicks", clicks_schema, clicks_ch)
       session.register_stream("impressions", imps_schema, imps_ch)
 
       # Interval: impression happened 0..10ns BEFORE click (`imp_ts <= click_ts <= imp_ts + 10`)
-      interval = Colonnade::IntervalBound.new("click_ts", "imp_ts", 0_i64, 10_i64)
+      interval = QueryFlow::IntervalBound.new("click_ts", "imp_ts", 0_i64, 10_i64)
 
       # Left arrives BEFORE right for ad_id=1 (click_ts=15, imp_ts=10 -> diff=5, MATCH)
       # Right arrives BEFORE left for ad_id=2 (imp_ts=100, click_ts=108 -> diff=8, MATCH)
@@ -163,14 +163,14 @@ describe "Colonnade HashJoinExec & SymmetricHashJoinExec" do
           Arrow::Int64Array.from_values([15_i64, 30_i64], pool: pool, data_type: Arrow::DataType.timestamp),
           Arrow::Int64Array.from_values([1_i64, 3_i64], pool: pool),
         ] of Arrow::ColumnArray))
-        clicks_ch.send(Colonnade::Watermark.new(50_i64))
+        clicks_ch.send(QueryFlow::Watermark.new(50_i64))
         clicks_ch.send(Arrow::RecordBatch.new(clicks_schema, [
           Arrow::Int64Array.from_values([108_i64], pool: pool, data_type: Arrow::DataType.timestamp),
           Arrow::Int64Array.from_values([2_i64], pool: pool),
         ] of Arrow::ColumnArray))
-        clicks_ch.send(Colonnade::Watermark.new(200_i64))
+        clicks_ch.send(QueryFlow::Watermark.new(200_i64))
         left_wm_200_sent.send(nil)
-        clicks_ch.send(Colonnade::EndOfStream.new)
+        clicks_ch.send(QueryFlow::EndOfStream.new)
       end
 
       ctx.spawn do
@@ -179,16 +179,16 @@ describe "Colonnade HashJoinExec & SymmetricHashJoinExec" do
           Arrow::Int64Array.from_values([1_i64, 3_i64, 2_i64], pool: pool),
           Arrow::Utf8ViewArray.from_values(["camp-a", "camp-c", "camp-b"], pool: pool),
         ] of Arrow::ColumnArray))
-        imps_ch.send(Colonnade::Watermark.new(120_i64))
+        imps_ch.send(QueryFlow::Watermark.new(120_i64))
         # Hold EOS until left sends Watermark(200) so joint min(200, 120) = 120 is observed deterministically
         left_wm_200_sent.receive
-        imps_ch.send(Colonnade::EndOfStream.new)
+        imps_ch.send(QueryFlow::EndOfStream.new)
       end
 
       query = session.table("clicks").join(
         session.table("impressions"),
         on: [{"ad_id", "ad_id"}],
-        type: Colonnade::JoinType::Inner,
+        type: QueryFlow::JoinType::Inner,
         interval: interval
       )
 
@@ -205,7 +205,7 @@ describe "Colonnade HashJoinExec & SymmetricHashJoinExec" do
             matches << {cts[i].not_nil!, aid[i].not_nil!, camp[i].not_nil!}
           end
           msg.release
-        when Colonnade::Watermark
+        when QueryFlow::Watermark
           watermarks << msg.timestamp
         end
       end
@@ -242,22 +242,22 @@ describe "Colonnade HashJoinExec & SymmetricHashJoinExec" do
       ] of Arrow::ColumnArray)
 
       begin
-        probe_exec = Colonnade::Physical::MemorySourceExec.new(orders_schema, probe_batches, partitions: 4)
+        probe_exec = QueryFlow::Physical::MemorySourceExec.new(orders_schema, probe_batches, partitions: 4)
         probe_exec.output_partitions.should eq(4)
-        build_raw = Colonnade::Physical::MemorySourceExec.new(users_schema, [build_batch], partitions: 1)
+        build_raw = QueryFlow::Physical::MemorySourceExec.new(users_schema, [build_batch], partitions: 1)
         build_exec = CountingBuildExec.new(build_raw)
 
         out_schema = Arrow::Schema.new(orders_schema.fields + users_schema.fields)
-        env = Colonnade::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: 4)
+        env = QueryFlow::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: 4)
 
         # 1. Inner Join: P=4 probe x 1 build via CoalescePartitionsExec
         build_exec.reset
-        join_inner = Colonnade::Physical::HashJoinExec.new(
-          probe_exec, build_exec, [1], [0], Colonnade::JoinType::Inner, out_schema, build_left: false
+        join_inner = QueryFlow::Physical::HashJoinExec.new(
+          probe_exec, build_exec, [1], [0], QueryFlow::JoinType::Inner, out_schema, build_left: false
         )
         join_inner.output_partitions.should eq(4)
-        coalesced = Colonnade::Physical::CoalescePartitionsExec.new(join_inner)
-        ctx = Colonnade::TaskContext.new(env)
+        coalesced = QueryFlow::Physical::CoalescePartitionsExec.new(join_inner)
+        ctx = QueryFlow::TaskContext.new(env)
         inner_rows = [] of {Int64, String}
         coalesced.execute(0, ctx).each_batch do |b|
           oids = b["order_id"].as(Arrow::Int64Array)
@@ -275,11 +275,11 @@ describe "Colonnade HashJoinExec & SymmetricHashJoinExec" do
         full_out_schema = Arrow::Schema.new(
           (orders_schema.fields + users_schema.fields).map { |f| Arrow::Field.new(f.name, f.data_type, nullable: true) }
         )
-        join_full = Colonnade::Physical::HashJoinExec.new(
-          probe_exec, build_exec, [1], [0], Colonnade::JoinType::Full, full_out_schema, build_left: false
+        join_full = QueryFlow::Physical::HashJoinExec.new(
+          probe_exec, build_exec, [1], [0], QueryFlow::JoinType::Full, full_out_schema, build_left: false
         )
-        coalesced_full = Colonnade::Physical::CoalescePartitionsExec.new(join_full)
-        ctx_full = Colonnade::TaskContext.new(env)
+        coalesced_full = QueryFlow::Physical::CoalescePartitionsExec.new(join_full)
+        ctx_full = QueryFlow::TaskContext.new(env)
         full_rows = [] of {Int64?, String?}
         coalesced_full.execute(0, ctx_full).each_batch do |b|
           oids = b["order_id"].as(Arrow::Int64Array)
@@ -294,12 +294,12 @@ describe "Colonnade HashJoinExec & SymmetricHashJoinExec" do
         # 3. build_left=true: 1 left build partition x 4 right probe partitions
         build_exec.reset
         swapped_schema = Arrow::Schema.new(users_schema.fields + orders_schema.fields)
-        join_build_left = Colonnade::Physical::HashJoinExec.new(
-          build_exec, probe_exec, [0], [1], Colonnade::JoinType::Inner, swapped_schema, build_left: true
+        join_build_left = QueryFlow::Physical::HashJoinExec.new(
+          build_exec, probe_exec, [0], [1], QueryFlow::JoinType::Inner, swapped_schema, build_left: true
         )
         join_build_left.output_partitions.should eq(4)
-        coalesced_bl = Colonnade::Physical::CoalescePartitionsExec.new(join_build_left)
-        ctx_bl = Colonnade::TaskContext.new(env)
+        coalesced_bl = QueryFlow::Physical::CoalescePartitionsExec.new(join_build_left)
+        ctx_bl = QueryFlow::TaskContext.new(env)
         bl_count = 0
         coalesced_bl.execute(0, ctx_bl).each_batch do |b|
           bl_count += b.row_count
@@ -316,12 +316,12 @@ describe "Colonnade HashJoinExec & SymmetricHashJoinExec" do
 
   it "prevents concurrent close vs next_message UAF in CoalescePartitionsExec on early close and error" do
     with_checked_pool do |pool|
-      env = Colonnade::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: 4)
+      env = QueryFlow::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: 4)
 
       # 1. Early close (LIMIT-style): producers exit cooperatively and close their own streams without racing next_message
       src = RaceDetectingMultiPartExec.new(users_schema, partitions: 4, batches_per_part: 20, fail_partition: nil)
-      coalesced = Colonnade::Physical::CoalescePartitionsExec.new(src)
-      ctx = Colonnade::TaskContext.new(env)
+      coalesced = QueryFlow::Physical::CoalescePartitionsExec.new(src)
+      ctx = QueryFlow::TaskContext.new(env)
       stream = coalesced.execute(0, ctx)
       first = stream.next_message
       first.should be_a(Arrow::RecordBatch)
@@ -338,9 +338,9 @@ describe "Colonnade HashJoinExec & SymmetricHashJoinExec" do
 
       # 2. Upstream error on partition 2: cancels siblings, waits for all producers, leaks 0 bytes
       err_src = RaceDetectingMultiPartExec.new(users_schema, partitions: 4, batches_per_part: 10, fail_partition: 2)
-      err_coalesced = Colonnade::Physical::CoalescePartitionsExec.new(err_src)
-      err_ctx = Colonnade::TaskContext.new(env)
-      expect_raises(Colonnade::Error, /partition 2 boom/) do
+      err_coalesced = QueryFlow::Physical::CoalescePartitionsExec.new(err_src)
+      err_ctx = QueryFlow::TaskContext.new(env)
+      expect_raises(QueryFlow::Error, /partition 2 boom/) do
         err_coalesced.execute(0, err_ctx).collect_batches
       end
       err_src.closed_count.should eq(4)
@@ -366,28 +366,28 @@ describe "Colonnade HashJoinExec & SymmetricHashJoinExec" do
 
       begin
         failing_probe = FailingPartitionProbeExec.new(orders_schema, probe_batches, fail_partition: 2)
-        build_exec = Colonnade::Physical::MemorySourceExec.new(users_schema, [build_batch], partitions: 1)
+        build_exec = QueryFlow::Physical::MemorySourceExec.new(users_schema, [build_batch], partitions: 1)
         out_schema = Arrow::Schema.new(orders_schema.fields + users_schema.fields)
-        join = Colonnade::Physical::HashJoinExec.new(
-          failing_probe, build_exec, [1], [0], Colonnade::JoinType::Inner, out_schema, build_left: false
+        join = QueryFlow::Physical::HashJoinExec.new(
+          failing_probe, build_exec, [1], [0], QueryFlow::JoinType::Inner, out_schema, build_left: false
         )
-        env = Colonnade::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: 4)
+        env = QueryFlow::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: 4)
 
         # Case 1: CoalescePartitionsExec fails when opening partition 2 -> closes partitions 0..1 -> 0 leaks
-        expect_raises(Colonnade::Error, /probe partition 2 failed/) do
-          Colonnade::Physical::CoalescePartitionsExec.new(join).execute(0, Colonnade::TaskContext.new(env))
+        expect_raises(QueryFlow::Error, /probe partition 2 failed/) do
+          QueryFlow::Physical::CoalescePartitionsExec.new(join).execute(0, QueryFlow::TaskContext.new(env))
         end
 
         # Case 2: Partition 0 actually triggers shared build, then partition 2 fails to start;
         # closing started partitions (including concurrent close on Atomic(Bool) @closed) releases 100% of build memory!
-        ctx = Colonnade::TaskContext.new(env)
+        ctx = QueryFlow::TaskContext.new(env)
         s0 = join.execute(0, ctx)
         s1 = join.execute(1, ctx)
         b0 = s0.next_message
         b0.should be_a(Arrow::RecordBatch)
         b0.as(Arrow::RecordBatch).release
 
-        expect_raises(Colonnade::Error, /probe partition 2 failed/) do
+        expect_raises(QueryFlow::Error, /probe partition 2 failed/) do
           join.execute(2, ctx)
         end
 
@@ -436,22 +436,22 @@ describe "Colonnade HashJoinExec & SymmetricHashJoinExec" do
         begin
           out_schema = Arrow::Schema.new(orders_schema.fields + users_schema.fields)
           [1, 4].each do |parts|
-            disk = Colonnade::DiskManager.new(spill_dir)
+            disk = QueryFlow::DiskManager.new(spill_dir)
             begin
-              env = Colonnade::RuntimeEnv.default_parallel(
+              env = QueryFlow::RuntimeEnv.default_parallel(
                 memory_pool: pool,
                 target_partitions: parts,
                 disk_manager: disk,
                 spill_memory_budget: 32_i64 * 1024_i64,
               )
-              probe_exec = Colonnade::Physical::MemorySourceExec.new(orders_schema, probe_batches, partitions: parts)
-              build_exec = Colonnade::Physical::MemorySourceExec.new(users_schema, build_batches, partitions: 1)
-              join = Colonnade::Physical::HashJoinExec.new(
-                probe_exec, build_exec, [1], [0], Colonnade::JoinType::Inner, out_schema, build_left: false
+              probe_exec = QueryFlow::Physical::MemorySourceExec.new(orders_schema, probe_batches, partitions: parts)
+              build_exec = QueryFlow::Physical::MemorySourceExec.new(users_schema, build_batches, partitions: 1)
+              join = QueryFlow::Physical::HashJoinExec.new(
+                probe_exec, build_exec, [1], [0], QueryFlow::JoinType::Inner, out_schema, build_left: false
               )
-              plan = parts > 1 ? Colonnade::Physical::CoalescePartitionsExec.new(join) : join
+              plan = parts > 1 ? QueryFlow::Physical::CoalescePartitionsExec.new(join) : join
               total_rows = 0_i64
-              plan.execute(0, Colonnade::TaskContext.new(env)).each_batch do |b|
+              plan.execute(0, QueryFlow::TaskContext.new(env)).each_batch do |b|
                 total_rows += b.row_count
                 b.release
               end
@@ -473,7 +473,7 @@ describe "Colonnade HashJoinExec & SymmetricHashJoinExec" do
   end
 end
 
-private class RaceDetectingMultiPartExec < Colonnade::ExecutionPlan
+private class RaceDetectingMultiPartExec < QueryFlow::ExecutionPlan
   getter schema : Arrow::Schema
   @closed = Atomic(Int32).new(0)
   @race_detected = Atomic(Bool).new(false)
@@ -489,19 +489,19 @@ private class RaceDetectingMultiPartExec < Colonnade::ExecutionPlan
     @race_detected.get
   end
 
-  def boundedness : Colonnade::Boundedness
-    Colonnade::Boundedness::Bounded
+  def boundedness : QueryFlow::Boundedness
+    QueryFlow::Boundedness::Bounded
   end
 
-  def output_partitioning : Colonnade::Partitioning
-    Colonnade::Partitioning::Unknown.new(@partitions)
+  def output_partitioning : QueryFlow::Partitioning
+    QueryFlow::Partitioning::Unknown.new(@partitions)
   end
 
-  def children : Array(Colonnade::ExecutionPlan)
-    [] of Colonnade::ExecutionPlan
+  def children : Array(QueryFlow::ExecutionPlan)
+    [] of QueryFlow::ExecutionPlan
   end
 
-  def execute(partition : Int32, context : Colonnade::TaskContext) : Colonnade::RecordBatchStream
+  def execute(partition : Int32, context : QueryFlow::TaskContext) : QueryFlow::RecordBatchStream
     RaceDetectingStream.new(
       @schema,
       context,
@@ -516,14 +516,14 @@ private class RaceDetectingMultiPartExec < Colonnade::ExecutionPlan
     write_line(io, indent, "RaceDetectingMultiPartExec")
   end
 
-  private class RaceDetectingStream < Colonnade::RecordBatchStream
+  private class RaceDetectingStream < QueryFlow::RecordBatchStream
     @in_next = Atomic(Bool).new(false)
     @stream_closed = Atomic(Bool).new(false)
     @emitted = 0
 
     def initialize(
       @s : Arrow::Schema,
-      @ctx : Colonnade::TaskContext,
+      @ctx : QueryFlow::TaskContext,
       @limit : Int32,
       @should_fail : Bool,
       @closed_counter : Pointer(Atomic(Int32)),
@@ -535,16 +535,16 @@ private class RaceDetectingMultiPartExec < Colonnade::ExecutionPlan
       @s
     end
 
-    def next_message : Colonnade::StreamMessage
-      return Colonnade::EndOfStream.new if @stream_closed.get || @ctx.cancelled?
+    def next_message : QueryFlow::StreamMessage
+      return QueryFlow::EndOfStream.new if @stream_closed.get || @ctx.cancelled?
       @in_next.set(true)
       begin
         sleep 2.milliseconds
-        return Colonnade::EndOfStream.new if @ctx.cancelled?
+        return QueryFlow::EndOfStream.new if @ctx.cancelled?
         if @should_fail && @emitted >= 1
-          raise Colonnade::Error.new("partition 2 boom")
+          raise QueryFlow::Error.new("partition 2 boom")
         end
-        return Colonnade::EndOfStream.new if @emitted >= @limit
+        return QueryFlow::EndOfStream.new if @emitted >= @limit
         @emitted += 1
         pool = @ctx.memory_pool
         Arrow::RecordBatch.new(@s, [
@@ -566,7 +566,7 @@ private class RaceDetectingMultiPartExec < Colonnade::ExecutionPlan
   end
 end
 
-private class FailingPartitionProbeExec < Colonnade::ExecutionPlan
+private class FailingPartitionProbeExec < QueryFlow::ExecutionPlan
   getter schema : Arrow::Schema
 
   def initialize(
@@ -576,23 +576,23 @@ private class FailingPartitionProbeExec < Colonnade::ExecutionPlan
   )
   end
 
-  def boundedness : Colonnade::Boundedness
-    Colonnade::Boundedness::Bounded
+  def boundedness : QueryFlow::Boundedness
+    QueryFlow::Boundedness::Bounded
   end
 
-  def output_partitioning : Colonnade::Partitioning
-    Colonnade::Partitioning::Unknown.new(@batches.size)
+  def output_partitioning : QueryFlow::Partitioning
+    QueryFlow::Partitioning::Unknown.new(@batches.size)
   end
 
-  def children : Array(Colonnade::ExecutionPlan)
-    [] of Colonnade::ExecutionPlan
+  def children : Array(QueryFlow::ExecutionPlan)
+    [] of QueryFlow::ExecutionPlan
   end
 
-  def execute(partition : Int32, context : Colonnade::TaskContext) : Colonnade::RecordBatchStream
+  def execute(partition : Int32, context : QueryFlow::TaskContext) : QueryFlow::RecordBatchStream
     if partition == @fail_partition
-      raise Colonnade::Error.new("probe partition #{partition} failed")
+      raise QueryFlow::Error.new("probe partition #{partition} failed")
     end
-    Colonnade::Physical::MemorySourceExec.new(@schema, [@batches[partition]], partitions: 1).execute(0, context)
+    QueryFlow::Physical::MemorySourceExec.new(@schema, [@batches[partition]], partitions: 1).execute(0, context)
   end
 
   def describe(io : IO, indent : Int32 = 0) : Nil

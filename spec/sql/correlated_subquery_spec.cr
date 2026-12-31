@@ -36,7 +36,7 @@ end
 private def with_tables(&)
   {1, 4}.each do |partitions|
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: partitions))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.default_parallel(memory_pool: pool, target_partitions: partitions))
       table(session, pool, "orders", %w(id cust amt), rows({1, 10, 5}, {2, 10, 7}, {3, 20, 7}, {4, 30, nil}, {5, nil, 1}))
       table(session, pool, "lines", %w(ord supp amt), rows({1, 100, 5}, {1, 101, 9}, {2, 100, 7}, {3, 102, 1}, {3, 102, 2}, {nil, 100, 7}))
       table(session, pool, "supps", %w(supp region), rows({100, 1}, {101, 2}, {102, 1}))
@@ -110,10 +110,10 @@ describe "Correlated subqueries" do
 
   it "rejects unsupported correlation instead of ignoring it" do
     with_tables do |session|
-      expect_raises(Colonnade::UnsupportedError, /only support equality/) do
+      expect_raises(QueryFlow::UnsupportedError, /only support equality/) do
         session.sql("SELECT id FROM orders o WHERE amt = (SELECT MAX(amt) FROM lines l WHERE l.ord < o.id)")
       end
-      expect_raises(Colonnade::SchemaError) do
+      expect_raises(QueryFlow::SchemaError) do
         session.sql("SELECT id FROM orders o WHERE EXISTS (SELECT MAX(l.ord) FROM lines l WHERE l.ord = o.id HAVING COUNT(*) > 1)")
       end
     end
@@ -145,7 +145,7 @@ describe "ORDER BY" do
   it "sorts SELECT DISTINCT by qualified columns and rejects unselected ones" do
     with_tables do |session|
       query(session, "SELECT DISTINCT l.supp AS s FROM lines l ORDER BY l.supp DESC").should eq(rows({102}, {101}, {100}))
-      expect_raises(Colonnade::SchemaError, /must appear in the select list/) do
+      expect_raises(QueryFlow::SchemaError, /must appear in the select list/) do
         session.sql("SELECT DISTINCT l.supp FROM lines l ORDER BY l.ord")
       end
     end

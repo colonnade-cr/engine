@@ -5,7 +5,7 @@ private def make_changelog_batch(
   pool : Arrow::MemoryPool,
   regions : Array(String),
   amounts : Array(Float64),
-  ops : Array(Colonnade::ChangelogOp)? = nil,
+  ops : Array(QueryFlow::ChangelogOp)? = nil,
 ) : Arrow::RecordBatch
   ops_arr = ops ? Arrow::Int8Array.from_values(ops.map(&.value), pool: pool) : nil
   Arrow::RecordBatch.new(
@@ -20,7 +20,7 @@ private def make_changelog_batch(
   )
 end
 
-describe "Colonnade Stateful Streaming Changelog / Retraction (EMIT CHANGES)" do
+describe "QueryFlow Stateful Streaming Changelog / Retraction (EMIT CHANGES)" do
   orders_schema = Arrow::Schema.new([
     Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
     Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
@@ -29,9 +29,9 @@ describe "Colonnade Stateful Streaming Changelog / Retraction (EMIT CHANGES)" do
   it "emits +I, -U/+U updates, and -D deletions on an unbounded stream and recovers MIN/MAX on retraction" do
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("changelog-spec", maximum: 2)
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
 
-      ch = Channel(Colonnade::StreamMessage).new(8)
+      ch = Channel(QueryFlow::StreamMessage).new(8)
       session.register_stream("orders", orders_schema, ch)
 
       ctx.spawn do
@@ -40,10 +40,10 @@ describe "Colonnade Stateful Streaming Changelog / Retraction (EMIT CHANGES)" do
         # 2. Insert (east, 25.0) -> -U (10.0, 10.0, 1), +U (35.0, 25.0, 2)
         ch.send(make_changelog_batch(orders_schema, pool, ["east"], [25.0]))
         # 3. Retract (east, 25.0) -> MAX recovers back to 10.0! -U (35.0, 25.0, 2), +U (10.0, 10.0, 1)
-        ch.send(make_changelog_batch(orders_schema, pool, ["east"], [25.0], [Colonnade::ChangelogOp::Delete]))
+        ch.send(make_changelog_batch(orders_schema, pool, ["east"], [25.0], [QueryFlow::ChangelogOp::Delete]))
         # 4. Retract (east, 10.0) -> group becomes empty -> -D (10.0, 10.0, 1)
-        ch.send(make_changelog_batch(orders_schema, pool, ["east"], [10.0], [Colonnade::ChangelogOp::Delete]))
-        ch.send(Colonnade::EndOfStream.new)
+        ch.send(make_changelog_batch(orders_schema, pool, ["east"], [10.0], [QueryFlow::ChangelogOp::Delete]))
+        ch.send(QueryFlow::EndOfStream.new)
       end
 
       sql = <<-SQL
@@ -55,7 +55,7 @@ describe "Colonnade Stateful Streaming Changelog / Retraction (EMIT CHANGES)" do
 
       events = [] of {String, String, Float64, Float64, Int64}
       stream = session.execute_stream(session.sql(sql))
-      mv = Colonnade::MaterializedView.new(stream.schema)
+      mv = QueryFlow::MaterializedView.new(stream.schema)
 
       stream.each_batch do |b|
         begin
@@ -66,7 +66,7 @@ describe "Colonnade Stateful Streaming Changelog / Retraction (EMIT CHANGES)" do
           mx = b["max_amt"].as(Arrow::Float64Array)
           cnt = b["cnt"].as(Arrow::Int64Array)
           b.row_count.times do |i|
-            op = Colonnade::ChangelogOp.from_value(ops.raw_value(i))
+            op = QueryFlow::ChangelogOp.from_value(ops.raw_value(i))
             events << {op.tag, reg[i].not_nil!, tot[i].not_nil!, mx[i].not_nil!, cnt[i].not_nil!}
           end
         ensure
@@ -92,16 +92,16 @@ describe "Colonnade Stateful Streaming Changelog / Retraction (EMIT CHANGES)" do
   it "chains two EMIT CHANGES aggregations via SQL CTE and keeps MaterializedView exact" do
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("chained-changelog", maximum: 2)
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
 
-      ch = Channel(Colonnade::StreamMessage).new(8)
+      ch = Channel(QueryFlow::StreamMessage).new(8)
       session.register_stream("orders", orders_schema, ch)
 
       ctx.spawn do
         ch.send(make_changelog_batch(orders_schema, pool, ["east", "west"], [10.0, 20.0]))
         ch.send(make_changelog_batch(orders_schema, pool, ["east"], [30.0]))
-        ch.send(make_changelog_batch(orders_schema, pool, ["west"], [20.0], [Colonnade::ChangelogOp::Delete]))
-        ch.send(Colonnade::EndOfStream.new)
+        ch.send(make_changelog_batch(orders_schema, pool, ["west"], [20.0], [QueryFlow::ChangelogOp::Delete]))
+        ch.send(QueryFlow::EndOfStream.new)
       end
 
       # Stage 1 computes live per-region totals; Stage 2 computes grand total & active region count
@@ -119,7 +119,7 @@ describe "Colonnade Stateful Streaming Changelog / Retraction (EMIT CHANGES)" do
       SQL
 
       stream = session.execute_stream(session.sql(sql))
-      mv = Colonnade::MaterializedView.new(stream.schema)
+      mv = QueryFlow::MaterializedView.new(stream.schema)
       mv.consume(stream)
 
       # Final live state: east=40.0, west deleted -> grand_total=40.0, active_regions=1!
@@ -133,18 +133,18 @@ describe "Colonnade Stateful Streaming Changelog / Retraction (EMIT CHANGES)" do
   it "runs 4-partition parallel EMIT CHANGES with HAVING and matches batch SQL oracle" do
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("par-changelog", maximum: 4)
-      session = Colonnade::Session.new(
-        Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx, target_partitions: 4)
+      session = QueryFlow::Session.new(
+        QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx, target_partitions: 4)
       )
 
-      ch = Channel(Colonnade::StreamMessage).new(8)
+      ch = Channel(QueryFlow::StreamMessage).new(8)
       session.register_stream("orders", orders_schema, ch)
 
       ctx.spawn do
         ch.send(make_changelog_batch(orders_schema, pool, ["east", "west", "north", "south"], [10.0, 50.0, 5.0, 30.0]))
         ch.send(make_changelog_batch(orders_schema, pool, ["east", "north"], [25.0, 10.0]))
-        ch.send(make_changelog_batch(orders_schema, pool, ["south"], [30.0], [Colonnade::ChangelogOp::Delete]))
-        ch.send(Colonnade::EndOfStream.new)
+        ch.send(make_changelog_batch(orders_schema, pool, ["south"], [30.0], [QueryFlow::ChangelogOp::Delete]))
+        ch.send(QueryFlow::EndOfStream.new)
       end
 
       sql = <<-SQL
@@ -156,7 +156,7 @@ describe "Colonnade Stateful Streaming Changelog / Retraction (EMIT CHANGES)" do
       SQL
 
       stream = session.execute_stream(session.sql(sql))
-      mv = Colonnade::MaterializedView.new(stream.schema)
+      mv = QueryFlow::MaterializedView.new(stream.schema)
       mv.consume(stream)
 
       # east: 10+25=35 (avg=17.5) >= 20 -> IN

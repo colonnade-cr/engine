@@ -1,6 +1,6 @@
 require "../spec_helper"
 
-describe "Colonnade SQL Frontend, Catalogs & Vectorized UDFs" do
+describe "QueryFlow SQL Frontend, Catalogs & Vectorized UDFs" do
   sales_schema = Arrow::Schema.new([
     Arrow::Field.new("ts", Arrow::DataType.timestamp, nullable: false),
     Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: true),
@@ -21,7 +21,7 @@ describe "Colonnade SQL Frontend, Catalogs & Vectorized UDFs" do
 
   it "executes full analytical SQL with WHERE, GROUP BY, HAVING, CASE, IS NOT NULL, ORDER BY, LIMIT" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       batch = Arrow::RecordBatch.new(sales_schema, [
         Arrow::Int64Array.from_values([1_i64, 2_i64, 3_i64, 4_i64, 5_i64], pool: pool, data_type: Arrow::DataType.timestamp),
         Arrow::Utf8ViewArray.from_nullable(["east", "west", "east", "north", nil], pool: pool),
@@ -62,7 +62,7 @@ describe "Colonnade SQL Frontend, Catalogs & Vectorized UDFs" do
 
   it "supports CTEs, multi-schema catalogs, JOINs, vectorized ScalarUDFs, and EXPLAIN VERBOSE" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       session.register_schema("analytics")
 
       users_schema = Arrow::Schema.new([
@@ -125,9 +125,9 @@ describe "Colonnade SQL Frontend, Catalogs & Vectorized UDFs" do
   it "executes streaming SQL TUMBLE window TVF over an unbounded ChannelTable" do
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("sql-tumble-spec", maximum: 2)
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
 
-      ch = Channel(Colonnade::StreamMessage).new(8)
+      ch = Channel(QueryFlow::StreamMessage).new(8)
       session.register_stream("events", sales_schema, ch)
 
       ctx.spawn do
@@ -138,9 +138,9 @@ describe "Colonnade SQL Frontend, Catalogs & Vectorized UDFs" do
           Arrow::Int64Array.from_values([1_i64, 1_i64, 1_i64], pool: pool),
         ] of Arrow::ColumnArray)
         ch.send(b1)
-        ch.send(Colonnade::Watermark.new(10_i64))
-        ch.send(Colonnade::Watermark.new(20_i64))
-        ch.send(Colonnade::EndOfStream.new)
+        ch.send(QueryFlow::Watermark.new(10_i64))
+        ch.send(QueryFlow::Watermark.new(20_i64))
+        ch.send(QueryFlow::EndOfStream.new)
       end
 
       sql = <<-SQL
@@ -170,7 +170,7 @@ describe "Colonnade SQL Frontend, Catalogs & Vectorized UDFs" do
   it "compiles streaming SQL BETWEEN interval JOIN into SymmetricHashJoinExec with IntervalBound" do
     with_checked_pool do |pool|
       ctx = Fiber::ExecutionContext::Parallel.new("sql-iv-join", maximum: 2)
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
 
       clicks_schema = Arrow::Schema.new([
         Arrow::Field.new("click_ts", Arrow::DataType.timestamp, nullable: false),
@@ -182,8 +182,8 @@ describe "Colonnade SQL Frontend, Catalogs & Vectorized UDFs" do
         Arrow::Field.new("campaign", Arrow::DataType.utf8_view, nullable: false),
       ])
 
-      c_ch = Channel(Colonnade::StreamMessage).new(4)
-      i_ch = Channel(Colonnade::StreamMessage).new(4)
+      c_ch = Channel(QueryFlow::StreamMessage).new(4)
+      i_ch = Channel(QueryFlow::StreamMessage).new(4)
       session.register_stream("clicks", clicks_schema, c_ch)
       session.register_stream("impressions", imps_schema, i_ch)
 
@@ -192,7 +192,7 @@ describe "Colonnade SQL Frontend, Catalogs & Vectorized UDFs" do
           Arrow::Int64Array.from_values([15_i64, 40_i64], pool: pool, data_type: Arrow::DataType.timestamp),
           Arrow::Int64Array.from_values([1_i64, 1_i64], pool: pool),
         ] of Arrow::ColumnArray))
-        c_ch.send(Colonnade::EndOfStream.new)
+        c_ch.send(QueryFlow::EndOfStream.new)
       end
 
       ctx.spawn do
@@ -201,7 +201,7 @@ describe "Colonnade SQL Frontend, Catalogs & Vectorized UDFs" do
           Arrow::Int64Array.from_values([1_i64], pool: pool),
           Arrow::Utf8ViewArray.from_values(["launch"], pool: pool),
         ] of Arrow::ColumnArray))
-        i_ch.send(Colonnade::EndOfStream.new)
+        i_ch.send(QueryFlow::EndOfStream.new)
       end
 
       sql = <<-SQL
@@ -226,7 +226,7 @@ describe "Colonnade SQL Frontend, Catalogs & Vectorized UDFs" do
 
   it "supports PERCENTILE, MEDIAN, and COALESCE in SQL queries (including empty tables)" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       schema = Arrow::Schema.new([
         Arrow::Field.new("v", Arrow::DataType.int64, nullable: false),
       ])
@@ -257,7 +257,7 @@ describe "Colonnade SQL Frontend, Catalogs & Vectorized UDFs" do
 
   it "supports positional GROUP BY 1, 2, SELECT alias GROUP BY, and positional ORDER BY" do
     with_checked_pool do |pool|
-      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+      session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
       schema = Arrow::Schema.new([
         Arrow::Field.new("http_request_method", Arrow::DataType.utf8_view, nullable: true),
         Arrow::Field.new("http_method", Arrow::DataType.utf8_view, nullable: true),

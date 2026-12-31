@@ -1,4 +1,4 @@
-name: colonnade-engine
+name: queryflow-engine
 version: 0.1.0
 
 authors:
@@ -6,14 +6,14 @@ authors:
 
 description: |
   Core streaming & analytical SQL query engine, logical/physical optimizers,
-  stateful operators, changelog/EMIT CHANGES, catalogs, CSV/QIPC I/O, and typed streams for Colonnade.
+  stateful operators, changelog/EMIT CHANGES, catalogs, CSV/QIPC I/O, and typed streams for QueryFlow.
 
 crystal: '>= 1.22.0'
 license: MIT
 
 dependencies:
-  colonnade-common:
-    github: colonnade-cr/common
+  queryflow-common:
+    github: queryflow-cr/common
     branch: main
   arrow-ipc:
     github: arrow-cr/arrow-ipc
