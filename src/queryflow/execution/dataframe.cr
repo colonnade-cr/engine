@@ -11,7 +11,7 @@ module QueryFlow
   # ```
   # df = session.dataframe("sales")
   #   .filter(QueryFlow.col("amount") > 10.0)
-  #   .aggregate(["region"], [QueryFlow::AggregateExpr.sum(QueryFlow.col("amount")).alias("revenue")])
+  #   .aggregate(["region"], [QueryFlow.col("amount").sum.alias("revenue")])
   #   .sort(QueryFlow::SortExpr.new(QueryFlow.col("revenue"), asc: false))
   #
   # puts df.show(10)
