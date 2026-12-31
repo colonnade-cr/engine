@@ -195,23 +195,46 @@ module QueryFlow
     # Callers must release each returned batch when finished.
     #
     # ```
-    # batches = session.dataframe("sales").filter(QueryFlow.col("amount") > 0.0).collect
-    # batches.each(&.release)
+    # session.dataframe("sales").filter(QueryFlow.col("amount") > 0.0).each_batch do |batch|
+    #   puts batch.row_count
+    # end
     # ```
     def collect : Array(Arrow::RecordBatch)
       @session.collect(@builder)
     end
 
-    # Executes the DataFrame and returns the total row count, releasing all batches.
+    # Scoped block form of `#collect`: collects all batches, yields them to the block,
+    # and deterministically releases every batch when the block exits.
+    def collect(& : Array(Arrow::RecordBatch) -> U) : U forall U
+      @session.collect(@builder) { |batches| yield batches }
+    end
+
+    # Opens a scoped `Arrow::BatchCursor` (`Iterator(Arrow::LeasedBatch)`) over this
+    # DataFrame, releasing each batch back to the `MemoryPool` before pulling the next.
+    def with_batches(
+      cancellation : CancellationToken = CancellationToken.new,
+      & : Arrow::BatchCursor -> U
+    ) : U forall U
+      @session.with_batches(@builder, cancellation: cancellation) { |cursor| yield cursor }
+    end
+
+    # Lazily iterates over this DataFrame as scoped `Arrow::LeasedBatch`es,
+    # automatically releasing each batch after its iteration and closing the stream on exit.
+    def each_batch(
+      cancellation : CancellationToken = CancellationToken.new,
+      & : Arrow::LeasedBatch ->
+    ) : Nil
+      @session.each_batch(@builder, cancellation: cancellation) { |lease| yield lease }
+    end
+
+    # Executes the DataFrame and returns the total row count in O(1) memory,
+    # releasing each batch as it streams through.
     def count : Int64
-      total = 0_i64
-      batches = collect
-      begin
-        batches.each { |b| total += b.row_count.to_i64 }
-      ensure
-        batches.each(&.release)
+      with_batches do |cursor|
+        total = 0_i64
+        cursor.each { |b| total += b.row_count.to_i64 }
+        total
       end
-      total
     end
 
     # Formats up to `limit` rows as a readable ASCII table and optionally prints
