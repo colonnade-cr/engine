@@ -26,32 +26,24 @@ dependencies:
 **Native prerequisites:**
 - `libssl-dev` (via `object-store` HTTPS support)
 - `libzstd-dev` and `pkg-config` (via `arrow-parquet`, `arrow-vortex`, `arrow-avro`, and `arrow-orc`)
-- `lld` (Linux only; Crystal uses it by itself once it is installed). GNU ld takes Crystal method names with an `@` for versioned symbols and can hold only 32,767 of them. A program with more, such as a debug build of the engine specs, then fails to start with `symbol lookup error: undefined symbol: dl_iterate_phdr`
-- Rust toolchain (`cargo` / `rustc`) for building `arrow-vortex`'s static `pco_shim` (`postinstall` runs `make -C native`)
 
 ## Quick Example
 
 ```crystal
 require "queryflow-engine"
 
-pool = Arrow::MemoryPool.new
-session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
-
 QueryFlow.define_schema RegionSummary, region: String, revenue: Float64
 
-schema = Arrow::Schema.new([
-  Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
-  Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
-])
-batch = Arrow::RecordBatch.new(schema, [
-  Arrow::Utf8ViewArray.from_values(["east", "west", "east"], pool: pool),
-  Arrow::Float64Array.from_values([10.0, 25.0, 15.0], pool: pool),
-] of Arrow::ColumnArray)
-session.register_batches("sales", schema, [batch])
+QueryFlow::Session.open do |session|
+  session.register("sales",
+    region: ["east", "west", "east"],
+    amount: [10.0, 25.0, 15.0],
+  )
 
-plan = session.sql("SELECT region, SUM(amount) AS revenue FROM sales GROUP BY region ORDER BY revenue DESC")
-session.stream_typed(RegionSummary, plan).each do |row|
-  puts "#{row.region}: #{row.revenue}"
+  plan = session.sql("SELECT region, SUM(amount) AS revenue FROM sales GROUP BY region ORDER BY revenue DESC, region")
+  session.stream_typed(RegionSummary, plan).each do |row|
+    puts "#{row.region}: #{row.revenue}"
+  end
 end
 ```
 
