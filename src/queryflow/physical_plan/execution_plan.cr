@@ -89,6 +89,17 @@ module QueryFlow
       end
       out
     end
+
+    # Scoped block form of `#collect_batches`: collects all remaining batches, yields
+    # them to the block, and deterministically releases every batch on exit.
+    def collect_batches(& : Array(Arrow::RecordBatch) -> U) : U forall U
+      batches = collect_batches
+      begin
+        yield batches
+      ensure
+        batches.each(&.release)
+      end
+    end
   end
 
   # Adapts any pure `Arrow::BatchStream` into a `QueryFlow::RecordBatchStream`.

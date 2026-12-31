@@ -369,6 +369,8 @@ module QueryFlow
     @udtfs : Hash(String, TableFunction)
     @external_formats : Hash(String, ExternalFormatHandler)
     @copy_writers : Hash(String, CopyWriterHandler)
+    @owned_cleanups = [] of Proc(Nil)
+    @closed = false
 
     # Creates a new `Session` with an isolated default catalog (`queryflow.public`),
     # logical/physical optimizers, object-store registry, and SQL dialect.
@@ -393,6 +395,78 @@ module QueryFlow
       @copy_writers = {} of String => CopyWriterHandler
       register_builtin_external_formats
       ensure_information_schema! if @config.information_schema?
+    end
+
+    # Opens a scoped `Session`, yields it to the block, and guarantees `#close`
+    # when the block exits (releasing session-owned tables and trimming cached
+    # `MemoryPool` slabs).
+    #
+    # ```
+    # QueryFlow::Session.open do |session|
+    #   session.register("sales", region: ["east", "west"], amount: [10.0, 25.0])
+    #   session.each_batch("SELECT region, SUM(amount) FROM sales GROUP BY region") do |batch|
+    #     puts batch.row_count
+    #   end
+    # end
+    # ```
+    def self.open(
+      runtime_env : RuntimeEnv = RuntimeEnv.new,
+      optimizer : LogicalOptimizer = LogicalOptimizer.default,
+      planner : PhysicalPlanner = PhysicalPlanner.new,
+      physical_optimizer : PhysicalOptimizer = PhysicalOptimizer.default,
+      object_stores : IOStore::ObjectStoreRegistry = IOStore::ObjectStoreRegistry.new,
+      default_catalog_name : String = "queryflow",
+      default_schema_name : String = "public",
+      dialect : SqlParser::SqlDialect = SqlParser::StreamingDialect.new,
+      config : SessionConfig = SessionConfig.new,
+      & : Session -> U
+    ) : U forall U
+      session = new(
+        runtime_env: runtime_env,
+        optimizer: optimizer,
+        planner: planner,
+        physical_optimizer: physical_optimizer,
+        object_stores: object_stores,
+        default_catalog_name: default_catalog_name,
+        default_schema_name: default_schema_name,
+        dialect: dialect,
+        config: config,
+      )
+      begin
+        yield session
+      ensure
+        session.close
+      end
+    end
+
+    # Releases all tables/resources owned by this session (registered via `#register`,
+    # `#register_batches`, or `#register_owned`) in reverse order and trims cached
+    # slabs from `#memory_pool`. Idempotent.
+    def close : Nil
+      cleanups = @mutex.write do
+        return if @closed
+        @closed = true
+        list = @owned_cleanups.dup
+        @owned_cleanups.clear
+        list
+      end
+
+      first_error : Exception? = nil
+      while cleanup = cleanups.pop?
+        begin
+          cleanup.call
+        rescue ex
+          first_error ||= ex
+        end
+      end
+
+      memory_pool.trim_cache
+      raise first_error if first_error
+    end
+
+    # Returns `true` if `#close` has already been called on this session.
+    def closed? : Bool
+      @mutex.read { @closed }
     end
 
     private def register_builtin_external_formats : Nil
@@ -554,14 +628,52 @@ module QueryFlow
     end
 
     # Registers an in-memory `MemoryTable` populated with `batches` under `name`.
+    # Registers `provider` under `name` AND transfers its cleanup lifetime to this
+    # session so `#close` (or `Session.open` exit) releases/closes it automatically.
+    def register_owned(name : String, provider : T) : T forall T
+      register_table(name, provider)
+      {% if T.has_method?(:release) %}
+        @mutex.write { @owned_cleanups << -> { provider.release; nil } }
+      {% elsif T.has_method?(:close) %}
+        @mutex.write { @owned_cleanups << -> { provider.close; nil } }
+      {% end %}
+      provider
+    end
+
+    # Registers an in-memory table built directly from Crystal arrays (`Arrow::RecordBatch.from`)
+    # using this session's `#memory_pool`, owned by the session and released on `#close`.
+    def register(
+      name : String,
+      columns : NamedTuple,
+      schema : Arrow::Schema? = nil,
+    ) : MemoryTable
+      batch = Arrow::RecordBatch.from(columns, pool: memory_pool, schema: schema)
+      register_batches(name, batch.schema, [batch])
+    end
+
+    # Registers an in-memory table built from keyword-argument Crystal arrays using
+    # this session's `#memory_pool`, owned by the session and released on `#close`.
+    #
+    # ```
+    # session.register("sales", region: ["east", "west"], amount: [10.0, 25.0])
+    # ```
+    def register(
+      name : String,
+      schema : Arrow::Schema? = nil,
+      **columns,
+    ) : MemoryTable
+      register(name, columns, schema: schema)
+    end
+
+    # Registers a `MemoryTable` backed by `batches` under `name`, owned by this session
+    # and released on `#close`.
     def register_batches(
       name : String,
       schema : Arrow::Schema,
       batches : Array(Arrow::RecordBatch),
     ) : MemoryTable
       tbl = MemoryTable.new(schema, batches)
-      register_table(name, tbl)
-      tbl
+      register_owned(name, tbl)
     end
 
     # Registers an unbounded streaming `ChannelTable` fed by `channel` under `name`.
@@ -1036,6 +1148,65 @@ module QueryFlow
     # Callers own the returned batches and must call `#release` on each batch.
     def collect(plan : LogicalPlan | LogicalPlanBuilder) : Array(Arrow::RecordBatch)
       execute_stream(plan).collect_batches
+    end
+
+    # Scoped block form of `#collect`: executes `plan`, yields all collected
+    # `Arrow::RecordBatch`es to the block, and deterministically releases every
+    # batch when the block exits.
+    def collect(plan : LogicalPlan | LogicalPlanBuilder, & : Array(Arrow::RecordBatch) -> U) : U forall U
+      execute_stream(plan).collect_batches { |batches| yield batches }
+    end
+
+    # Scoped block form of `#collect` for a SQL string: executes `sql`, yields all
+    # collected `Arrow::RecordBatch`es, and deterministically releases them on exit.
+    def collect(sql : String, & : Array(Arrow::RecordBatch) -> U) : U forall U
+      execute_sql_stream(sql).collect_batches { |batches| yield batches }
+    end
+
+    # Opens a scoped `Arrow::BatchCursor` (`Iterator(Arrow::LeasedBatch)`) over `plan`.
+    # Each batch is automatically released back to `#memory_pool` before the next batch
+    # is pulled, and the stream is always closed on exit (normal, `break`, or exception).
+    def with_batches(
+      plan : LogicalPlan | LogicalPlanBuilder,
+      cancellation : CancellationToken = CancellationToken.new,
+      & : Arrow::BatchCursor -> U
+    ) : U forall U
+      execute_stream(plan, cancellation).with_batches { |cursor| yield cursor }
+    end
+
+    # Opens a scoped `Arrow::BatchCursor` (`Iterator(Arrow::LeasedBatch)`) over `sql`.
+    def with_batches(
+      sql : String,
+      dialect : SqlParser::SqlDialect = self.dialect,
+      cancellation : CancellationToken = CancellationToken.new,
+      & : Arrow::BatchCursor -> U
+    ) : U forall U
+      execute_sql_stream(sql, dialect: dialect, cancellation: cancellation).with_batches { |cursor| yield cursor }
+    end
+
+    # Lazily streams `plan` as scoped `Arrow::LeasedBatch`es, releasing each batch
+    # back to `#memory_pool` before pulling the next and closing the stream on exit.
+    def each_batch(
+      plan : LogicalPlan | LogicalPlanBuilder,
+      cancellation : CancellationToken = CancellationToken.new,
+      & : Arrow::LeasedBatch ->
+    ) : Nil
+      with_batches(plan, cancellation: cancellation) do |cursor|
+        cursor.each { |lease| yield lease }
+      end
+    end
+
+    # Lazily streams `sql` as scoped `Arrow::LeasedBatch`es, releasing each batch
+    # back to `#memory_pool` before pulling the next and closing the stream on exit.
+    def each_batch(
+      sql : String,
+      dialect : SqlParser::SqlDialect = self.dialect,
+      cancellation : CancellationToken = CancellationToken.new,
+      & : Arrow::LeasedBatch ->
+    ) : Nil
+      with_batches(sql, dialect: dialect, cancellation: cancellation) do |cursor|
+        cursor.each { |lease| yield lease }
+      end
     end
 
     # Extension hook overridden by `queryflow-metrics` to execute `EXPLAIN ANALYZE`.
