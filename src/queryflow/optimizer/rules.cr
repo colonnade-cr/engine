@@ -1504,31 +1504,34 @@ module QueryFlow
       end
 
       private def contains_volatile?(expr : LogicalExpr) : Bool
-        found = false
-        expr.transform_up do |n|
-          if n.is_a?(ScalarUdfExpr) && n.udf.volatile?
-            found = true
-          end
-          n
-        end
-        found
+        return true if expr.is_a?(ScalarUdfExpr) && expr.udf.volatile?
+        expr.children.any? { |c| contains_volatile?(c) }
+      end
+
+      private def expr_key(expr : LogicalExpr, cache : Hash(UInt64, String)) : String
+        cache[expr.object_id] ||= expr.to_s
       end
 
       private def count_subexprs(
         expr : LogicalExpr,
         counts : Hash(String, Int32),
         expr_by_key : Hash(String, LogicalExpr),
-      ) : Nil
-        if eligible_cse?(expr) && !contains_volatile?(expr)
-          k = expr.to_s
+        key_cache : Hash(UInt64, String) = {} of UInt64 => String,
+      ) : Bool
+        has_volatile = expr.is_a?(ScalarUdfExpr) && expr.udf.volatile?
+        expr.children.each do |c|
+          has_volatile = true if count_subexprs(c, counts, expr_by_key, key_cache)
+        end
+        if !has_volatile && eligible_cse?(expr)
+          k = expr_key(expr, key_cache)
           counts[k] += 1
           expr_by_key[k] ||= expr
         end
-        expr.children.each { |c| count_subexprs(c, counts, expr_by_key) }
+        has_volatile
       end
 
       private def count_occurrences(expr : LogicalExpr, key : String) : Int32
-        if expr.to_s == key
+        if eligible_cse?(expr) && expr.to_s == key
           return 1
         end
         total = 0
@@ -1548,9 +1551,9 @@ module QueryFlow
       end
 
       private def replace_key(expr : LogicalExpr, key : String, col_name : String) : LogicalExpr
-        return ColumnExpr.new(col_name) if expr.to_s == key
+        return ColumnExpr.new(col_name) if eligible_cse?(expr) && expr.to_s == key
         expr.transform_up do |n|
-          n.to_s == key ? ColumnExpr.new(col_name) : n
+          (eligible_cse?(n) && n.to_s == key) ? ColumnExpr.new(col_name) : n
         end
       end
     end
