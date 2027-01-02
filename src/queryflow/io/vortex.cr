@@ -996,6 +996,8 @@ module QueryFlow
         @late_single_eq_bytes : Bytes? = nil
         @late_single_contains_col : Int32? = nil
         @late_single_contains_bytes : Bytes? = nil
+        @match_rows_scratch = [] of UInt32
+        @chunk_match_rows_scratch = [] of UInt32
 
         def initialize(
           @store,
@@ -1340,12 +1342,13 @@ module QueryFlow
               end
 
               mask_arr = pred.evaluate(filter_batch, @pool)
-              match_rows = [] of UInt32
+              match_rows = @match_rows_scratch
+              match_rows.clear
               begin
                 if mask_arr.is_a?(Arrow::ConstantArray)
                   inner = mask_arr.value
                   if !inner.null?(0) && inner.as(Arrow::BooleanArray).raw_value(0)
-                    match_rows = Array(UInt32).new(rc) { |r| r.to_u32 }
+                    rc.times { |r| match_rows << r.to_u32 }
                   end
                 else
                   ba = mask_arr.as(Arrow::BooleanArray)
@@ -1371,14 +1374,14 @@ module QueryFlow
                 rem = (f - @emitted).to_i32
                 return nil if rem <= 0
                 if match_rows.size > rem
-                  match_rows = match_rows[0, rem]
+                  match_rows.truncate(0, rem)
                 end
               end
 
               if h = hint
                 cap = h.to_i32
                 if match_rows.size > cap
-                  match_rows = match_rows[0, cap]
+                  match_rows.truncate(0, cap)
                   @chunk_cursor = cur + match_rows.last.to_i64 + 1_i64
                   if @chunk_cursor >= e
                     @chunk_pos += 1
@@ -1413,7 +1416,13 @@ module QueryFlow
 
               sel = Arrow::SelectionVector.from_indices(match_rows, pool: @pool)
               chunk_offset = (cur - s).to_u32
-              chunk_match_rows = chunk_offset == 0_u32 ? match_rows : match_rows.map { |r| r + chunk_offset }
+              chunk_match_rows = if chunk_offset == 0_u32
+                                   match_rows
+                                 else
+                                   @chunk_match_rows_scratch.clear
+                                   match_rows.each { |r| @chunk_match_rows_scratch << (r + chunk_offset) }
+                                   @chunk_match_rows_scratch
+                                 end
               chunk_sel = chunk_offset == 0_u32 ? sel : Arrow::SelectionVector.from_indices(chunk_match_rows, pool: @pool)
               out_cols = Array(Arrow::ColumnArray).new(@col_indices.size)
               begin
