@@ -20,12 +20,14 @@ module QueryFlow
       @groups.unsafe_fetch(group) << value unless value.nan?
     end
 
+    # Ensures internal storage has slots allocated for at least `total_groups` groups.
     def reserve(total_groups : Int32) : Nil
       while @groups.size < total_groups
         @groups << [] of Float64
       end
     end
 
+    # Removes all stored group sample arrays, resetting the container to empty.
     def clear : Nil
       @groups.clear
     end

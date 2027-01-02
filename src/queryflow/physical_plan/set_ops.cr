@@ -64,6 +64,7 @@ module QueryFlow
         left + right if left && right
       end
 
+      # Returns `true` when this union can execute partitions in parallel (bounded `UNION ALL`).
       private def parallel? : Bool
         @all && boundedness.bounded?
       end
@@ -110,7 +111,10 @@ module QueryFlow
         @right.describe(io, indent + 1)
       end
 
+      # Sequential stream that drains input streams in order, coercing each batch
+      # to `#schema` and optionally deduplicating rows for `UNION` (`all == false`).
       private class UnionStream < RecordBatchStream
+        # Output `Arrow::Schema` emitted by this stream.
         getter schema : Arrow::Schema
         @inputs : Array(RecordBatchStream)
         @all : Bool
@@ -122,10 +126,12 @@ module QueryFlow
         @seen : QueryFlow::FlatGroupTable? = nil
         @closed = false
 
+        # Creates a `UnionStream` over `inputs` producing batches with `schema`.
         def initialize(@inputs, @schema, @all, @pool, @cancellation, @preserve_dictionary = false)
           @seen = @all ? nil : QueryFlow::FlatGroupTable.new(64, pool: @pool)
         end
 
+        # Returns the next coerced (and optionally deduplicated) batch or control message.
         def next_message : StreamMessage
           return EndOfStream.new if @closed
 
@@ -164,6 +170,7 @@ module QueryFlow
           end
         end
 
+        # Closes all input streams and releases any deduplication hash table.
         def close : Nil
           return if @closed
           @closed = true
@@ -171,6 +178,7 @@ module QueryFlow
           @inputs.each(&.close)
         end
 
+        # Releases the deduplication hash table if allocated.
         private def release_seen : Nil
           @seen.try(&.release)
           @seen = nil
@@ -394,6 +402,7 @@ module QueryFlow
 
     # Rows of `left` that also are (`INTERSECT`), or are not (`EXCEPT`), in `right`.
     private class SetMembershipStream < RecordBatchStream
+      # Coerced output `Arrow::Schema` emitted by this stream.
       getter schema : Arrow::Schema
       @left : RecordBatchStream
       @right : RecordBatchStream
@@ -408,9 +417,11 @@ module QueryFlow
       @closed = false
       @done = false
 
+      # Creates a stream evaluating `INTERSECT` (`except: false`) or `EXCEPT` (`except: true`).
       def initialize(@left, @right, @schema, @all, @pool, @cancellation, *, @except)
       end
 
+      # Lazily materializes `#right` on the first call, then streams filtered batches from `#left`.
       def next_message : StreamMessage
         return EndOfStream.new if @closed || @done
         table = @table || build_right
@@ -434,6 +445,7 @@ module QueryFlow
         end
       end
 
+      # Closes both input streams and releases the right-side hash table.
       def close : Nil
         return if @closed
         @closed = true
@@ -442,6 +454,8 @@ module QueryFlow
         @right.close
       end
 
+      # Materializes all coerced rows of `#right` into a `FlatGroupTable` with
+      # multiplicity counts when needed for `ALL` or `INTERSECT` semantics.
       private def build_right : QueryFlow::FlatGroupTable
         table = QueryFlow::FlatGroupTable.new(64, pool: @pool)
         @table = table
@@ -476,6 +490,7 @@ module QueryFlow
         raw.release
       end
 
+      # Filters `batch` against `table` according to `INTERSECT`/`EXCEPT` and `ALL`/distinct semantics.
       private def filter(batch : Arrow::RecordBatch, table : QueryFlow::FlatGroupTable) : Arrow::RecordBatch?
         return nil if table.empty? && !@except
         SetOpHelper.select_rows(batch, @pool) do |bytes, size, hash|
@@ -490,6 +505,7 @@ module QueryFlow
         end
       end
 
+      # Releases the right-side hash table if allocated.
       private def release_table : Nil
         @table.try(&.release)
         @table = nil
@@ -498,6 +514,7 @@ module QueryFlow
 
     # Shared helpers for set operation partitioning, type coercion and deduplication.
     private module SetOpHelper
+      # Builds `PhysicalColumn` expressions for every column in `schema`.
       def self.columns(schema : Arrow::Schema) : Array(PhysicalExpr)
         Array(PhysicalExpr).new(schema.size) do |i|
           field = schema[i]
@@ -505,6 +522,9 @@ module QueryFlow
         end
       end
 
+      # Computes the required input distributions for `left` and `right`: hash
+      # partitioned by all columns when schemas share identical types, or single
+      # partition when type coercion is required.
       def self.required_distribution(left : ExecutionPlan, right : ExecutionPlan, schema : Arrow::Schema) : Array(Distribution)
         inputs = {left, right}
         # Equal values of different types have different hashes.
@@ -516,6 +536,7 @@ module QueryFlow
         end.to_a
       end
 
+      # Returns the output partitioning for a binary set operation over `left` and `right`.
       def self.output_partitioning(left : ExecutionPlan, right : ExecutionPlan) : Partitioning
         partitioning = left.output_partitioning
         return partitioning if partitioning.is_a?(Partitioning::Hash) && right.output_partitions == partitioning.partition_count
@@ -568,6 +589,8 @@ module QueryFlow
         end
       end
 
+      # Compacts `raw` if filtered and casts any columns whose types differ from
+      # `target_schema`, returning a newly owned `RecordBatch`.
       def self.coerce_batch(
         raw : Arrow::RecordBatch,
         target_schema : Arrow::Schema,
@@ -603,6 +626,8 @@ module QueryFlow
         end
       end
 
+      # Inserts rows of `batch` into `tbl` and returns a new `RecordBatch`
+      # containing only first-seen rows, or `nil` if all rows were duplicates.
       def self.dedup_batch(
         batch : Arrow::RecordBatch,
         tbl : QueryFlow::FlatGroupTable,
@@ -678,7 +703,10 @@ module QueryFlow
         @right.describe(io, indent + 1)
       end
 
+      # Stream that materializes `#right` into a single contiguous batch and
+      # computes the Cartesian product with each batch streamed from `#left`.
       private class CrossJoinStream < RecordBatchStream
+        # Concatenated output `Arrow::Schema` emitted by this stream.
         getter schema : Arrow::Schema
         @left : RecordBatchStream
         @right : RecordBatchStream
@@ -688,9 +716,12 @@ module QueryFlow
         @built = false
         @closed = false
 
+        # Creates a `CrossJoinStream` pairing rows of `left` with all rows of `right`.
         def initialize(@left, @right, @schema, @pool, @cancellation)
         end
 
+        # Materializes `#right` on the first call, then emits Cartesian-product
+        # batches for each incoming batch from `#left`.
         def next_message : StreamMessage
           return EndOfStream.new if @closed
           @cancellation.check!
@@ -718,6 +749,7 @@ module QueryFlow
           end
         end
 
+        # Closes both input streams and releases the materialized right-side batch.
         def close : Nil
           return if @closed
           @closed = true
@@ -726,6 +758,7 @@ module QueryFlow
           @right.close
         end
 
+        # Materializes all non-empty batches from `#right` into a single contiguous batch.
         private def build_right : Nil
           @built = true
           chunks = [] of Arrow::RecordBatch
@@ -746,6 +779,7 @@ module QueryFlow
           end
         end
 
+        # Produces the Cartesian product of `raw_left` and `right` as a newly owned `RecordBatch`.
         private def cross_batch(raw_left : Arrow::RecordBatch, right : Arrow::RecordBatch) : Arrow::RecordBatch
           left = raw_left.filtered? ? Arrow::Kernels.compact(raw_left, @pool) : raw_left.retain
           begin
@@ -779,6 +813,7 @@ module QueryFlow
           end
         end
 
+        # Releases the materialized right-side batch if present.
         private def release_right : Nil
           @right_batch.try(&.release)
           @right_batch = nil
@@ -796,13 +831,20 @@ module QueryFlow
     # second_batches = cte.execute(0, ctx).collect_batches
     # ```
     class SharedCteExec < ExecutionPlan
+      # Reference-counted cache entry holding materialized CTE batches until all
+      # consumers have closed.
       private class CacheEntry
+        # Materialized `RecordBatch`es cached for replay across CTE consumers.
         getter batches : Array(Arrow::RecordBatch)
+
+        # Number of consumers still expected to read and release this cache entry.
         property remaining_consumers : Int32
 
+        # Creates a cache entry holding `batches` for `remaining_consumers` consumers.
         def initialize(@batches : Array(Arrow::RecordBatch), @remaining_consumers : Int32)
         end
 
+        # Releases all cached batches and clears the array.
         def release_all : Nil
           @batches.each(&.release)
           @batches.clear
@@ -912,6 +954,9 @@ module QueryFlow
         @input.describe(io, indent + 1)
       end
 
+      # Decrements the remaining consumer count for `cache_key` and evicts and
+      # releases cached batches once the final consumer closes.
+      #
       # :nodoc:
       protected def self.release_consumer(cache_key : {UInt64, UInt64}) : Nil
         @@cache_mutex.write do
@@ -925,7 +970,10 @@ module QueryFlow
         end
       end
 
+      # Replay stream yielding retained CTE batches to a single consumer and
+      # notifying `SharedCteExec.release_consumer` on close.
       private class SharedCteStream < RecordBatchStream
+        # Output `Arrow::Schema` of the replayed CTE batches.
         getter schema : Arrow::Schema
         @batches : Array(Arrow::RecordBatch)
         @cache_key : {UInt64, UInt64}
@@ -935,9 +983,11 @@ module QueryFlow
         @wm_sent = false
         @closed = false
 
+        # Creates a replay stream over retained `batches` associated with `cache_key`.
         def initialize(@schema, @batches, @cache_key, @cached, @cancellation)
         end
 
+        # Returns the next cached batch, followed by `Watermark::MAX` and `EndOfStream`.
         def next_message : StreamMessage
           return EndOfStream.new if @closed
           @cancellation.check!
@@ -957,6 +1007,7 @@ module QueryFlow
           EndOfStream.new
         end
 
+        # Releases any unconsumed batches and decrements the shared cache consumer count.
         def close : Nil
           return if @closed
           @closed = true

@@ -23,17 +23,21 @@ module QueryFlow
       # Integer types a filter can hold.
       alias Key = Int32 | Int64 | UInt32 | UInt64
 
-      # The set of keys is kept if their range allows it in this many bits per
-      # row, or in `MIN_BITS`.
+      # Maximum number of bitset bits budgeted per build row before falling back to range-only filtering.
       BITS_PER_ROW = 256_u64
-      MIN_BITS     = 1_u64 << 20
-      MAX_BITS     = 1_u64 << 27
+
+      # Minimum bitset span (in bits) always allowed regardless of build row count.
+      MIN_BITS = 1_u64 << 20
+
+      # Hard upper bound on bitset size (in bits) to cap memory usage for wide key ranges.
+      MAX_BITS = 1_u64 << 27
 
       @min : UInt64
       @span : UInt64
       @bits : Array(UInt64)?
       @empty : Bool
 
+      # Creates a `RuntimeFilter` covering `min..(min + span)` with an optional exact bitset `bits`.
       private def initialize(@min : UInt64, @span : UInt64, @bits : Array(UInt64)?, @empty : Bool = false)
       end
 
@@ -73,6 +77,8 @@ module QueryFlow
         end
       end
 
+      # Builds a `RuntimeFilter` from a typed integer primitive array `column`,
+      # recording an exact bitset when the value span fits within the bit budget.
       private def self.build_typed(column : Arrow::PrimitiveArray(T)) : RuntimeFilter forall T
         rows = column.length
         return none if column.null_count == rows
@@ -148,6 +154,7 @@ module QueryFlow
         bits.nil? || any_bit?(bits, (first - low).to_u64, (last - low).to_u64)
       end
 
+      # Returns `true` if any bit in the inclusive bit range `from..to` is set in `bits`.
       private def any_bit?(bits : Array(UInt64), from : UInt64, to : UInt64) : Bool
         first_word = from >> 6
         last_word = to >> 6
@@ -173,6 +180,8 @@ module QueryFlow
         end
       end
 
+      # Evaluates this filter against a typed integer `column` and returns a
+      # `SelectionVector` of non-null row indices that pass.
       private def select_typed(column : Arrow::PrimitiveArray(T), pool : Arrow::MemoryPool) : Arrow::SelectionVector forall T
         rows = column.length
         buffer = Arrow::AlignedBuffer.allocate(Math.max(rows, 1).to_i64 * sizeof(UInt32), pool: pool, zero: false)
@@ -225,6 +234,8 @@ module QueryFlow
         value.to_i64!.to_u64!
       end
 
+      # Widens an unsigned integer key to `UInt64` for offset arithmetic.
+      #
       # :nodoc:
       @[AlwaysInline]
       def self.widen(value : UInt32 | UInt64) : UInt64
@@ -240,6 +251,7 @@ module QueryFlow
     # slot.wait(QueryFlow::CancellationToken.new).try(&.empty?) # => true
     # ```
     class RuntimeFilterSlot
+      # Interval between cancellation checks while waiting for `#resolve`.
       POLL_INTERVAL = 20.milliseconds
 
       @filter : RuntimeFilter?

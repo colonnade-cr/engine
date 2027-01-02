@@ -75,6 +75,7 @@ require "./queryflow/typed/define_schema"
 
 module QueryFlow
   {% unless @type.has_constant?("VERSION") %}
+    # Semantic version string for the `queryflow-engine` shard.
     VERSION = "0.1.0"
   {% end %}
 end

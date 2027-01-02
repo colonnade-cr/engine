@@ -151,6 +151,7 @@ module QueryFlow
         plan
       end
 
+      # Recursively checks `node` and its descendants for blocking operators over unbounded inputs.
       private def validate(node : ExecutionPlan) : Nil
         node.children.each { |c| validate(c) }
 
@@ -190,6 +191,7 @@ module QueryFlow
         rewrite(plan)
       end
 
+      # Recursively rewrites `node` bottom-up, eliding identity `ProjectionExec` operators.
       private def rewrite(node : ExecutionPlan) : ExecutionPlan
         kids = node.children
         current = if kids.empty?
@@ -244,6 +246,7 @@ module QueryFlow
         rewrite(plan)
       end
 
+      # Recursively rewrites `node` bottom-up, fusing `LimitExec` into child `SortExec` / `ExternalSortExec`.
       private def rewrite(node : ExecutionPlan) : ExecutionPlan
         kids = node.children
         current = if kids.empty?
@@ -311,6 +314,7 @@ module QueryFlow
         rewrite(plan)
       end
 
+      # Recursively rewrites `node` bottom-up, pushing zero-skip limits into child `FilterExec` nodes.
       private def rewrite(node : ExecutionPlan) : ExecutionPlan
         kids = node.children
         current = if kids.empty?
@@ -334,6 +338,7 @@ module QueryFlow
         current
       end
 
+      # Propagates `fetch` through `ProjectionExec` into an underlying `FilterExec`.
       private def push_into_filter(node : ExecutionPlan, fetch : Int64) : ExecutionPlan
         case node
         when Physical::FilterExec
@@ -374,6 +379,7 @@ module QueryFlow
         rewrite(plan, config)
       end
 
+      # Recursively rewrites `node` bottom-up, flipping `HashJoinExec` build sides when left is smaller.
       private def rewrite(node : ExecutionPlan, config : PhysicalOptimizerConfig) : ExecutionPlan
         kids = node.children
         current = if kids.empty?
@@ -424,6 +430,7 @@ module QueryFlow
         !candidate_rows.nil? && !current_rows.nil? && candidate_rows < current_rows
       end
 
+      # Returns the exact or estimated row count for `plan`, if available.
       private def estimate_rows(plan : ExecutionPlan) : Int64?
         plan.statistics.try(&.row_count) || plan.estimated_row_count
       end
@@ -450,6 +457,7 @@ module QueryFlow
         rewrite(plan)
       end
 
+      # Recursively rewrites `node` bottom-up, pushing projections/aggregates into child `HashJoinExec`s.
       private def rewrite(node : ExecutionPlan) : ExecutionPlan
         kids = node.children
         current = if kids.empty?
@@ -474,6 +482,7 @@ module QueryFlow
         current
       end
 
+      # Pushes column requirements from `proj` into `join`'s output projection and remaps expressions.
       private def push_projection(
         proj : Physical::ProjectionExec,
         join : Physical::HashJoinExec,
@@ -512,6 +521,7 @@ module QueryFlow
         Physical::ProjectionExec.new(new_join, new_exprs, proj.schema)
       end
 
+      # Pushes column requirements from `agg` into `join`'s output projection and remaps group/aggregate expressions.
       private def push_aggregate(
         agg : Physical::HashAggregateExec,
         join : Physical::HashJoinExec,
@@ -624,6 +634,7 @@ module QueryFlow
         )
       end
 
+      # Returns a copy of `join` with `indices` composed onto its `output_projection`.
       private def project_join(join : Physical::HashJoinExec, indices : Array(Int32)) : Physical::HashJoinExec
         composed = if existing = join.output_projection
                      indices.map { |i| existing[i] }
@@ -644,6 +655,7 @@ module QueryFlow
         )
       end
 
+      # Picks a single probe-side (or fallback index 0) column to retain when an operator needs zero columns.
       private def minimal_join_column(join : Physical::HashJoinExec) : Int32
         left_width = join.left.schema.size
         if existing = join.output_projection
@@ -683,6 +695,7 @@ module QueryFlow
         rewrite(plan, config.target_partitions)
       end
 
+      # Recursively shards leaf scans and splits eligible single-stage `HashAggregateExec`s into partial/final pairs.
       private def rewrite(node : ExecutionPlan, target_partitions : Int32) : ExecutionPlan
         # Small-LIMIT streaming filter/projection queries short-circuit after the
         # first few matching batches; fanning out to N partitions with eager
@@ -735,6 +748,7 @@ module QueryFlow
         current
       end
 
+      # Returns `true` if `node` consists solely of streaming `FilterExec`, `ProjectionExec`, `LimitExec`, and leaf scans.
       private def streaming_filter_scan_only?(node : ExecutionPlan) : Bool
         return true if node.children.empty?
         case node
@@ -745,6 +759,7 @@ module QueryFlow
         end
       end
 
+      # Propagates a soft row-limit `hint` down to leaf scan operators under `node`.
       private def propagate_soft_limit_hint(node : ExecutionPlan, hint : Int64) : ExecutionPlan
         return node.with_soft_limit_hint(hint) if node.children.empty?
         kids = node.children
@@ -758,6 +773,7 @@ module QueryFlow
         changed ? node.with_new_children(new_kids) : node
       end
 
+      # Splits a single-stage `HashAggregateExec` into a `Partial` aggregate feeding a `Final` aggregate.
       private def split_partial_final(agg : Physical::HashAggregateExec) : ExecutionPlan
         # Build intermediate Partial schema: [group_keys..., state_cols...]
         partial_fields = [] of Arrow::Field
@@ -831,6 +847,7 @@ module QueryFlow
         enforce(plan, config, single_partition_hint: false)
       end
 
+      # Recursively enforces `required_input_distribution` on `node` and its children.
       private def enforce(
         node : ExecutionPlan,
         config : PhysicalOptimizerConfig,
@@ -920,6 +937,7 @@ module QueryFlow
         changed ? node.with_new_children(new_kids) : node
       end
 
+      # Returns `true` if `part` is a `Partitioning::Hash` with matching key expressions and `target_partitions`.
       private def same_hash_partitioning?(
         part : Partitioning,
         exprs : Array(PhysicalExpr),
@@ -953,6 +971,7 @@ module QueryFlow
         rewrite(plan)
       end
 
+      # Recursively inserts required `SortExec` nodes and drops redundant sorts whose inputs are already ordered.
       private def rewrite(node : ExecutionPlan) : ExecutionPlan
         kids = node.children
         current = if kids.empty?
@@ -986,6 +1005,7 @@ module QueryFlow
         current
       end
 
+      # Returns `true` if `existing` ordering is a prefix match for `required` ordering.
       private def satisfies?(
         existing : Array(Physical::PhysicalSortExpr),
         required : Array(Physical::PhysicalSortExpr),
@@ -1022,6 +1042,7 @@ module QueryFlow
         rewrite(plan)
       end
 
+      # Recursively rewrites `node` bottom-up, replacing exact-count `COUNT(*)` aggregates with `ValuesExec`.
       private def rewrite(node : ExecutionPlan) : ExecutionPlan
         kids = node.children
         current = if kids.empty?
@@ -1054,6 +1075,7 @@ module QueryFlow
         current
       end
 
+      # Returns the exact row count of a bounded leaf scan (optionally under projections), or `nil`.
       private def extract_exact_row_count(node : ExecutionPlan) : Int64?
         case node
         when Physical::ProjectionExec
@@ -1091,6 +1113,7 @@ module QueryFlow
         rewrite(plan, config.batch_size)
       end
 
+      # Recursively wraps `FilterExec` and `HashJoinExec` nodes in `CoalesceBatchesExec` sized to `batch_size`.
       private def rewrite(node : ExecutionPlan, batch_size : Int32) : ExecutionPlan
         kids = node.children
         current = if kids.empty?
@@ -1138,6 +1161,7 @@ module QueryFlow
         rewrite(plan)
       end
 
+      # Recursively propagates dictionary preservation hints from eligible `HashAggregateExec` nodes downward.
       private def rewrite(node : ExecutionPlan) : ExecutionPlan
         kids = node.children
         current = if kids.empty?
@@ -1161,6 +1185,7 @@ module QueryFlow
         current
       end
 
+      # Returns `true` if `agg` can safely consume dictionary-encoded string keys and aggregate inputs.
       private def eligible_for_dictionary_preservation?(agg : Physical::HashAggregateExec) : Bool
         return false unless agg.window.nil? && agg.emit_mode.final? && !agg.mode.final?
         gsize = agg.group_exprs.size

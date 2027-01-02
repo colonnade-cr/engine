@@ -8,6 +8,7 @@ require "../physical_plan/execution_plan"
 require "../physical_plan/channel_stream"
 
 module QueryFlow
+  # Reopens `IOFormat` to add Apache Parquet integration.
   module IOFormat
     # Apache Parquet integration for QueryFlow.
     #
@@ -198,6 +199,7 @@ module QueryFlow
           @statistics ||= TableStatistics.new(row_count: @metadata.num_rows, column_statistics: column_statistics)
         end
 
+        # Aggregates per-column numeric min/max ranges across all row groups in the Parquet footer.
         private def column_statistics : Hash(String, QueryFlow::ColumnStatistics)
           columns = {} of String => QueryFlow::ColumnStatistics
           @schema.fields.each_with_index do |field, idx|
@@ -212,6 +214,7 @@ module QueryFlow
           columns
         end
 
+        # Computes the global `(min, max)` numeric range for column `idx` across all non-empty row groups, or `nil` if unavailable.
         private def numeric_range(idx : Int32) : {ScalarValue::RawValue, ScalarValue::RawValue}?
           low : Int32 | Int64 | UInt32 | UInt64 | Float32 | Float64 | Nil = nil
           high = low
@@ -411,6 +414,7 @@ module QueryFlow
           copy(runtime_filters: @runtime_filters + [target])
         end
 
+        # Returns a copy of this scan preserving pruned row groups and metadata while overriding selected options.
         private def copy(
           partitions : Int32 = @partitions,
           row_filter : PhysicalExpr? = @row_filter,
@@ -550,6 +554,7 @@ module QueryFlow
           end
         end
 
+        # Executes a scan with pushed-down row filters and/or join runtime filters using `FilteredRowGroupReader`.
         private def execute_filtered(
           row_groups : RowGroupQueue::Reader,
           col_indices : Array(Int32),
@@ -599,6 +604,7 @@ module QueryFlow
     end
   end
 
+  # Reopens `Session` to expose Apache Parquet registration and export helpers.
   class Session
     # Registers an Apache Parquet file at `uri` as a queryable SQL table with
     # projection pushdown, row-group statistics pruning, and Split-Block Bloom Filter pruning.

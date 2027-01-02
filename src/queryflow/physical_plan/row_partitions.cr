@@ -2,10 +2,17 @@ module QueryFlow
   module Physical
     # Row numbers by the group they belong to, all in one piece of memory.
     #
+    # ```
+    # partitions = QueryFlow::Physical::RowPartitions.new(Slice[0, 1, 0], 2)
+    # partitions.size # => 2
+    # ```
+    #
     # :nodoc:
     class RowPartitions
       include Enumerable(Slice(Int32))
 
+      # Creates a `RowPartitions` backed by packed row indices `rows` and group
+      # boundary offsets `starts`.
       protected def initialize(@rows : Slice(Int32), @starts : Slice(Int32))
       end
 

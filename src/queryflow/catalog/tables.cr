@@ -11,6 +11,7 @@ module QueryFlow
   class MemoryTable
     include TableProvider
 
+    # Arrow schema of this in-memory table.
     getter schema : Arrow::Schema
 
     # Backing Arrow record batches stored in memory.
@@ -27,10 +28,12 @@ module QueryFlow
       @cached_stats = stats
     end
 
+    # Returns `Boundedness::Bounded` because in-memory tables hold a finite set of batches.
     def boundedness : Boundedness
       Boundedness::Bounded
     end
 
+    # Returns cached table-level row count and byte-size statistics, computing them lazily on first access.
     def statistics : TableStatistics?
       @cached_stats ||= compute_statistics
     end
@@ -70,6 +73,7 @@ module QueryFlow
       @batches.clear
     end
 
+    # Computes table-level row count and estimated byte size across all stored batches.
     private def compute_statistics : TableStatistics
       total_rows = 0_i64
       total_bytes = 0_i64
@@ -190,6 +194,7 @@ module QueryFlow
   class ChannelTable
     include TableProvider
 
+    # Arrow schema of batches emitted on `channel`.
     getter schema : Arrow::Schema
 
     # Channel supplying live `StreamMessage` items to physical stream scans.
@@ -199,6 +204,7 @@ module QueryFlow
     def initialize(@schema : Arrow::Schema, @channel : Channel(StreamMessage))
     end
 
+    # Returns `Boundedness::Unbounded` because channel streams produce continuous data.
     def boundedness : Boundedness
       Boundedness::Unbounded
     end

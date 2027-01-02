@@ -106,6 +106,7 @@ module QueryFlow
         @output_type = AccumulatorFactory.output_type(@func, @arg_type, @udaf, @second_arg_type)
       end
 
+      # Wraps `arg` in a `PhysicalCast` to `Float64` when its data type is `Decimal128`.
       private def decimal_to_float(arg : PhysicalExpr?) : PhysicalExpr?
         arg && arg.data_type.decimal128? ? PhysicalCast.new(arg, Arrow::DataType.float64) : arg
       end
@@ -405,8 +406,10 @@ module QueryFlow
       # Bounded Hash Aggregation Stream
       # ------------------------------------------------------------------
       private class BoundedHashAggStream < RecordBatchStream
+        # Returns the output `Arrow::Schema` produced by this aggregation stream.
         getter schema : Arrow::Schema
 
+        # Number of hash-partitioned spill buckets used when flushing partial state to disk.
         SPILL_PARTITIONS = 16
 
         @input : RecordBatchStream
@@ -475,6 +478,8 @@ module QueryFlow
         # Whether every row is passed on as a group, for the final aggregation to combine.
         @passing_rows = false
 
+        # Creates a `BoundedHashAggStream` aggregating `input` by `group_exprs`
+        # with optional spilling and checkpoint restoration.
         def initialize(
           @input,
           @group_exprs,
@@ -513,6 +518,8 @@ module QueryFlow
           restore_checkpoint_state! if @state_store && @restore_epoch
         end
 
+        # Pulls the next aggregated `RecordBatch` or control message, draining
+        # upstream inputs, merging spill buckets, or passing rows through as needed.
         def next_message : StreamMessage
           return @ready.shift unless @ready.empty?
           return EndOfStream.new if @closed || @finished
@@ -532,6 +539,8 @@ module QueryFlow
           @ready.empty? ? EndOfStream.new : @ready.shift
         end
 
+        # Releases all in-memory group tables, accumulators, spill files, and
+        # queued batches, then closes the upstream stream.
         def close : Nil
           return if @closed
           @closed = true
@@ -545,6 +554,8 @@ module QueryFlow
           @input.close
         end
 
+        # Consumes upstream batches until `EndOfStream`, a `CheckpointBarrier`,
+        # or switching to pass-through mode on high-cardinality partial inputs.
         private def consume_all : Nil
           loop do
             @cancellation.check!
@@ -585,6 +596,8 @@ module QueryFlow
           end
         end
 
+        # Serializes the current group keys and partial accumulator states into
+        # `@state_store` under `epoch`.
         private def snapshot_checkpoint_state!(epoch : UInt64) : Nil
           store = @state_store
           return unless store
@@ -618,6 +631,7 @@ module QueryFlow
           store.put(epoch, @operator_id, @partition, io.to_slice)
         end
 
+        # Loads and merges previously checkpointed group state for `@restore_epoch`.
         private def restore_checkpoint_state! : Nil
           store = @state_store
           ep = @restore_epoch
@@ -646,6 +660,7 @@ module QueryFlow
           end
         end
 
+        # Raises `CardinalityLimitError` if `total_groups` exceeds `@max_groups`.
         private def check_max_groups!(total_groups : Int64) : Nil
           if limit = @max_groups
             if total_groups > limit
@@ -654,15 +669,19 @@ module QueryFlow
           end
         end
 
+        # Raises `CardinalityLimitError` if `total_groups` exceeds `@max_groups`.
         private def check_max_groups!(total_groups : Int32) : Nil
           check_max_groups!(total_groups.to_i64)
         end
 
+        # Returns `true` if spilling to disk is enabled and supported for all specs.
         private def can_spill? : Bool
           !@disk.nil? && !@spill_budget.nil? &&
             !@group_exprs.empty? && @aggr_specs.all?(&.supports_partial_merge?)
         end
 
+        # Lazily builds and caches the Arrow schema and column ranges used for
+        # spill files and checkpoint snapshots.
         private def ensure_spill_schema : Arrow::Schema
           if s = @spill_schema
             return s
@@ -682,6 +701,8 @@ module QueryFlow
           @spill_schema = Arrow::Schema.new(fields)
         end
 
+        # Spills the current in-memory aggregation state to disk if estimated
+        # memory usage reaches `@spill_budget`.
         private def maybe_spill_partial : Nil
           return unless can_spill?
           budget = @spill_budget.not_nil!
@@ -694,6 +715,8 @@ module QueryFlow
           spill_current_state!(recreate_state: true)
         end
 
+        # Hash-partitions the current group table and partial accumulator states
+        # into `SPILL_PARTITIONS` disk buckets and reclaims in-memory buffers.
         private def spill_current_state!(recreate_state : Bool = true) : Nil
           disk = @disk.not_nil!
           tbl = @table.not_nil!
@@ -775,6 +798,8 @@ module QueryFlow
           end
         end
 
+        # Reads and merges the next non-empty spill bucket, emitting its aggregated
+        # `RecordBatch` or terminal markers once all buckets are drained.
         private def next_merged_spill_message : StreamMessage
           disk = @disk.not_nil!
           s_schema = ensure_spill_schema
@@ -848,6 +873,7 @@ module QueryFlow
           @ready.shift
         end
 
+        # Merges a single spilled partial-state `batch` into `tbl` and `accs`.
         private def merge_partial_spill_batch(
           batch : Arrow::RecordBatch,
           tbl : QueryFlow::FlatGroupTable,
@@ -884,6 +910,7 @@ module QueryFlow
           end
         end
 
+        # Deletes all temporary spill files across all buckets and resets spill state.
         private def cleanup_spills : Nil
           if disk = @disk
             @spill_buckets.each do |list|
@@ -896,6 +923,7 @@ module QueryFlow
           @has_spilled = false
         end
 
+        # Ensures the reusable per-row group-ID scratch buffer holds at least `row_count` entries.
         private def ensure_group_ids_buf(row_count : Int32) : Pointer(Int32)
           if (buf = @group_ids_buf) && @group_ids_cap >= row_count
             return buf.as_ptr(Int32)
@@ -918,6 +946,8 @@ module QueryFlow
           (func.min? || func.max?) && !spec.arg_type.try(&.kind.utf8_view?)
         end
 
+        # Returns `true` once `PROBE_ROWS` rows have been seen and distinct groups
+        # exceed `USELESS_RATIO`, indicating partial aggregation is ineffective.
         private def useless_grouping?(rows : Int32) : Bool
           @probed_rows += rows
           return false if @probed_rows < PROBE_ROWS
@@ -933,6 +963,8 @@ module QueryFlow
           @passing_rows = true
         end
 
+        # Pulls the next message in pass-through mode, emitting each input batch
+        # directly as single-row partial states.
         private def next_passed_message : StreamMessage
           loop do
             @cancellation.check!
@@ -993,6 +1025,7 @@ module QueryFlow
           end
         end
 
+        # Assigns group IDs for every row in `batch` and updates all accumulators.
         private def accumulate_batch(batch : Arrow::RecordBatch) : Nil
           row_count = batch.row_count
           gids_ptr = ensure_group_ids_buf(row_count)
@@ -1115,6 +1148,8 @@ module QueryFlow
           update_accumulators(batch, row_count, gids_ptr, total_groups)
         end
 
+        # Evaluates aggregate arguments (honoring `FILTER`, `ORDER BY`, and `Final`
+        # state columns) and feeds them into `@accumulators`.
         private def update_accumulators(batch : Arrow::RecordBatch, row_count : Int32, gids_ptr : Pointer(Int32), total_groups : Int32) : Nil
           no_sel = batch.selection.nil?
           @aggr_specs.each_with_index do |spec, idx|
@@ -1264,6 +1299,8 @@ module QueryFlow
           end
         end
 
+        # Dispatches single-column group assignment to a specialized zero-allocation
+        # fast path when supported, returning `false` to fall back to `RowEncoder`.
         private def assign_single_group_ids(
           col : Arrow::ColumnArray,
           row_count : Int32,
@@ -1293,6 +1330,8 @@ module QueryFlow
           end
         end
 
+        # Returns `true` if `incoming` shares the same underlying dictionary values
+        # buffer as `cached`.
         private def same_dictionary?(cached : Arrow::ColumnArray?, incoming : Arrow::ColumnArray) : Bool
           return false unless cached
           return true if cached.same?(incoming)
@@ -1428,6 +1467,7 @@ module QueryFlow
           true
         end
 
+        # Inserts or looks up the null key sentinel in `tbl` and caches its group ID.
         @[NoInline]
         private def resolve_dict_null(tbl : QueryFlow::FlatGroupTable) : Int32
           null_byte = 0_u8
@@ -1437,6 +1477,7 @@ module QueryFlow
           gid
         end
 
+        # Resolves an uncached dictionary `code` against `tbl` and stores its group ID in `c2g`.
         @[NoInline]
         private def resolve_dict_code(
           vals : Arrow::ColumnArray,
@@ -1472,6 +1513,7 @@ module QueryFlow
           gid
         end
 
+        # Encodes primitive value `val` on the stack and inserts or finds it in `tbl`.
         private def insert_dict_prim_key(val : T, tbl : QueryFlow::FlatGroupTable) : Int32 forall T
           stack = uninitialized StaticArray(UInt8, 16)
           sptr = stack.to_unsafe
@@ -1483,6 +1525,7 @@ module QueryFlow
           gid
         end
 
+        # Assigns group IDs for a single fixed-width primitive column using stack-encoded keys.
         private def assign_single_prim_groups(
           col : Arrow::PrimitiveArray(T),
           row_count : Int32,
@@ -1511,6 +1554,8 @@ module QueryFlow
           end
         end
 
+        # Dispatches 2-column group assignment to dictionary or UTF-8 pair fast paths,
+        # returning `false` to fall back to `RowEncoder`.
         private def assign_pair_group_ids(
           col0 : Arrow::ColumnArray,
           col1 : Arrow::ColumnArray,
@@ -1529,9 +1574,13 @@ module QueryFlow
           false
         end
 
-        DICT_NULL_CODE     =          0xFFFF_FFFF_u32
+        # Sentinel dictionary code representing a SQL `NULL` key in 2-key caches.
+        DICT_NULL_CODE = 0xFFFF_FFFF_u32
+
+        # 64-bit Fibonacci hashing multiplier used for open-addressed integer key caches.
         PAIR_DICT_FIB_MULT = 11400714819323198485_u64
 
+        # Returns `true` if `col` can be encoded directly by `#write_encoded_cell`.
         private def dict_cell_supported?(col : Arrow::ColumnArray) : Bool
           case col
           when Arrow::Utf8ViewArray,
@@ -1619,6 +1668,7 @@ module QueryFlow
           false
         end
 
+        # Ensures the 2-key dictionary pair cache is initialized and matches `(vals0, vals1)`.
         private def ensure_pair_dict_cache!(vals0 : Arrow::ColumnArray, vals1 : Arrow::ColumnArray) : Nil
           if same_dictionary?(@cached_pair_dict0, vals0) && same_dictionary?(@cached_pair_dict1, vals1) && !@pair_dict_gids.empty?
             return
@@ -1641,6 +1691,7 @@ module QueryFlow
           @pair_dict_count = 0
         end
 
+        # Doubles the capacity of the 2-key dictionary pair cache and rehashes all entries.
         @[NoInline]
         private def grow_pair_dict_cache! : Nil
           old_cap = @pair_dict_gids.size
@@ -1675,6 +1726,8 @@ module QueryFlow
           @pair_dict_mask = new_mask
         end
 
+        # Assigns group IDs when both key columns are small `DictionaryArray`s
+        # using the packed-code open-addressed cache.
         private def assign_pair_both_dict_groups(
           dict0 : Arrow::DictionaryArray,
           dict1 : Arrow::DictionaryArray,
@@ -2033,6 +2086,8 @@ module QueryFlow
           end
         end
 
+        # Encodes a 2-key pair `(col0[idx0], col1[idx1])` in `RowEncoder` format
+        # and looks up or inserts it in `tbl`.
         @[NoInline]
         private def resolve_pair_dict_entry(
           col0 : Arrow::ColumnArray,
@@ -2076,6 +2131,7 @@ module QueryFlow
           gid
         end
 
+        # Returns the encoded byte length of non-null cell `col[row]` in `RowEncoder` format.
         @[AlwaysInline]
         private def encoded_cell_size(col : Arrow::ColumnArray, row : Int32) : Int32
           case col
@@ -2096,6 +2152,7 @@ module QueryFlow
           end
         end
 
+        # Writes non-null cell `col[row]` into `dst` in `RowEncoder` wire format.
         @[AlwaysInline]
         private def write_encoded_cell(dst : Pointer(UInt8), col : Arrow::ColumnArray, row : Int32) : Nil
           dst[0] = 1_u8
@@ -2275,6 +2332,8 @@ module QueryFlow
           end
         end
 
+        # Assigns group IDs for a single `Utf8ViewArray` column using a 2-way
+        # set-associative stack cache over `StringView` prefixes and lengths.
         private def assign_single_utf8_groups(
           col : Arrow::Utf8ViewArray,
           row_count : Int32,
@@ -2381,6 +2440,7 @@ module QueryFlow
           end
         end
 
+        # Lazily allocates off-GC buffers for the direct unboxed `Int64` group table.
         private def ensure_i64_table_init : Nil
           return if @i64_cap > 0
           init_cap = 256
@@ -2408,6 +2468,7 @@ module QueryFlow
           @i64_grow_at = (init_cap * 13) // 20
         end
 
+        # Doubles the capacity of the direct `Int64` open-addressed hash table and rehashes entries.
         @[NoInline]
         private def grow_i64_table! : Nil
           old_cap = @i64_cap
@@ -2457,6 +2518,7 @@ module QueryFlow
           @i64_grow_at = (new_cap * 13) // 20
         end
 
+        # Doubles the capacity of the dense insertion-ordered `Int64` key array.
         @[NoInline]
         private def grow_i64_ordered! : Nil
           new_cap = @i64_ord_cap << 1
@@ -2469,6 +2531,7 @@ module QueryFlow
           @i64_ord_cap = new_cap
         end
 
+        # Allocates or returns the dedicated group ID for SQL `NULL` in the direct `Int64` table.
         private def resolve_i64_null_gid : Int32
           if @i64_null_gid >= 0
             return @i64_null_gid
@@ -2485,6 +2548,7 @@ module QueryFlow
           gid
         end
 
+        # Assigns every row in an all-null batch to the `Int64` table's null group ID.
         private def assign_direct_i64_all_null(row_count : Int32, gids_ptr : Pointer(Int32)) : Nil
           gid = resolve_i64_null_gid
           r = 0
@@ -2494,6 +2558,8 @@ module QueryFlow
           end
         end
 
+        # Probes and inserts rows from an `Int64Array` directly into the unboxed
+        # off-GC `Int64` hash table, writing group IDs into `gids_ptr`.
         private def assign_direct_i64_groups(
           col : Arrow::Int64Array,
           row_count : Int32,
@@ -2605,6 +2671,7 @@ module QueryFlow
           end
         end
 
+        # Emits all accumulated groups, releases state, and enqueues `Watermark::MAX` and `EndOfStream`.
         private def emit_final : Nil
           emit_groups
           release_state
@@ -2612,6 +2679,8 @@ module QueryFlow
           @ready << EndOfStream.new
         end
 
+        # Materializes accumulated group keys and accumulator states/values into
+        # a `RecordBatch` and enqueues it onto `@ready`.
         private def emit_groups : Nil
           total_groups = if @use_i64_table
                            @i64_count
@@ -2663,6 +2732,7 @@ module QueryFlow
           end
         end
 
+        # Releases all off-GC group tables, accumulator buffers, and cached dictionary mappings.
         private def release_state : Nil
           @table.try(&.release)
           @table = nil
@@ -2700,12 +2770,22 @@ module QueryFlow
       # Event-Time Windowed Streaming Hash Aggregation (`TUMBLE` / `HOP`)
       # ------------------------------------------------------------------
       private class WindowState
+        # Inclusive event-time start timestamp of this window.
         getter window_start : Int64
+
+        # Exclusive event-time end timestamp of this window.
         getter window_end : Int64
+
+        # Per-window group key table, or `nil` for ungrouped window aggregation.
         getter table : QueryFlow::FlatGroupTable?
+
+        # Vectorized accumulators tracking aggregate states for groups in this window.
         getter accumulators : Array(GroupsAccumulator)
+
+        # Returns `true` if at least one row has been ingested into this window.
         property? has_rows : Bool = false
 
+        # Creates a `WindowState` for `[window_start, window_end)` backed by `pool`.
         def initialize(
           @window_start : Int64,
           @window_end : Int64,
@@ -2728,6 +2808,7 @@ module QueryFlow
           @accumulators = accs
         end
 
+        # Returns the number of active groups in this window (`0` or `1` when ungrouped).
         def group_count : Int32
           if tbl = @table
             tbl.group_count
@@ -2736,6 +2817,7 @@ module QueryFlow
           end
         end
 
+        # Releases this window's off-GC group table and all accumulator buffers.
         def release : Nil
           @table.try(&.release)
           @table = nil
@@ -2744,8 +2826,13 @@ module QueryFlow
         end
       end
 
+      # Pull-based streaming hash aggregate maintaining per-window state for
+      # `TUMBLE` and `HOP` windows and evicting windows as watermarks advance.
       private class WindowedHashAggStream < RecordBatchStream
+        # Returns the output `Arrow::Schema` (`window_start`, `window_end`, keys, aggregates).
         getter schema : Arrow::Schema
+
+        # Cumulative count of late rows dropped because their window already closed.
         getter dropped_late_rows : Int64 = 0_i64
 
         @input : RecordBatchStream
@@ -2767,6 +2854,7 @@ module QueryFlow
         @ready = Deque(StreamMessage).new
         @closed = false
 
+        # Creates a `WindowedHashAggStream` aggregating `input` into `window` buckets.
         def initialize(
           @input,
           @group_exprs,
@@ -2787,6 +2875,8 @@ module QueryFlow
           restore_windowed_checkpoint! if @state_store && @restore_epoch
         end
 
+        # Pulls upstream messages, updating open windows and emitting closed
+        # window batches when `Watermark` advances or `EndOfStream` arrives.
         def next_message : StreamMessage
           return @ready.shift unless @ready.empty?
           return EndOfStream.new if @closed
@@ -2818,6 +2908,8 @@ module QueryFlow
           end
         end
 
+        # Builds the Arrow schema and accumulator state column ranges used to
+        # serialize per-window checkpoint payloads.
         private def build_window_state_schema : {Arrow::Schema, Array({Int32, Int32})}
           fields = [] of Arrow::Field
           @group_exprs.each_with_index do |_, idx|
@@ -2835,6 +2927,7 @@ module QueryFlow
           {Arrow::Schema.new(fields), ranges}
         end
 
+        # Persists the current watermark and all open window states to `@state_store` under `epoch`.
         private def snapshot_windowed_checkpoint!(epoch : UInt64) : Nil
           store = @state_store
           return unless store
@@ -2871,6 +2964,7 @@ module QueryFlow
           store.put(epoch, @operator_id, @partition, io.to_slice)
         end
 
+        # Restores watermark and open window states from `@state_store` for `@restore_epoch`.
         private def restore_windowed_checkpoint! : Nil
           store = @state_store
           ep = @restore_epoch
@@ -2924,6 +3018,7 @@ module QueryFlow
           end
         end
 
+        # Releases all open window states, drains queued messages, and closes upstream.
         def close : Nil
           return if @closed
           @closed = true
@@ -2936,6 +3031,8 @@ module QueryFlow
           @input.close
         end
 
+        # Routes rows of `batch` into their target event-time windows, dropping
+        # late rows behind `@current_watermark`, and updates per-window accumulators.
         private def ingest_batch(batch : Arrow::RecordBatch) : Nil
           row_count = batch.row_count
 
@@ -3047,6 +3144,7 @@ module QueryFlow
           end
         end
 
+        # Yields every `{window_start, window_end}` interval containing timestamp `ts`.
         private def each_window_for(ts : Int64, &) : Nil
           case w = @window
           when TumbleWindow
@@ -3063,6 +3161,8 @@ module QueryFlow
           end
         end
 
+        # Advances `@current_watermark`, flushes windows ending at or before it,
+        # and enqueues `wm` downstream.
         private def handle_watermark(wm : Watermark) : Nil
           return if wm.timestamp <= @current_watermark
           @current_watermark = wm.timestamp
@@ -3070,6 +3170,8 @@ module QueryFlow
           @ready << wm
         end
 
+        # Evaluates, enqueues, and evicts all open windows with `window_end <= cutoff`
+        # in ascending `window_end` order.
         private def flush_closed_windows(cutoff : Int64) : Nil
           closed_ends = [] of Int64
           @windows.each_key do |w_end|
@@ -3105,6 +3207,7 @@ module QueryFlow
           end
         end
 
+        # Allocates a dense `Int64Array` of length `count` filled with timestamp `value`.
         private def filled_ts_array(value : Int64, count : Int32) : Arrow::Int64Array
           buf = Arrow::AlignedBuffer.allocate(count * sizeof(Int64), pool: @pool, zero: false)
           ptr = buf.as_ptr(Int64)
@@ -3121,6 +3224,7 @@ module QueryFlow
       # `EMIT CHANGES` operators via `RecordBatch#ops`.
       # ------------------------------------------------------------------
       private class ChangelogHashAggStream < RecordBatchStream
+        # Returns the output `Arrow::Schema` produced by this changelog stream.
         getter schema : Arrow::Schema
 
         @input : RecordBatchStream
@@ -3137,6 +3241,7 @@ module QueryFlow
         @emitted_values = [] of Array(ScalarValue)
         @closed = false
 
+        # Creates a `ChangelogHashAggStream` maintaining retractable aggregate states.
         def initialize(
           @input,
           @group_exprs,
@@ -3160,6 +3265,8 @@ module QueryFlow
           @accumulators = accs
         end
 
+        # Pulls upstream messages, applying changelog batches incrementally and
+        # emitting non-empty delta `RecordBatch`es with `ops` metadata.
         def next_message : StreamMessage
           return EndOfStream.new if @closed
 
@@ -3184,6 +3291,7 @@ module QueryFlow
           end
         end
 
+        # Releases the group table and closes the upstream stream.
         def close : Nil
           return if @closed
           @closed = true
@@ -3191,6 +3299,8 @@ module QueryFlow
           @input.close
         end
 
+        # Applies insertions and retractions from `batch` to group row counts and
+        # retractable accumulators, returning the resulting changelog delta batch if any.
         private def process_changelog_batch(batch : Arrow::RecordBatch) : Arrow::RecordBatch?
           row_count = batch.row_count
           group_ids_buf = Arrow::AlignedBuffer.allocate(row_count * sizeof(Int32), pool: @pool, zero: false)
@@ -3294,6 +3404,8 @@ module QueryFlow
           end
         end
 
+        # Diffs current vs. previously emitted values for each `touched` group ID
+        # and builds a changelog `RecordBatch` containing `+I`, `-U`/`+U`, and `-D` rows.
         private def emit_delta_for(touched : Array(Int32)) : Arrow::RecordBatch?
           emit_gids = [] of Int32
           emit_ops = [] of Int8
@@ -3366,6 +3478,7 @@ module QueryFlow
           end
         end
 
+        # Releases the off-GC group table and clears retractable accumulators.
         private def release_state : Nil
           @table.try(&.release)
           @table = nil

@@ -69,6 +69,8 @@ module QueryFlow
         first if first.is_a?(PhysicalColumn) && arguments.all? { |argument| argument.is_a?(PhysicalColumn) && argument.index == first.index }
       end
 
+      # Returns `true` if splitting distinct aggregation into two stages is
+      # worthwhile for `value` given its data type and estimated domain size.
       private def self.worthwhile?(input : ExecutionPlan, value : PhysicalExpr) : Bool
         case value.data_type.kind
         when .utf8_view?, .binary_view?, .decimal128?
@@ -84,6 +86,7 @@ module QueryFlow
         end
       end
 
+      # Builds a nullable `PhysicalColumn` referencing `fields[index]`.
       private def self.column(fields : Array(Arrow::Field), index : Int32) : PhysicalExpr
         PhysicalColumn.new(fields[index].name, index, fields[index].data_type, true).as(PhysicalExpr)
       end

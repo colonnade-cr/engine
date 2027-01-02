@@ -48,6 +48,7 @@ module QueryFlow
       nil
     end
 
+    # Formats a human-readable representation of this physical expression to `io`.
     abstract def to_s(io : IO) : Nil
   end
 
@@ -74,6 +75,7 @@ module QueryFlow
     def initialize(@name : String, @index : Int32, @data_type : Arrow::DataType, @nullable : Bool)
     end
 
+    # Returns the bound column from `batch`, gathering via `batch.selection` if active.
     def evaluate(batch : Arrow::RecordBatch, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       col = batch[@index]
       if sel = batch.selection
@@ -83,6 +85,7 @@ module QueryFlow
       end
     end
 
+    # Formats this column reference as `name@index`.
     def to_s(io : IO) : Nil
       io << @name << '@' << @index
     end
@@ -113,6 +116,7 @@ module QueryFlow
       @value.null?
     end
 
+    # Materializes a `ConstantArray` (or `NullColumnArray`) of length `batch.row_count`.
     def evaluate(batch : Arrow::RecordBatch, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       if @value.data_type.kind.null?
         return Arrow::NullColumnArray.new(batch.row_count)
@@ -120,6 +124,7 @@ module QueryFlow
       @value.to_constant_array(batch.row_count, pool)
     end
 
+    # Formats the scalar literal value to `io`.
     def to_s(io : IO) : Nil
       @value.to_s(io)
     end
@@ -144,6 +149,7 @@ module QueryFlow
       @expr.nullable?
     end
 
+    # Evaluates `@expr` and returns its element-wise boolean negation (`NULL` remains `NULL`).
     def evaluate(batch : Arrow::RecordBatch, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       val = @expr.evaluate(batch, pool)
       begin
@@ -161,6 +167,7 @@ module QueryFlow
       end
     end
 
+    # Formats this negation expression as `(NOT expr)`.
     def to_s(io : IO) : Nil
       io << "(NOT " << @expr << ')'
     end
@@ -198,6 +205,7 @@ module QueryFlow
       @strict ? @expr.nullable? : true
     end
 
+    # Evaluates `@expr` and converts the resulting array to `@data_type`.
     def evaluate(batch : Arrow::RecordBatch, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       src = @expr.evaluate(batch, pool)
       begin
@@ -215,10 +223,12 @@ module QueryFlow
       end
     end
 
+    # Formats this cast expression as `CAST(expr AS data_type)`.
     def to_s(io : IO) : Nil
       io << "CAST(" << @expr << " AS " << @data_type << ')'
     end
 
+    # Dispatches array casting from `arr`'s runtime type to `target`.
     private def cast_array(
       arr : Arrow::ColumnArray,
       target : Arrow::DataType,
@@ -269,6 +279,7 @@ module QueryFlow
       end
     end
 
+    # Converts an `Arrow::BinaryViewArray` to `target` (currently `Utf8View`).
     private def cast_from_binary(
       arr : Arrow::BinaryViewArray,
       target : Arrow::DataType,
@@ -297,6 +308,7 @@ module QueryFlow
       end
     end
 
+    # Converts an `Arrow::IntervalArray` to `target` (currently `Utf8View`).
     private def cast_from_interval(
       arr : Arrow::IntervalArray,
       target : Arrow::DataType,
@@ -325,6 +337,7 @@ module QueryFlow
       end
     end
 
+    # Converts an `Arrow::Decimal128Array` to another `Decimal128`, float, integer, or `Utf8View`.
     private def cast_from_decimal128(
       arr : Arrow::Decimal128Array,
       target : Arrow::DataType,
@@ -422,6 +435,7 @@ module QueryFlow
       end
     end
 
+    # Truncates and converts `Decimal128` elements to signed integer type `T`.
     private def cast_decimal128_to_int(
       arr : Arrow::Decimal128Array,
       type : T.class,
@@ -457,6 +471,7 @@ module QueryFlow
       end
     end
 
+    # Converts an `Arrow::BooleanArray` to `Utf8View`, `Int64`, or `Int32`.
     private def cast_from_boolean(
       arr : Arrow::BooleanArray,
       target : Arrow::DataType,
@@ -516,6 +531,7 @@ module QueryFlow
       end
     end
 
+    # Parses an `Arrow::Utf8ViewArray` into numeric, boolean, temporal, decimal, binary, or interval types.
     private def cast_from_utf8(
       arr : Arrow::Utf8ViewArray,
       target : Arrow::DataType,
@@ -634,6 +650,7 @@ module QueryFlow
       end
     end
 
+    # Parses each non-null string in `arr` via `&block` into a `PrimitiveArray(T)`.
     private def parse_utf8_int(
       arr : Arrow::Utf8ViewArray,
       type : T.class,
@@ -868,6 +885,7 @@ module QueryFlow
       end
     end
 
+    # Wraps a parsed scalar value `v` or handles parse failure according to `strict`.
     private def self.wrap_parsed(v, raw : String, target : Arrow::DataType, strict : Bool) : ScalarValue
       if !v.nil?
         ScalarValue.from(v)
@@ -878,6 +896,8 @@ module QueryFlow
       end
     end
 
+    # Converts a `PrimitiveArray(S)` (including temporal `Date32`/`Timestamp`/`Duration`)
+    # to `target`.
     private def cast_from_primitive(
       arr : Arrow::PrimitiveArray(S),
       target : Arrow::DataType,
@@ -1111,11 +1131,16 @@ module QueryFlow
   # Precomputed 16-byte Arrow `StringView` match signature for single-`UInt64`
   # `(length, prefix4)` fast rejection and 2-`UInt64` inline equality.
   struct ViewEqTarget
+    # Packed first 8 bytes of the `StringView` (`length` + 4-byte prefix).
     getter header : UInt64
+    # Packed second 8 bytes of an inline `StringView` (or `0` for outline views).
     getter tail : UInt64
+    # Raw target bytes for full comparison on outline views.
     getter bytes : Bytes
+    # Returns `true` if `bytes` fits inline inside a 16-byte `StringView`.
     getter? inline : Bool
 
+    # Precomputes the `StringView` header and tail words for `bytes`.
     def initialize(@bytes : Bytes)
       len = @bytes.size
       @inline = len <= Arrow::StringView::INLINE_MAX_LEN
@@ -1141,16 +1166,25 @@ module QueryFlow
   # against a constant `IN (...)` literal list using packed `(length, prefix4)`
   # headers and inline 16-byte view comparison.
   class ViewInSet
+    # Maximum deduplicated literal count that uses linear header scanning instead of a hash map.
     SMALL_THRESHOLD = 16
 
+    # Deduplicated 8-byte `(length, prefix4)` headers for each literal.
     getter headers : Array(UInt64)
+    # Deduplicated second 8-byte words for inline literals.
     getter tails : Array(UInt64)
+    # Deduplicated raw byte slices for all literals.
     getter bytes_list : Array(Bytes)
+    # Returns `true` if every literal fits inline in a 16-byte `StringView`.
     getter? all_inline : Bool
+    # Returns `true` if the set size is at most `SMALL_THRESHOLD`.
     getter? small : Bool
+    # Optional map from packed header word to literal index (or negative collision bucket index).
     getter header_map : Hash(UInt64, Int32)?
+    # Collision buckets storing literal indices that share the same packed header word.
     getter collisions : Array(Array(Int32))
 
+    # Builds a deduplicated view matcher from `literals`.
     def initialize(literals : Array(Bytes))
       @headers = Array(UInt64).new
       @tails = Array(UInt64).new
@@ -1194,10 +1228,12 @@ module QueryFlow
       end
     end
 
+    # Returns `true` if the matcher contains no literals.
     def empty? : Bool
       @bytes_list.empty?
     end
 
+    # Returns `true` if the view element at physical index `phys` in `col` matches any literal.
     @[AlwaysInline]
     def includes_at?(col : Arrow::Utf8ViewArray | Arrow::BinaryViewArray, phys : Int32) : Bool
       return false if @bytes_list.empty?
@@ -1273,6 +1309,7 @@ module QueryFlow
       {% end %}
     end
 
+    # Compares the remaining bytes past the 4-byte prefix for an outline `StringView`.
     @[AlwaysInline]
     private def outline_tail_matches?(
       col : Arrow::Utf8ViewArray | Arrow::BinaryViewArray,
@@ -1342,6 +1379,8 @@ module QueryFlow
       end
     end
 
+    # Evaluates the binary operation over `batch`, using scalar fast paths when
+    # either operand is a non-null literal.
     def evaluate(batch : Arrow::RecordBatch, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       # Scalar fast path: avoids broadcasting right-hand literal into an N-row buffer.
       if (rlit = @right.as?(PhysicalLiteral)) && !rlit.value.null?
@@ -1420,10 +1459,12 @@ module QueryFlow
       nil
     end
 
+    # Formats this binary expression as `(left op right)`.
     def to_s(io : IO) : Nil
       io << '(' << @left << ' ' << @op.symbol << ' ' << @right << ')'
     end
 
+    # Returns the equivalent operator with swapped operands, or `nil` if non-reversible.
     private def flip_op(op : BinaryOp) : BinaryOp?
       case op
       when .add?, .mul?, .eq?, .neq?, .and?, .or? then op
@@ -1435,6 +1476,8 @@ module QueryFlow
       end
     end
 
+    # Evaluates `expr op scalar` directly against a scalar kernel when supported,
+    # returning `nil` to fall back to general array-vs-array evaluation.
     private def eval_array_scalar(
       expr : PhysicalExpr,
       scalar : ScalarValue,
@@ -1524,6 +1567,7 @@ module QueryFlow
       end
     end
 
+    # Evaluates arithmetic or comparison of a primitive array `arr` against scalar `sv`.
     private def eval_prim_scalar(
       arr : Arrow::PrimitiveArray(T),
       sv : T,
@@ -1541,6 +1585,7 @@ module QueryFlow
       end
     end
 
+    # Evaluates a binary operation between two materialized `Arrow::ColumnArray`s.
     private def eval_array_array(
       l : Arrow::ColumnArray,
       r : Arrow::ColumnArray,
@@ -1642,6 +1687,7 @@ module QueryFlow
       end
     end
 
+    # Evaluates arithmetic or comparison between two `Arrow::Decimal128Array`s.
     private def eval_decimal128_pair(
       l : Arrow::Decimal128Array,
       r : Arrow::Decimal128Array,
@@ -1660,6 +1706,7 @@ module QueryFlow
       end
     end
 
+    # Shifts each timestamp in `ts_arr` by the corresponding interval in `iv_arr`.
     private def eval_timestamp_interval(
       ts_arr : Arrow::Int64Array,
       iv_arr : Arrow::IntervalArray,
@@ -1687,6 +1734,7 @@ module QueryFlow
       Arrow::Int64Array.new(out_buf, len, out_valid, dt)
     end
 
+    # Shifts each `Date32` value in `d_arr` by the corresponding interval in `iv_arr`.
     private def eval_date32_interval(
       d_arr : Arrow::Int32Array,
       iv_arr : Arrow::IntervalArray,
@@ -1713,6 +1761,7 @@ module QueryFlow
       Arrow::Int32Array.new(out_buf, len, out_valid, dt)
     end
 
+    # Evaluates addition, subtraction, or comparison between two `Arrow::IntervalArray`s.
     private def eval_interval_interval(
       l : Arrow::IntervalArray,
       r : Arrow::IntervalArray,
@@ -1817,6 +1866,7 @@ module QueryFlow
       base_ts &+ day_ticks &+ nano_ticks
     end
 
+    # Dispatches arithmetic or packed comparison between two `Arrow::PrimitiveArray(T)`s.
     private def eval_prim_pair(
       l : Arrow::PrimitiveArray(T),
       r : Arrow::PrimitiveArray(T),
@@ -1873,6 +1923,8 @@ module QueryFlow
       end
     end
 
+    # Branchless 64-row packed `UInt64` bitmask comparison between two primitive arrays
+    # directly into a `BooleanArray`'s `AlignedBuffer`.
     private macro pack_64_cmp_pair(len, out_words, l_ptr, r_ptr, cmp_op)
       %full = {{len}} >> 6
       %rem = {{len}} & 63
@@ -1909,6 +1961,7 @@ module QueryFlow
       end
     end
 
+    # Compares a primitive array against `scalar` into a packed `Arrow::BooleanArray`.
     private def compare_prim_scalar_packed(
       arr : Arrow::PrimitiveArray(T),
       scalar : T,
@@ -1937,6 +1990,7 @@ module QueryFlow
       Arrow::BooleanArray.new(Arrow::ValidityBitmap.new(val_buf, 0, len), out_valid, len)
     end
 
+    # Compares two primitive arrays element-wise into a packed `Arrow::BooleanArray`.
     private def compare_prim_pair_packed(
       l : Arrow::PrimitiveArray(T),
       r : Arrow::PrimitiveArray(T),
@@ -2223,6 +2277,8 @@ module QueryFlow
 
     # ---- Fused FilterExec index-producing fast paths ----
 
+    # Fused evaluation for `AND` predicates using same-column range scans or
+    # two-stage selection narrowing.
     private def eval_and_filter_indices(
       batch : Arrow::RecordBatch,
       max_matches : Int32?,
@@ -2290,6 +2346,8 @@ module QueryFlow
       end
     end
 
+    # Evaluates an arbitrary boolean `expr` over `batch` and converts matching rows
+    # into a `SelectionVector` (truncated to `max_matches` if specified).
     private def eval_expr_to_indices(
       expr : PhysicalExpr,
       batch : Arrow::RecordBatch,
@@ -2332,10 +2390,12 @@ module QueryFlow
       end
     end
 
+    # Orders two `AND` operands so the cheaper / more selective predicate runs first.
     private def choose_and_order(a : PhysicalExpr, b : PhysicalExpr) : {PhysicalExpr, PhysicalExpr}
       and_priority(a) <= and_priority(b) ? {a, b} : {b, a}
     end
 
+    # Assigns a heuristic evaluation priority (lower runs first) to an `AND` branch.
     private def and_priority(expr : PhysicalExpr) : Int32
       case expr
       when PhysicalBinary
@@ -2359,6 +2419,7 @@ module QueryFlow
       end
     end
 
+    # Extracts `{col_index, op, literal}` if `expr` is a column-vs-non-null-literal comparison.
     private def extract_col_lit_cmp(expr : PhysicalExpr) : {Int32, BinaryOp, ScalarValue}?
       return nil unless expr.is_a?(PhysicalBinary) && expr.op.comparison?
       if (lcol = expr.left.as?(PhysicalColumn)) && (rlit = expr.right.as?(PhysicalLiteral)) && !rlit.value.null?
@@ -2374,6 +2435,7 @@ module QueryFlow
       end
     end
 
+    # Dispatches a fused single-pass range scan for two comparisons on the same primitive column.
     private def eval_same_col_prim_and_indices(
       batch : Arrow::RecordBatch,
       col_idx : Int32,
@@ -2433,6 +2495,7 @@ module QueryFlow
       end
     end
 
+    # Emits set bit positions from a 64-bit match `word` as `UInt32` indices into `out_ptr`.
     private macro emit_word_indices(word, base, out_ptr, count, has_limit, cap)
       if {{word}} == 0_u64
         # skip 64 non-matching rows in 1 cycle
@@ -2462,6 +2525,8 @@ module QueryFlow
       end
     end
 
+    # Scans a primitive column against two range bounds `cmp1 v1` and `cmp2 v2`
+    # in a single pass, emitting matching logical row indices into `out_ptr`.
     private macro scan_range_loop(ptr, v1, cmp1, v2, cmp2, len, cap, has_limit, has_sel, sel_ptr, has_nulls, valid, out_ptr, count)
       if !{{has_sel}} && !{{has_nulls}}
         %full = {{len}} >> 6
@@ -2544,6 +2609,7 @@ module QueryFlow
       end
     end
 
+    # Evaluates comparison `val op sv` for a single primitive element.
     @[AlwaysInline]
     private def eval_prim_op(val : T, op : BinaryOp, sv : T) : Bool forall T
       case op
@@ -2556,6 +2622,8 @@ module QueryFlow
       end
     end
 
+    # Scans a primitive column against two predicates `(op1, v1)` and `(op2, v2)`
+    # in one pass, returning a `SelectionVector` of matching logical row indices.
     private def scan_same_col_prim_and(
       col : Arrow::PrimitiveArray(T),
       op1 : BinaryOp,
@@ -2608,6 +2676,7 @@ module QueryFlow
       Arrow::SelectionVector.new(buf, count)
     end
 
+    # Fused index-producing scan for `column op literal` predicates.
     private def eval_col_lit_filter_indices(
       batch : Arrow::RecordBatch,
       col_idx : Int32,
@@ -2680,6 +2749,7 @@ module QueryFlow
       end
     end
 
+    # Fused index-producing scan for `left_col op right_col` primitive comparisons.
     private def eval_col_col_filter_indices(
       batch : Arrow::RecordBatch,
       l_idx : Int32,
@@ -2719,6 +2789,7 @@ module QueryFlow
       end
     end
 
+    # Branchless inner loop scanning a primitive array against `scalar` into `out_ptr`.
     private macro scan_prim_scalar_loop(ptr, scalar, cmp_op, len, cap, has_limit, has_sel, sel_ptr, has_nulls, valid, out_ptr, count)
       if !{{has_sel}} && !{{has_nulls}} && !{{has_limit}}
         # Branchless single-pass index writer (zero branch mispredictions at any selectivity)
@@ -2804,6 +2875,7 @@ module QueryFlow
       end
     end
 
+    # Scans `col` against `scalar` using `op`, returning a `SelectionVector` of matching rows.
     private def scan_prim_scalar_indices(
       col : Arrow::PrimitiveArray(T),
       scalar : T,
@@ -2838,6 +2910,7 @@ module QueryFlow
       Arrow::SelectionVector.new(buf, count)
     end
 
+    # Branchless inner loop comparing two primitive arrays into matching row indices in `out_ptr`.
     private macro scan_prim_pair_loop(l_ptr, r_ptr, cmp_op, len, cap, has_limit, has_sel, sel_ptr, has_nulls, lv, rv, out_ptr, count)
       if !{{has_sel}} && !{{has_nulls}} && !{{has_limit}}
         %i = 0
@@ -2868,6 +2941,7 @@ module QueryFlow
       end
     end
 
+    # Scans two primitive columns `lc` and `rc` with `op`, returning matching row indices.
     private def scan_prim_pair_indices(
       lc : Arrow::PrimitiveArray(T),
       rc : Arrow::PrimitiveArray(T),
@@ -3133,6 +3207,7 @@ module QueryFlow
       Arrow::SelectionVector.new(buf, count)
     end
 
+    # Converts a `BinaryOp` comparison operator into an `Arrow::Kernels::ComparisonOp`.
     private def to_cmp_op(op : BinaryOp) : Arrow::Kernels::ComparisonOp
       case op
       when .eq?  then Arrow::Kernels::ComparisonOp::Eq
@@ -3170,13 +3245,16 @@ module QueryFlow
     end
   end
 
+  # Allocates a dense `PrimitiveArray(T)` of length `count` filled with `value[0]`.
   private def self.repeat(value : Arrow::PrimitiveArray(T), count : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray forall T
     buffer = Arrow::AlignedBuffer.allocate(count.to_i64 * sizeof(T), pool: pool, zero: false)
     Slice.new(buffer.as_ptr(T), count).fill(value.values_ptr[0])
     Arrow::PrimitiveArray(T).new(buffer, count, nil, value.data_type)
   end
 
+  # Reopens `PhysicalExpr` to expose `QueryFlow.materialize_if_constant` to subclasses.
   class PhysicalExpr
+    # Expands `arr` to a dense array if it is an `Arrow::ConstantArray`; otherwise returns `arr`.
     protected def materialize_if_constant(arr : Arrow::ColumnArray, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       QueryFlow.materialize_if_constant(arr, pool)
     end
@@ -3210,6 +3288,8 @@ module QueryFlow
     )
     end
 
+    # Evaluates argument expressions and invokes `@udf`, handling zero-arg volatile/constant
+    # functions and fused `LENGTH(CONCAT(...))` fast paths.
     def evaluate(batch : Arrow::RecordBatch, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       if @args.empty?
         rc = batch.row_count
@@ -3294,10 +3374,13 @@ module QueryFlow
       end
     end
 
+    # Formats this scalar UDF call as `name(arg1, arg2, ...)`.
     def to_s(io : IO) : Nil
       io << @udf.name << '(' << @args.map(&.to_s).join(", ") << ')'
     end
 
+    # Computes `LENGTH(CONCAT(u1, u2, ...))` by summing per-argument UTF-8 character
+    # lengths directly without allocating concatenated strings.
     private def eval_length_of_concat(
       concat_args : Array(PhysicalExpr),
       batch : Arrow::RecordBatch,
@@ -3377,6 +3460,7 @@ module QueryFlow
       end
     end
 
+    # Counts UTF-8 Unicode code points in `byte_len` bytes starting at `ptr`.
     @[AlwaysInline]
     private def utf8_char_len(ptr : Pointer(UInt8), byte_len : Int32) : Int64
       return byte_len.to_i64 if PhysicalLike.bytes_all_ascii?(ptr, byte_len)
@@ -3412,6 +3496,8 @@ module QueryFlow
       false
     end
 
+    # Evaluates `@expr` and returns a non-null `Arrow::BooleanArray` indicating
+    # whether each row is `NULL` (or non-`NULL` when `@negated` is `true`).
     def evaluate(batch : Arrow::RecordBatch, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       arr = @expr.evaluate(batch, pool)
       begin
@@ -3434,6 +3520,7 @@ module QueryFlow
       end
     end
 
+    # Formats this null check as `(expr IS [NOT] NULL)`.
     def to_s(io : IO) : Nil
       io << '(' << @expr << (@negated ? " IS NOT NULL)" : " IS NULL)")
     end
@@ -3472,6 +3559,8 @@ module QueryFlow
     )
     end
 
+    # Evaluates `WHEN` branches sequentially on unmatched rows, falling back to
+    # `@else_expr` (or `NULL`), and scatters branch results into one output column.
     def evaluate(batch : Arrow::RecordBatch, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       len = batch.row_count
       # The array that has the result of every row, or -1, and where in that it is.
@@ -3591,6 +3680,7 @@ module QueryFlow
       end
     end
 
+    # Formats a short summary of this `CASE` expression to `io`.
     def to_s(io : IO) : Nil
       io << "CASE ..."
     end
@@ -3627,6 +3717,7 @@ module QueryFlow
       end
     end
 
+    # Scatters per-branch result arrays into a single output array of `@data_type`.
     private def scatter_rows(
       vals : Array(Arrow::ColumnArray),
       row_owner : Pointer(Int32),
@@ -3673,6 +3764,7 @@ module QueryFlow
       end
     end
 
+    # Scatters per-branch `Arrow::BinaryViewArray` results into a single `BinaryViewArray`.
     private def scatter_binary(
       vals : Array(Arrow::ColumnArray),
       row_owner : Pointer(Int32),
@@ -3703,6 +3795,7 @@ module QueryFlow
       end
     end
 
+    # Scatters per-branch `Arrow::Decimal128Array` results into a single `Decimal128Array`.
     private def scatter_decimal128(
       vals : Array(Arrow::ColumnArray),
       row_owner : Pointer(Int32),
@@ -3733,6 +3826,7 @@ module QueryFlow
       end
     end
 
+    # Scatters per-branch `Arrow::IntervalArray` results into a single `IntervalArray`.
     private def scatter_interval(
       vals : Array(Arrow::ColumnArray),
       row_owner : Pointer(Int32),
@@ -3798,6 +3892,7 @@ module QueryFlow
       Arrow::PrimitiveArray(T).new(out_buf, len, vb.finish, @data_type)
     end
 
+    # Scatters per-branch `Arrow::BooleanArray` results into a single `BooleanArray`.
     private def scatter_boolean(
       vals : Array(Arrow::ColumnArray),
       row_owner : Pointer(Int32),
@@ -3829,6 +3924,7 @@ module QueryFlow
       Arrow::BooleanArray.new(Arrow::ValidityBitmap.new(val_buf, 0, len), vb.finish, len)
     end
 
+    # Scatters per-branch `Arrow::Utf8ViewArray` results into a single `Utf8ViewArray`.
     private def scatter_utf8(
       vals : Array(Arrow::ColumnArray),
       row_owner : Pointer(Int32),
@@ -3867,6 +3963,7 @@ module QueryFlow
   #
   # :nodoc:
   class LikeSegments
+    # Creates a segmented matcher with required `prefix`, ordered `middle` segments, and `suffix`.
     def initialize(@prefix : Bytes, @middle : Array(Bytes), @suffix : Bytes)
     end
 
@@ -3896,6 +3993,8 @@ module QueryFlow
       new(segments.first, segments[1...-1].reject(&.empty?), segments.last)
     end
 
+    # Returns `true` if `value` starts with `@prefix`, ends with `@suffix`, and
+    # contains each segment of `@middle` in order without overlap.
     def matches?(value : Bytes) : Bool
       return false if value.size < @prefix.size + @suffix.size
       return false unless value[0, @prefix.size] == @prefix
@@ -3940,16 +4039,27 @@ module QueryFlow
     # Classification of a constant `LIKE`/`ILIKE` pattern into a specialized
     # byte-matching fast path or `RegexFallback`.
     enum FastKind
+      # General pattern requiring compiled `Regex` evaluation.
       RegexFallback
+      # Wildcard-only pattern (`%`) matching every non-null string.
       MatchAll
+      # Exact case-sensitive literal match (`'abc'`).
       Exact
+      # Case-sensitive prefix match (`'abc%'`).
       StartsWith
+      # Case-sensitive suffix match (`'%abc'`).
       EndsWith
+      # Case-sensitive substring match (`'%abc%'`).
       Contains
+      # Exact ASCII case-insensitive literal match (`ILIKE 'abc'`).
       ExactAsciiCI
+      # ASCII case-insensitive prefix match (`ILIKE 'abc%'`).
       StartsWithAsciiCI
+      # ASCII case-insensitive suffix match (`ILIKE '%abc'`).
       EndsWithAsciiCI
+      # ASCII case-insensitive substring match (`ILIKE '%abc%'`).
       ContainsAsciiCI
+      # Multi-segment case-sensitive pattern (`'a%b%c'`) matched via `LikeSegments`.
       Segments
     end
 
@@ -4007,6 +4117,8 @@ module QueryFlow
       @expr.nullable? || @pattern.nullable?
     end
 
+    # Fused filter evaluation producing matching logical row indices directly
+    # for constant fast-path `LIKE`/`ILIKE` patterns.
     def eval_filter_indices(
       batch : Arrow::RecordBatch,
       max_matches : Int32? = nil,
@@ -4072,6 +4184,7 @@ module QueryFlow
       end
     end
 
+    # Scans `str_col` using `@fast_kind` and writes up to `cap` matching logical row indices.
     private def scan_like_indices(
       str_col : Arrow::Utf8ViewArray,
       len : Int32,
@@ -4306,6 +4419,8 @@ module QueryFlow
       true
     end
 
+    # Scans `str_col` for fused `LOWER(col) LIKE 'ascii_pattern'` without allocating
+    # an intermediate lowercased column, falling back to Unicode `.downcase` on non-ASCII rows.
     private def scan_lower_like_indices(
       str_col : Arrow::Utf8ViewArray,
       len : Int32,
@@ -4468,6 +4583,7 @@ module QueryFlow
       end
     end
 
+    # Evaluates the `LIKE`/`ILIKE` predicate over `batch` into an `Arrow::BooleanArray`.
     def evaluate(batch : Arrow::RecordBatch, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       len = batch.row_count
       val_raw = @expr.evaluate(batch, pool)
@@ -4556,6 +4672,7 @@ module QueryFlow
       end
     end
 
+    # Evaluates a constant fast-path `LIKE`/`ILIKE` pattern into the packed bit buffer `val_ptr`.
     private def eval_fast_const(
       str_col : Arrow::Utf8ViewArray,
       len : Int32,
@@ -4686,6 +4803,7 @@ module QueryFlow
       end
     end
 
+    # Returns `true` if `hay[0...hlen]` contains the byte sequence `nptr[0...nlen]`.
     @[AlwaysInline]
     protected def self.contains_bytes?(
       hay : Pointer(UInt8),
@@ -4722,11 +4840,13 @@ module QueryFlow
       {% end %}
     end
 
+    # Converts an ASCII uppercase byte (`'A'..'Z'`) to lowercase, leaving other bytes unchanged.
     @[AlwaysInline]
     protected def self.ascii_lower(b : UInt8) : UInt8
       (b >= 65_u8 && b <= 90_u8) ? (b &+ 32_u8) : b
     end
 
+    # Returns `true` if `hay[0...len]` equals `lower_needle[0...len]` under ASCII case folding.
     @[AlwaysInline]
     protected def self.ascii_ci_eq?(hay : Pointer(UInt8), lower_needle : Pointer(UInt8), len : Int32) : Bool
       k = 0
@@ -4737,6 +4857,7 @@ module QueryFlow
       true
     end
 
+    # Returns `true` if `hay[0...hlen]` contains `lower_needle[0...nlen]` under ASCII case folding.
     @[AlwaysInline]
     protected def self.contains_ascii_ci?(hay : Pointer(UInt8), hlen : Int32, lower_needle : Pointer(UInt8), nlen : Int32) : Bool
       return true if nlen == 0
@@ -4831,6 +4952,7 @@ module QueryFlow
       end
     end
 
+    # Formats this pattern predicate as `(expr [NOT] LIKE|ILIKE pattern)`.
     def to_s(io : IO) : Nil
       op = @case_insensitive ? "ILIKE" : "LIKE"
       io << '(' << @expr << (@negated ? " NOT " : " ") << op << ' ' << @pattern << ')'
@@ -4971,6 +5093,8 @@ module QueryFlow
       Arrow::DataType.boolean
     end
 
+    # Fused filter evaluation producing matching logical row indices directly
+    # for constant `IN` / `NOT IN` lists over view and integer columns.
     def eval_filter_indices(
       batch : Arrow::RecordBatch,
       max_matches : Int32? = nil,
@@ -5025,6 +5149,8 @@ module QueryFlow
       nil
     end
 
+    # Evaluates `expr [NOT] IN (...)` over `batch` into an `Arrow::BooleanArray`,
+    # honoring SQL three-valued NULL logic.
     def evaluate(batch : Arrow::RecordBatch, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       len = batch.row_count
       if @list.empty?
@@ -5048,10 +5174,12 @@ module QueryFlow
       end
     end
 
+    # Formats this membership predicate as `(expr [NOT] IN (e1, e2, ...))`.
     def to_s(io : IO) : Nil
       io << '(' << @expr << (@negated ? " NOT IN (" : " IN (") << @list.map(&.to_s).join(", ") << "))"
     end
 
+    # Scans a `Utf8ViewArray` or `BinaryViewArray` against `vs` directly into a `SelectionVector`.
     private def scan_view_in_indices(
       col : Arrow::Utf8ViewArray | Arrow::BinaryViewArray,
       vs : ViewInSet,
@@ -5148,6 +5276,7 @@ module QueryFlow
       Arrow::SelectionVector.new(buf, count)
     end
 
+    # Scans an integer column against constant `Int64` set `si` directly into a `SelectionVector`.
     private def scan_i64_in_indices(
       col : Arrow::ColumnArray,
       si : Set(Int64),
@@ -5182,6 +5311,7 @@ module QueryFlow
       Arrow::SelectionVector.new(buf, count)
     end
 
+    # Evaluates membership against a precomputed constant literal set.
     private def eval_const_set(col : Arrow::ColumnArray, len : Int32, pool : Arrow::MemoryPool) : Arrow::BooleanArray
       if (vs = @const_view_set) && (col.is_a?(Arrow::Utf8ViewArray) || col.is_a?(Arrow::BinaryViewArray))
         return eval_const_view_set(col, vs, len, pool)
@@ -5228,6 +5358,7 @@ module QueryFlow
       end
     end
 
+    # Evaluates constant `ViewInSet` membership into a 64-row packed `Arrow::BooleanArray`.
     private def eval_const_view_set(
       col : Arrow::Utf8ViewArray | Arrow::BinaryViewArray,
       vs : ViewInSet,
@@ -5404,6 +5535,7 @@ module QueryFlow
       end
     end
 
+    # Evaluates `IN` / `NOT IN` when the candidate list contains non-literal expressions.
     private def eval_dynamic_list(col : Arrow::ColumnArray, batch : Arrow::RecordBatch, len : Int32, pool : Arrow::MemoryPool) : Arrow::BooleanArray
       list_cols = Array(Arrow::ColumnArray).new(@list.size)
       begin
@@ -5459,6 +5591,7 @@ module QueryFlow
       end
     end
 
+    # Compares cell `ra` of `a` with cell `rb` of `b` for equality.
     private def cells_equal?(a : Arrow::ColumnArray, ra : Int32, b : Arrow::ColumnArray, rb : Int32) : Bool
       case a
       when Arrow::Utf8ViewArray
@@ -5474,6 +5607,7 @@ module QueryFlow
       end
     end
 
+    # Reads an integer value at `row` from `col` widened to `Int64`.
     private def read_col_i64(col : Arrow::ColumnArray, row : Int32) : Int64
       case col
       when Arrow::Int8Array   then col.raw_value(row).to_i64
@@ -5488,6 +5622,7 @@ module QueryFlow
       end
     end
 
+    # Reads a numeric value at `row` from `col` widened to `Float64`.
     private def read_col_f64(col : Arrow::ColumnArray, row : Int32) : Float64
       case col
       when Arrow::Float64Array then col.raw_value(row)
@@ -5496,6 +5631,7 @@ module QueryFlow
       end
     end
 
+    # Extracts an `Int64` from an integer `ScalarValue`, or returns `nil`.
     private def extract_i64(sv : ScalarValue) : Int64?
       case v = sv.value
       when Int8   then v.to_i64
@@ -5510,6 +5646,7 @@ module QueryFlow
       end
     end
 
+    # Extracts a `Float64` from a numeric `ScalarValue`, or returns `nil`.
     private def extract_f64(sv : ScalarValue) : Float64?
       case v = sv.value
       when Float64 then v
@@ -5547,6 +5684,7 @@ module QueryFlow
     )
     end
 
+    # Evaluates the extended binary operator over `batch`.
     def evaluate(batch : Arrow::RecordBatch, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       l_raw = @left.evaluate(batch, pool)
       begin
@@ -5577,10 +5715,12 @@ module QueryFlow
       end
     end
 
+    # Formats this extended binary expression as `(left op right)`.
     def to_s(io : IO) : Nil
       io << '(' << @left << ' ' << @op.symbol << ' ' << @right << ')'
     end
 
+    # Dispatches `@op` over materialized operand arrays `l` and `r`.
     private def eval_op(l : Arrow::ColumnArray, r : Arrow::ColumnArray, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       if l.is_a?(Arrow::NullColumnArray) || r.is_a?(Arrow::NullColumnArray)
         return ScalarValue.null(@data_type).to_array(l.length, pool)
@@ -5601,6 +5741,7 @@ module QueryFlow
       end
     end
 
+    # Concatenates corresponding UTF-8 strings from `l` and `r` (`l || r`), propagating nulls.
     private def eval_string_concat(l : Arrow::ColumnArray, r : Arrow::ColumnArray, pool : Arrow::MemoryPool) : Arrow::Utf8ViewArray
       len = l.length
       la = l.as(Arrow::Utf8ViewArray)
@@ -5626,6 +5767,7 @@ module QueryFlow
       end
     end
 
+    # Concatenates corresponding list elements from `l` and `r` (`l || r`), propagating nulls.
     private def eval_list_concat(l : Arrow::ListArray, r : Arrow::ListArray, pool : Arrow::MemoryPool) : Arrow::ListArray
       len = l.length
       list_builder = Arrow::ListArrayBuilder.new(len, pool: pool)
@@ -5661,6 +5803,7 @@ module QueryFlow
       end
     end
 
+    # Evaluates element-wise remainder (`%`) over numeric arrays `l` and `r`.
     private def eval_mod(l : Arrow::ColumnArray, r : Arrow::ColumnArray, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       case l
       when Arrow::Int8Array    then Arrow::Kernels.rem(l, r.as(Arrow::Int8Array), pool)
@@ -5678,6 +5821,7 @@ module QueryFlow
       end
     end
 
+    # Dispatches bitwise AND, OR, XOR, and bit-shift operations over integer arrays.
     private def eval_bitwise(l : Arrow::ColumnArray, r : Arrow::ColumnArray, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       case l
       when Arrow::Int8Array   then dispatch_bitwise(l, r.as(Arrow::Int8Array), pool)
@@ -5693,6 +5837,7 @@ module QueryFlow
       end
     end
 
+    # Invokes the matching `Arrow::Kernels` bitwise kernel on primitive integer arrays `l` and `r`.
     private def dispatch_bitwise(
       l : Arrow::PrimitiveArray(T),
       r : Arrow::PrimitiveArray(T),
@@ -5734,6 +5879,8 @@ module QueryFlow
       false
     end
 
+    # Evaluates `@expr` and returns a non-null `Arrow::BooleanArray` testing whether
+    # each row equals `@expected` (or does not when `@negated` is `true`).
     def evaluate(batch : Arrow::RecordBatch, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       raw = @expr.evaluate(batch, pool)
       begin
@@ -5767,6 +5914,7 @@ module QueryFlow
       end
     end
 
+    # Formats this boolean test as `(expr IS [NOT] TRUE|FALSE)`.
     def to_s(io : IO) : Nil
       io << '(' << @expr << (@negated ? " IS NOT " : " IS ") << (@expected ? "TRUE" : "FALSE") << ')'
     end
@@ -5789,6 +5937,7 @@ module QueryFlow
       false
     end
 
+    # Evaluates each element expression and interleaves them row-wise into an `Arrow::ListArray`.
     def evaluate(batch : Arrow::RecordBatch, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       row_count = batch.row_count
       elem_type = @data_type.list_element_type
@@ -5853,6 +6002,7 @@ module QueryFlow
       end
     end
 
+    # Formats this array literal as `ARRAY[e1, e2, ...]`.
     def to_s(io : IO) : Nil
       io << "ARRAY[" << @elements.map(&.to_s).join(", ") << ']'
     end
@@ -5878,6 +6028,7 @@ module QueryFlow
       true
     end
 
+    # Evaluates `@expr` and `@index` and extracts the 1-based list element or matching map value.
     def evaluate(batch : Arrow::RecordBatch, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       row_count = batch.row_count
       src_raw = @expr.evaluate(batch, pool)
@@ -5910,10 +6061,12 @@ module QueryFlow
       end
     end
 
+    # Formats this subscript expression as `expr[index]`.
     def to_s(io : IO) : Nil
       io << @expr << '[' << @index << ']'
     end
 
+    # Extracts 1-based elements from `list_arr` using integer indices in `idx_arr`.
     private def eval_list_subscript(
       list_arr : Arrow::ListArray,
       idx_arr : Arrow::ColumnArray,
@@ -5932,6 +6085,7 @@ module QueryFlow
       Arrow::Kernels.take_nullable(list_arr.values, gather, pool)
     end
 
+    # Looks up matching keys from `key_arr` inside each row of `map_arr`.
     private def eval_map_subscript(
       map_arr : Arrow::MapArray,
       key_arr : Arrow::ColumnArray,
@@ -5956,6 +6110,7 @@ module QueryFlow
       Arrow::Kernels.take_nullable(vals_col, gather, pool)
     end
 
+    # Returns `true` if map key `a[ai]` equals lookup key `b[bi]`.
     private def key_equals?(a : Arrow::ColumnArray, ai : Int32, b : Arrow::ColumnArray, bi : Int32) : Bool
       case {a, b}
       when {Arrow::Utf8ViewArray, Arrow::Utf8ViewArray}
@@ -5973,6 +6128,7 @@ module QueryFlow
       end
     end
 
+    # Reads an integer subscript index at `row` from `col` as `Int64`.
     private def read_idx_i64(col : Arrow::ColumnArray, row : Int32) : Int64
       case col
       when Arrow::Int64Array  then col.raw_value(row)
@@ -6016,6 +6172,8 @@ module QueryFlow
       true
     end
 
+    # Evaluates `@expr` as an `Arrow::StructArray` and returns child `@field_index`,
+    # propagating struct-level nulls when present.
     def evaluate(batch : Arrow::RecordBatch, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       raw = @expr.evaluate(batch, pool)
       begin
@@ -6038,6 +6196,7 @@ module QueryFlow
       end
     end
 
+    # Formats this field access as `expr.field_name`.
     def to_s(io : IO) : Nil
       io << @expr << '.' << @field_name
     end
@@ -6238,6 +6397,8 @@ module QueryFlow
       end
     end
 
+    # Wraps `operand` in a strict `PhysicalCast` to `target` (or folds literal casts
+    # immediately) if `operand.data_type` differs from `target`.
     private def coerce_operand(operand : PhysicalExpr, target : Arrow::DataType) : PhysicalExpr
       return operand if operand.data_type == target
 

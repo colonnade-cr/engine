@@ -117,10 +117,13 @@ module QueryFlow
     def initialize(@inner : Arrow::BatchStream)
     end
 
+    # Returns the `Arrow::Schema` of the wrapped `Arrow::BatchStream`.
     def schema : Arrow::Schema
       @inner.schema
     end
 
+    # Pulls the next batch from the wrapped stream, returning `EndOfStream`
+    # when exhausted or wrapping any raised exception in `StreamError`.
     def next_message : StreamMessage
       return EndOfStream.new if @closed
       if batch = @inner.next_batch
@@ -134,6 +137,7 @@ module QueryFlow
       StreamError.new(ex)
     end
 
+    # Closes the underlying `Arrow::BatchStream` idempotently.
     def close : Nil
       return if @closed
       @closed = true
@@ -665,6 +669,8 @@ module QueryFlow
       distinct ? new(rows, Math.min(distinct, rows)) : nil
     end
 
+    # Extracts an integer `ScalarValue` as `Int128`, or returns `nil` for
+    # non-integer or missing values.
     private def self.integer(value : ScalarValue?) : Int128?
       case v = value.try(&.value)
       when Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64 then v.to_i128
@@ -896,6 +902,7 @@ module QueryFlow
       String.build { |io| describe(io, 0) }
     end
 
+    # Writes `text` indented by `2 * indent` spaces followed by a newline to `io`.
     protected def write_line(io : IO, indent : Int32, text : String) : Nil
       indent.times { io << "  " }
       io << text << '\n'

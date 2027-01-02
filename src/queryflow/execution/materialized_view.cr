@@ -90,6 +90,7 @@ module QueryFlow
       end
     end
 
+    # Updates the Z-set multiplicity of `row` by `delta`, removing it when weight reaches zero.
     private def apply_row(row : Array(ScalarValue), delta : Int64) : Nil
       next_w = (@zset[row]? || 0_i64) + delta
       if next_w == 0_i64
@@ -99,6 +100,7 @@ module QueryFlow
       end
     end
 
+    # Materializes physical row `r` from `batch` as an array of `ScalarValue`s.
     private def extract_row(batch : Arrow::RecordBatch, r : Int32) : Array(ScalarValue)
       Array(ScalarValue).new(batch.column_count) do |c_idx|
         col = batch[c_idx]

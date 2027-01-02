@@ -54,29 +54,36 @@ module QueryFlow
       @batches
     end
 
+    # Leaf execution plan that scans the current delta batches stored in `@provider`.
     private class WorkingTableExec < ExecutionPlan
+      # Projected output Arrow schema of this scan.
       getter schema : Arrow::Schema
       @provider : WorkingTableProvider
       @full_schema : Arrow::Schema
       @projection : Array(Int32)?
       @fetch : Int64?
 
+      # Creates a `WorkingTableExec` scanning `provider` with optional `projection` and `fetch`.
       def initialize(@provider, @full_schema, @projection, @fetch)
         @schema = @projection ? @full_schema.project(@projection.not_nil!) : @full_schema
       end
 
+      # Always returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns an empty array because this is a leaf execution plan.
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Executes a `MemorySourceExec` over a snapshot of `@provider.current_batches`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         Physical::MemorySourceExec.new(@full_schema, @provider.current_batches.dup, @projection, @fetch).execute(0, context)
       end
 
+      # Writes `"WorkingTableExec"` to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "WorkingTableExec")
       end
@@ -330,15 +337,19 @@ module QueryFlow
         write_line(io, indent, "ValuesExec: rows=#{@rows.size}")
       end
 
+      # Stream materializing static `VALUES` expression rows into a single `RecordBatch`.
       private class ValuesStream < RecordBatchStream
+        # Output Arrow schema of the materialized batch.
         getter schema : Arrow::Schema
         @rows : Array(Array(PhysicalExpr))
         @pool : Arrow::MemoryPool
         @state = 0
 
+        # Creates a `ValuesStream` evaluating `rows` into `schema` using `pool`.
         def initialize(@schema, @rows, @pool)
         end
 
+        # Emits the materialized `RecordBatch` (if non-empty), then `Watermark::MAX`, then `EndOfStream`.
         def next_message : StreamMessage
           case @state
           when 0
@@ -357,10 +368,13 @@ module QueryFlow
           end
         end
 
+        # Marks the stream closed so subsequent `#next_message` calls return `EndOfStream`.
         def close : Nil
           @state = 3
         end
 
+        # Evaluates each cell expression, casts to the target column type if needed,
+        # and concatenates cell arrays into a single `RecordBatch`.
         private def build_batch : Arrow::RecordBatch
           empty_schema = Arrow::Schema.new([] of Arrow::Field)
           one_row = Arrow::RecordBatch.new(empty_schema, [] of Arrow::ColumnArray, 1, nil)
@@ -466,17 +480,21 @@ module QueryFlow
         @input.describe(io, indent + 1)
       end
 
+      # Stream wrapper that forwards messages from `@input` while enforcing a maximum of 1 row.
       private class CheckStream < RecordBatchStream
         @input : RecordBatchStream
         @seen_rows = 0_i64
 
+        # Creates a `CheckStream` wrapping `input`.
         def initialize(@input : RecordBatchStream)
         end
 
+        # Returns the output Arrow schema inherited from `@input`.
         def schema : Arrow::Schema
           @input.schema
         end
 
+        # Returns the next message from `@input`, raising `ExecutionError` if total rows exceed 1.
         def next_message : StreamMessage
           msg = @input.next_message
           if msg.is_a?(Arrow::RecordBatch)
@@ -490,6 +508,7 @@ module QueryFlow
           msg
         end
 
+        # Closes the underlying input stream.
         def close : Nil
           @input.close
         end
@@ -580,6 +599,8 @@ module QueryFlow
         @recursive_term.describe(io, indent + 1)
       end
 
+      # Stream that executes the `RecursiveCteExec` fixed-point loop on first pull
+      # and then drains the accumulated batches, `Watermark::MAX`, and `EndOfStream`.
       private class RecursiveCteStream < RecordBatchStream
         @plan : RecursiveCteExec
         @context : TaskContext
@@ -588,14 +609,17 @@ module QueryFlow
         @computed = false
         @closed = false
 
+        # Creates a `RecursiveCteStream` for `plan` under `context`.
         def initialize(@plan : RecursiveCteExec, @context : TaskContext)
           @pool = @context.memory_pool
         end
 
+        # Returns the output Arrow schema of `@plan`.
         def schema : Arrow::Schema
           @plan.schema
         end
 
+        # Computes the fixed-point result on first call and yields queued messages thereafter.
         def next_message : StreamMessage
           return @ready.shift unless @ready.empty?
           return EndOfStream.new if @closed
@@ -606,6 +630,7 @@ module QueryFlow
           @ready.empty? ? EndOfStream.new : @ready.shift
         end
 
+        # Closes the stream and releases any buffered `RecordBatch` instances.
         def close : Nil
           return if @closed
           @closed = true
@@ -615,6 +640,8 @@ module QueryFlow
           end
         end
 
+        # Runs the anchor plan followed by iterative executions of the recursive term
+        # until the delta is empty or `max_iterations` is exceeded.
         private def run_fixpoint : Nil
           seen : QueryFlow::FlatGroupTable? = @plan.distinct? ? QueryFlow::FlatGroupTable.new(64, pool: @pool) : nil
           working = [] of Arrow::RecordBatch
@@ -704,6 +731,7 @@ module QueryFlow
           end
         end
 
+        # Compacts `batch` and casts columns positionally to match `@plan.schema`.
         private def align_to_schema(batch : Arrow::RecordBatch) : Arrow::RecordBatch
           target = @plan.schema
           dense = batch.filtered? ? Arrow::Kernels.compact(batch, @pool) : batch.retain
@@ -738,6 +766,7 @@ module QueryFlow
           end
         end
 
+        # Filters `batch` to only rows not yet present in `seen`, inserting newly seen rows.
         private def filter_unseen(batch : Arrow::RecordBatch, seen : QueryFlow::FlatGroupTable) : Arrow::RecordBatch?
           rc = batch.row_count
           return nil if rc == 0

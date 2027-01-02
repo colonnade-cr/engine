@@ -227,6 +227,7 @@ module QueryFlow
         write_line(io, indent, parts.join(' '))
       end
 
+      # Applies optional column `proj` and remaining `fetch` row limit to `raw`, releasing intermediate batches.
       private def apply_projection_and_limit(
         raw : Arrow::RecordBatch,
         proj : Array(Int32)?,
@@ -265,6 +266,7 @@ module QueryFlow
     end
   end
 
+  # Reopens `Session` to expose Apache Arrow IPC registration and export helpers.
   class Session
     # Registers an Apache Arrow IPC File (Feather v2) or Stream at `uri` as a
     # queryable SQL table named `name`.

@@ -143,6 +143,7 @@ module QueryFlow
         Arrow::Schema.new(fields)
       end
 
+      # Infers the narrowest compatible `Arrow::DataType` for column `col_idx` across sampled `rows`.
       private def infer_column_type(rows : Array(Array(String)), col_idx : Int32) : Arrow::DataType
         saw_value = false
         all_bool = true
@@ -336,6 +337,7 @@ module QueryFlow
         write_line(io, indent, parts.join(' '))
       end
 
+      # Converts parsed CSV `rows` into an `Arrow::RecordBatch` for the selected `col_indices`.
       private def build_batch(
         rows : Array(Array(String)),
         col_indices : Array(Int32),
@@ -356,6 +358,7 @@ module QueryFlow
         end
       end
 
+      # Parses string cells from column `src_col` of `rows` into a typed `Arrow::ColumnArray`.
       private def parse_column(
         rows : Array(Array(String)),
         src_col : Int32,
@@ -491,6 +494,7 @@ module QueryFlow
         written_rows
       end
 
+      # Formats and writes physical row `r` of `batch` to `io` using `delim`.
       private def write_row(io : IO, batch : Arrow::RecordBatch, r : Int32, delim : Char) : Nil
         batch.columns.each_with_index do |col, c_idx|
           io << delim if c_idx > 0
@@ -510,6 +514,7 @@ module QueryFlow
         io << '\n'
       end
 
+      # Writes a single CSV cell `text` to `io`, quoting and escaping quotes per RFC-4180 when required.
       private def write_cell(io : IO, text : String, delim : Char) : Nil
         if text.includes?(delim) || text.includes?('"') || text.includes?('\n') || text.includes?('\r')
           io << '"'

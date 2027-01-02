@@ -254,6 +254,8 @@ module QueryFlow
         @input.describe(io, indent + 1)
       end
 
+      # Stream that consumes all input batches, performs full sorting or streaming
+      # Top-K selection, and emits the ordered `RecordBatch` followed by `Watermark::MAX` and `EndOfStream`.
       private class SortStream < RecordBatchStream
         @input : RecordBatchStream
         @exprs : Array(PhysicalSortExpr)
@@ -264,13 +266,16 @@ module QueryFlow
         @finished = false
         @closed = false
 
+        # Creates a `SortStream` sorting `input` by `exprs` with optional `fetch` Top-K limit.
         def initialize(@input, @exprs, @fetch, @pool, @cancellation = CancellationToken.new)
         end
 
+        # Returns the output Arrow schema inherited from `@input`.
         def schema : Arrow::Schema
           @input.schema
         end
 
+        # Triggers sorting (or Top-K selection) on first pull and drains queued messages thereafter.
         def next_message : StreamMessage
           return @ready.shift unless @ready.empty?
           return EndOfStream.new if @closed || @finished
@@ -284,6 +289,7 @@ module QueryFlow
           @ready.empty? ? EndOfStream.new : @ready.shift
         end
 
+        # Closes the stream, releasing any buffered `RecordBatch` instances and closing `@input`.
         def close : Nil
           return if @closed
           @closed = true
@@ -294,6 +300,8 @@ module QueryFlow
           @input.close
         end
 
+        # Streams batches from `@input`, retaining only the top `fetch_limit` candidates
+        # per batch and merging periodically to keep memory bounded to `O(K)`.
         private def sort_top_k(fetch_limit : Int64) : Nil
           if fetch_limit <= 0_i64
             @input.close
@@ -373,6 +381,7 @@ module QueryFlow
           end
         end
 
+        # Concatenates `candidates`, sorts them, and returns a single batch of at most `k` rows.
         private def merge_top_k_candidates(candidates : Array(Arrow::RecordBatch), k : Int32) : Arrow::RecordBatch
           dense = if candidates.size == 1
                     candidates[0].retain
@@ -398,6 +407,7 @@ module QueryFlow
           end
         end
 
+        # Evaluates all `@exprs` against `batch`, materializing any constant columns.
         private def evaluate_keys(batch : Arrow::RecordBatch) : Array(Arrow::ColumnArray)
           key_cols = Array(Arrow::ColumnArray).new(@exprs.size)
           begin
@@ -461,6 +471,7 @@ module QueryFlow
           heap
         end
 
+        # Typed primitive Top-K heap selector for non-null integer columns.
         private def top_k_prim(ptr : Pointer(T), rc : Int32, k : Int32, asc : Bool) : Array(UInt32) forall T
           heap_idx = Array(UInt32).new(k) { |i| i.to_u32 }
           heap_val = Array(T).new(k) { |i| ptr[i] }
@@ -501,6 +512,7 @@ module QueryFlow
           heap_idx
         end
 
+        # Typed Top-K heap selector for non-null `Float64` columns using order-preserving sortable keys.
         private def top_k_float64(ptr : Pointer(Float64), rc : Int32, k : Int32, asc : Bool) : Array(UInt32)
           heap_idx = Array(UInt32).new(k) { |i| i.to_u32 }
           heap_key = Array(UInt64).new(k) { |i| float64_to_sortable_u64(ptr[i], asc) }
@@ -550,6 +562,7 @@ module QueryFlow
           heap_idx
         end
 
+        # Typed Top-K heap selector for non-null `Float32` columns using order-preserving sortable keys.
         private def top_k_float32(ptr : Pointer(Float32), rc : Int32, k : Int32, asc : Bool) : Array(UInt32)
           heap_idx = Array(UInt32).new(k) { |i| i.to_u32 }
           heap_key = Array(UInt32).new(k) { |i| float32_to_sortable_u32(ptr[i], asc) }
@@ -598,6 +611,8 @@ module QueryFlow
           heap_idx
         end
 
+        # Dispatches to a specialized 2-key primitive Top-K heap selector when `c0` and `c1`
+        # are a supported `Int64`/`Float64` combination, or returns `nil` to fall back.
         private def try_top_k_pair(
           c0 : Arrow::ColumnArray,
           c1 : Arrow::ColumnArray,
@@ -630,12 +645,14 @@ module QueryFlow
           end
         end
 
+        # Maps a signed `Int64` to an unsigned `UInt64` preserving ascending or descending sort order.
         @[AlwaysInline]
         private def int64_to_sortable_u64(v : Int64, asc : Bool) : UInt64
           u = v.to_u64! ^ 0x8000_0000_0000_0000_u64
           asc ? u : ~u
         end
 
+        # Specialized 2-key Top-K heap selector for `(Float64, Int64)` non-null sort keys.
         private def top_k_pair_f64_i64(
           p0 : Pointer(Float64),
           p1 : Pointer(Int64),
@@ -704,6 +721,7 @@ module QueryFlow
           heap_idx
         end
 
+        # Specialized 2-key Top-K heap selector for `(Float64, Float64)` non-null sort keys.
         private def top_k_pair_f64_f64(
           p0 : Pointer(Float64),
           p1 : Pointer(Float64),
@@ -748,6 +766,7 @@ module QueryFlow
           heap_idx
         end
 
+        # Specialized 2-key Top-K heap selector for `(Int64, Int64)` non-null sort keys.
         private def top_k_pair_i64_i64(
           p0 : Pointer(Int64),
           p1 : Pointer(Int64),
@@ -792,6 +811,7 @@ module QueryFlow
           heap_idx
         end
 
+        # Specialized 2-key Top-K heap selector for `(Int64, Float64)` non-null sort keys.
         private def top_k_pair_i64_f64(
           p0 : Pointer(Int64),
           p1 : Pointer(Float64),
@@ -836,6 +856,7 @@ module QueryFlow
           heap_idx
         end
 
+        # Restores the max-heap invariant on a 2-key `(k0s, k1s)` heap starting at `start`.
         @[AlwaysInline]
         private def sift_down_pair_max(
           k0s : Pointer(UInt64),
@@ -872,6 +893,7 @@ module QueryFlow
           idxs[pos] = id
         end
 
+        # Restores the max-heap invariant on `(vals, idxs)` starting at `start`.
         @[AlwaysInline]
         private def sift_down_max(vals : Pointer(T), idxs : Pointer(UInt32), size : Int32, start : Int32) : Nil forall T
           pos = start
@@ -894,6 +916,7 @@ module QueryFlow
           idxs[pos] = id
         end
 
+        # Restores the min-heap invariant on `(vals, idxs)` starting at `start`.
         @[AlwaysInline]
         private def sift_down_min(vals : Pointer(T), idxs : Pointer(UInt32), size : Int32, start : Int32) : Nil forall T
           pos = start
@@ -916,6 +939,7 @@ module QueryFlow
           idxs[pos] = id
         end
 
+        # Restores the max-heap invariant on `heap` using generic multi-column row comparison.
         private def sift_down_generic(heap : Array(UInt32), size : Int32, start : Int32, key_cols : Array(Arrow::ColumnArray)) : Nil
           pos = start
           item = heap[pos]
@@ -934,6 +958,7 @@ module QueryFlow
           heap[pos] = item
         end
 
+        # Materializes all input batches, sorts every row by `@exprs`, and queues the sorted batch.
         private def sort_all : Nil
           chunks = [] of Arrow::RecordBatch
           begin
@@ -976,6 +1001,7 @@ module QueryFlow
           @ready << EndOfStream.new
         end
 
+        # Minimum row count required to engage the off-GC single-key LSD radix sort fast path.
         RADIX_SORT_THRESHOLD = 256
 
         # Off-GC 8-bit LSD Radix Sort for single numeric/timestamp/float sort keys
@@ -1010,6 +1036,7 @@ module QueryFlow
           end
         end
 
+        # Maps an IEEE-754 `Float32` to a `UInt32` preserving total sort order (with `-0.0 == +0.0` and `NaN` last in ASC).
         @[AlwaysInline]
         private def float32_to_sortable_u32(v : Float32, asc : Bool) : UInt32
           u = if v.nan?
@@ -1024,6 +1051,7 @@ module QueryFlow
           asc ? u : ~u
         end
 
+        # Maps an IEEE-754 `Float64` to a `UInt64` preserving total sort order (with `-0.0 == +0.0` and `NaN` last in ASC).
         @[AlwaysInline]
         private def float64_to_sortable_u64(v : Float64, asc : Bool) : UInt64
           u = if v.nan?
@@ -1038,6 +1066,8 @@ module QueryFlow
           asc ? u : ~u
         end
 
+        # Performs an off-GC 4-pass 8-bit LSD radix sort over a 32-bit primitive column,
+        # returning a `SelectionVector` of sorted row indices.
         private def radix_sort_32(
           col : Arrow::PrimitiveArray(T),
           rc : Int32,
@@ -1163,6 +1193,7 @@ module QueryFlow
           end
         end
 
+        # Executes the non-uniform 8-bit LSD radix passes on 32-bit keys and returns the final sorted index pointer.
         private def run_lsd_passes_32(
           ka : Arrow::AlignedBuffer,
           kb : Arrow::AlignedBuffer,
@@ -1237,6 +1268,8 @@ module QueryFlow
           src_i
         end
 
+        # Performs an off-GC 8-pass 8-bit LSD radix sort over a 64-bit primitive column,
+        # returning a `SelectionVector` of sorted row indices.
         private def radix_sort_64(
           col : Arrow::PrimitiveArray(T),
           rc : Int32,
@@ -1370,6 +1403,7 @@ module QueryFlow
           end
         end
 
+        # Executes the non-uniform 8-bit LSD radix passes on 64-bit keys and returns the final sorted index pointer.
         private def run_lsd_passes_64(
           ka : Arrow::AlignedBuffer,
           kb : Arrow::AlignedBuffer,
@@ -1517,15 +1551,20 @@ module QueryFlow
         write_line(io, indent, "ExplainExec")
       end
 
+      # Stream that materializes the static `EXPLAIN` rows into a single `RecordBatch`,
+      # followed by `Watermark::MAX` and `EndOfStream`.
       private class ExplainStream < RecordBatchStream
+        # Output Arrow schema with `plan_type` and `plan` columns.
         getter schema : Arrow::Schema
         @rows : Array({String, String})
         @pool : Arrow::MemoryPool
         @state = 0
 
+        # Creates an `ExplainStream` emitting `rows` under `schema` using `pool`.
         def initialize(@schema, @rows, @pool)
         end
 
+        # Emits the `EXPLAIN` `RecordBatch`, then `Watermark::MAX`, then `EndOfStream`.
         def next_message : StreamMessage
           case @state
           when 0
@@ -1542,6 +1581,7 @@ module QueryFlow
           end
         end
 
+        # Marks the stream closed so subsequent `#next_message` calls return `EndOfStream`.
         def close : Nil
           @state = 3
         end

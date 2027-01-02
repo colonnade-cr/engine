@@ -70,6 +70,8 @@ module QueryFlow
         RepartitionExec.new(children[0], @partitioning)
       end
 
+      # Propagates dictionary preservation to `#input` unless hash partitioning
+      # evaluates non-column expressions that require decoded inputs.
       def with_preserve_dictionary(enabled : Bool = true) : ExecutionPlan
         if (hp = @partitioning.as?(Partitioning::Hash)) && !hp.exprs.all?(&.is_a?(PhysicalColumn))
           return self
@@ -115,6 +117,8 @@ module QueryFlow
         # Where the rows of each partition start in `@rows`, followed by the end.
         @starts : Array(Int32)
 
+        # Hashes `count` rows across `partitions` using `keys` and groups their
+        # row indices into contiguous per-partition slices.
         def initialize(keys : Array(Arrow::ColumnArray), count : Int32, partitions : Int32, pool : Arrow::MemoryPool)
           targets = Arrow::AlignedBuffer.allocate(count.to_i64 * sizeof(UInt32), pool: pool, zero: false)
           begin
@@ -125,6 +129,7 @@ module QueryFlow
           end
         end
 
+        # Returns `true` if no rows in the batch were assigned to `partition`.
         def empty?(partition : Int32) : Bool
           @starts[partition] == @starts[partition + 1]
         end
@@ -134,6 +139,7 @@ module QueryFlow
           @rows.slice(@starts[partition], @starts[partition + 1] - @starts[partition])
         end
 
+        # Releases the underlying selection vector buffer.
         def release : Nil
           @rows.release
         end
@@ -154,6 +160,8 @@ module QueryFlow
           {starts, Arrow::SelectionVector.new(buffer, count)}
         end
 
+        # Computes the destination partition index for each row in `0...count`
+        # and writes it into `targets`.
         private def assign(keys : Array(Arrow::ColumnArray), count : Int32, partitions : UInt64, targets : Pointer(UInt32), pool : Arrow::MemoryPool) : Nil
           if keys.size == 1
             case key = keys[0]
@@ -213,6 +221,7 @@ module QueryFlow
         @barrier_counts = {} of UInt64 => Int32
         @started = false
 
+        # Allocates output channels and per-partition streams for `input` and `partitioning`.
         def initialize(@input, @partitioning, @context)
           n = @partitioning.partition_count
           m = @input.output_partitions
@@ -228,6 +237,8 @@ module QueryFlow
           @input_watermarks = Array(Int64).new(m, Int64::MIN)
         end
 
+        # Claims output `partition`, lazily starting input reader fibers on the
+        # first claim, and returns `true` once all output partitions have been claimed.
         def claim_partition(partition : Int32) : Bool
           unless @started
             @started = true
@@ -237,10 +248,12 @@ module QueryFlow
           prev + 1 == @partitioning.partition_count
         end
 
+        # Returns the `ChannelBatchStream` bound to output `partition`.
         def stream_for(partition : Int32) : ChannelBatchStream
           @streams[partition]
         end
 
+        # Spawns one reader fiber per input partition to pump messages into output channels.
         private def start_input_fibers : Nil
           m = @input.output_partitions
           m.times do |in_part|
@@ -251,6 +264,8 @@ module QueryFlow
           end
         end
 
+        # Reads messages from input partition `in_part`, dispatching batches and
+        # coordinating watermarks, barriers, errors, and end-of-stream cleanup.
         private def pump_input(in_part : Int32, upstream : RecordBatchStream, total_inputs : Int32) : Nil
           pool = @context.memory_pool
           cancel = @context.cancellation
@@ -295,6 +310,7 @@ module QueryFlow
           end
         end
 
+        # Routes a non-empty `batch` to output channel(s) according to `#partitioning`.
         private def dispatch_batch(
           batch : Arrow::RecordBatch,
           pool : Arrow::MemoryPool,
@@ -311,6 +327,8 @@ module QueryFlow
           end
         end
 
+        # Evaluates `key_exprs` on `raw_batch`, partitions matching rows by hash,
+        # and sends one gathered sub-batch to each non-empty target partition.
         private def hash_dispatch(
           raw_batch : Arrow::RecordBatch,
           key_exprs : Array(PhysicalExpr),
@@ -368,6 +386,7 @@ module QueryFlow
           end
         end
 
+        # Sends `msg` to output partition `p`, releasing it if cancelled or closed.
         private def send_to_partition(p : Int32, msg : StreamMessage, cancel : CancellationToken) : Nil
           if cancel.cancelled?
             msg.release if msg.is_a?(Arrow::RecordBatch)
@@ -380,6 +399,8 @@ module QueryFlow
           end
         end
 
+        # Advances input partition `in_part`'s watermark to `ts` and broadcasts
+        # a `Watermark` to all outputs whenever the joint minimum advances.
         private def on_input_watermark(in_part : Int32, ts : Int64, suppress_if_max : Bool) : Nil
           to_emit : Watermark? = nil
           @ctrl_mutex.synchronize do
@@ -401,6 +422,8 @@ module QueryFlow
           end
         end
 
+        # Tracks arrival of `CheckpointBarrier(epoch)` across all `total_inputs`
+        # and broadcasts it to every output once all inputs have aligned.
         private def on_input_barrier(epoch : UInt64, total_inputs : Int32) : Nil
           emit_barrier = false
           @ctrl_mutex.synchronize do
@@ -424,6 +447,7 @@ module QueryFlow
           end
         end
 
+        # Forwards `ex` wrapped in a `StreamError` to every open output channel.
         private def broadcast_error(ex : Exception) : Nil
           err = StreamError.new(ex)
           @out_channels.each do |ch|
@@ -489,6 +513,7 @@ module QueryFlow
         CoalescePartitionsExec.new(children[0])
       end
 
+      # Propagates dictionary preservation to `#input`.
       def with_preserve_dictionary(enabled : Bool = true) : ExecutionPlan
         new_input = @input.with_preserve_dictionary(enabled)
         new_input.same?(@input) ? self : CoalescePartitionsExec.new(new_input)

@@ -53,14 +53,17 @@ module QueryFlow
       @fn = block
     end
 
+    # Returns the fixed output `Arrow::DataType` configured for this block UDWF.
     def return_type(arg_types : Array(Arrow::DataType)) : Arrow::DataType
       @return_type
     end
 
+    # Returns the configured nullability flag for this block UDWF.
     def nullable?(arg_nullables : Array(Bool)) : Bool
       @nullable
     end
 
+    # Invokes the backing block over `args` and `partition_rows`, allocating output in `pool`.
     def evaluate_partition(
       args : Array(Arrow::ColumnArray),
       partition_rows : Array(Int32),
@@ -72,23 +75,41 @@ module QueryFlow
 
   # Built-in and user-defined SQL analytical window functions.
   enum WindowFunc : UInt8
+    # Sequential 1-based row number within each partition (`ROW_NUMBER()`).
     RowNumber
+    # Rank within each partition with gaps after ties (`RANK()`).
     Rank
+    # Rank within each partition without gaps after ties (`DENSE_RANK()`).
     DenseRank
+    # Distributes ordered partition rows into `n` roughly equal buckets (`NTILE(n)`).
     Ntile
+    # Relative rank in `[0.0, 1.0]` computed as `(rank - 1) / (partition_size - 1)` (`PERCENT_RANK()`).
     PercentRank
+    # Cumulative distribution fraction in `(0.0, 1.0]` (`CUME_DIST()`).
     CumeDist
+    # Value from a preceding row at a given offset (`LAG(expr [, offset [, default]])`).
     Lag
+    # Value from a following row at a given offset (`LEAD(expr [, offset [, default]])`).
     Lead
+    # Running or framed sum (`SUM(expr)`).
     Sum
+    # Running or framed arithmetic mean (`AVG(expr)`).
     Avg
+    # Running or framed count of non-null values (`COUNT(expr)`).
     Count
+    # Running or framed count of all rows (`COUNT(*)`).
     CountAll
+    # Running or framed minimum value (`MIN(expr)`).
     Min
+    # Running or framed maximum value (`MAX(expr)`).
     Max
+    # First value in the current window frame (`FIRST_VALUE(expr)`).
     FirstValue
+    # Last value in the current window frame (`LAST_VALUE(expr)`).
     LastValue
+    # Nth value (1-based) in the current window frame (`NTH_VALUE(expr, n)`).
     NthValue
+    # User-defined window function dispatched via `WindowUDF`.
     Udf
 
     # Returns the canonical uppercase SQL function name (e.g. `"ROW_NUMBER"`, `"LAG"`).
@@ -156,12 +177,14 @@ module QueryFlow
     )
     end
 
+    # Yields every column name referenced across `#args`, `#partition_by`, and `#order_by`.
     def each_referenced_column(&block : String ->) : Nil
       @args.each(&.each_referenced_column(&block))
       @partition_by.each(&.each_referenced_column(&block))
       @order_by.each { |o| o.expr.each_referenced_column(&block) }
     end
 
+    # Returns all child `LogicalExpr` nodes (`args`, `partition_by`, and `order_by` expressions).
     def children : Array(LogicalExpr)
       list = [] of LogicalExpr
       @args.each { |a| list << a }
@@ -170,6 +193,7 @@ module QueryFlow
       list
     end
 
+    # Returns a new `WindowExpr` with its child expressions replaced by `children` in `#children` order.
     def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
       idx = 0
       new_args = Array(LogicalExpr).new(@args.size) { v = children[idx]; idx += 1; v }
@@ -182,6 +206,7 @@ module QueryFlow
       WindowExpr.new(@func, new_args, new_parts, new_orders, @frame, @udwf)
     end
 
+    # Resolves the output `Arrow::DataType` of this window function against `schema`.
     def data_type(schema : Arrow::Schema) : Arrow::DataType
       case @func
       when .row_number?, .rank?, .dense_rank?, .ntile?, .count?, .count_all?
@@ -202,6 +227,7 @@ module QueryFlow
       end
     end
 
+    # Returns `true` if this window function may produce `NULL` values.
     def nullable?(schema : Arrow::Schema) : Bool
       case @func
       when .row_number?, .rank?, .dense_rank?, .ntile?, .percent_rank?, .cume_dist?, .count?, .count_all?
@@ -214,16 +240,19 @@ module QueryFlow
       end
     end
 
+    # Returns the default SQL-formatted output column name for this window expression.
     def output_name : String
       to_s
     end
 
+    # Returns `true` if `other` is a `WindowExpr` with identical function, arguments, partitioning, ordering, frame, and UDWF.
     def ==(other : LogicalExpr) : Bool
       other.is_a?(WindowExpr) && @func == other.func && @args == other.args &&
         @partition_by == other.partition_by && @order_by == other.order_by &&
         @frame == other.frame && @udwf.try(&.name) == other.udwf.try(&.name)
     end
 
+    # Formats this window expression in SQL `fn(...) OVER (...)` syntax to `io`.
     def to_s(io : IO) : Nil
       io << (@udwf.try(&.name) || @func.sql_name) << '('
       if @func.count_all?
@@ -242,6 +271,7 @@ module QueryFlow
     end
   end
 
+  # Window logical plan operator (`Window`).
   module Plan
     # Appends one or more computed `WindowExpr` columns to its input schema
     # (DataFusion `LogicalPlan::Window` model).
@@ -251,6 +281,8 @@ module QueryFlow
 
       # Window expressions (each a `WindowExpr`, optionally aliased) appended to `#input`'s schema.
       getter window_exprs : Array(LogicalExpr)
+
+      # Output `Arrow::Schema` combining `#input`'s fields with each computed window column.
       getter schema : Arrow::Schema
 
       # Creates a `Window` plan node appending `window_exprs` to `input`.
@@ -272,18 +304,22 @@ module QueryFlow
         Window.new(new_input, @window_exprs, @schema)
       end
 
+      # Reports the boundedness inherited from `#input`.
       def boundedness : Boundedness
         @input.boundedness
       end
 
+      # Returns `[#input]`.
       def children : Array(LogicalPlan)
         [@input] of LogicalPlan
       end
 
+      # Returns a new `Window` node wrapping `children[0]` with the same `#window_exprs`.
       def with_new_children(children : Array(LogicalPlan)) : LogicalPlan
         Window.new(children[0], @window_exprs)
       end
 
+      # Writes a formatted description of this window operator and its input subtree to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "Window: #{@window_exprs.map(&.to_s).join(", ")}")
         @input.describe(io, indent + 1)

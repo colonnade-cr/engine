@@ -88,6 +88,7 @@ module QueryFlow
       raise TypeError.new("Cannot coerce incompatible types #{a} and #{b}")
     end
 
+    # Returns the higher-precision `Arrow::TimeUnit` between `a` and `b`.
     private def finer_time_unit(a : Arrow::TimeUnit, b : Arrow::TimeUnit) : Arrow::TimeUnit
       rank = ->(u : Arrow::TimeUnit) do
         case u
@@ -279,6 +280,7 @@ module QueryFlow
       AliasExpr.new(self, name)
     end
 
+    # Wraps a raw Crystal scalar value in a `LiteralExpr`, or returns `other` unchanged if already a `LogicalExpr`.
     private def wrap_operand(other : LogicalExpr | ScalarValue::RawValue) : LogicalExpr
       other.is_a?(LogicalExpr) ? other : LiteralExpr.new(ScalarValue.from(other))
     end
@@ -296,30 +298,37 @@ module QueryFlow
     def initialize(@name : String, @qualifier : String? = nil)
     end
 
+    # Returns an empty array because `ColumnExpr` is a leaf expression.
     def children : Array(LogicalExpr)
       [] of LogicalExpr
     end
 
+    # Returns `self` unchanged because `ColumnExpr` has no child expressions.
     def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
       self
     end
 
+    # Looks up `#name` in `schema` and returns its `Arrow::DataType`.
     def data_type(schema : Arrow::Schema) : Arrow::DataType
       schema.field(@name).data_type
     end
 
+    # Returns `true` if the referenced column in `schema` is nullable.
     def nullable?(schema : Arrow::Schema) : Bool
       schema.field(@name).nullable?
     end
 
+    # Returns the unqualified column `#name`.
     def output_name : String
       @name
     end
 
+    # Returns `true` if `other` is a `ColumnExpr` with identical `#name` and `#qualifier`.
     def ==(other : LogicalExpr) : Bool
       other.is_a?(ColumnExpr) && @name == other.name && @qualifier == other.qualifier
     end
 
+    # Formats this column reference as `[qualifier.]name` to `io`.
     def to_s(io : IO) : Nil
       if q = @qualifier
         io << q << '.'
@@ -337,30 +346,37 @@ module QueryFlow
     def initialize(@value : ScalarValue)
     end
 
+    # Returns an empty array because `LiteralExpr` is a leaf expression.
     def children : Array(LogicalExpr)
       [] of LogicalExpr
     end
 
+    # Returns `self` unchanged because `LiteralExpr` has no child expressions.
     def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
       self
     end
 
+    # Returns `#value`'s `Arrow::DataType`.
     def data_type(schema : Arrow::Schema) : Arrow::DataType
       @value.data_type
     end
 
+    # Returns `true` if `#value` is `NULL`.
     def nullable?(schema : Arrow::Schema) : Bool
       @value.null?
     end
 
+    # Returns the stringified literal value as its default output column name.
     def output_name : String
       @value.to_s
     end
 
+    # Returns `true` if `other` is a `LiteralExpr` wrapping an equal `#value`.
     def ==(other : LogicalExpr) : Bool
       other.is_a?(LiteralExpr) && @value == other.value
     end
 
+    # Formats `#value` to `io`.
     def to_s(io : IO) : Nil
       @value.to_s(io)
     end
@@ -381,14 +397,17 @@ module QueryFlow
     def initialize(@left : LogicalExpr, @op : BinaryOp, @right : LogicalExpr)
     end
 
+    # Returns `[#left, #right]`.
     def children : Array(LogicalExpr)
       [@left, @right] of LogicalExpr
     end
 
+    # Returns a new `BinaryExpr` combining `children[0]` and `children[1]` with `#op`.
     def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
       BinaryExpr.new(children[0], @op, children[1])
     end
 
+    # Resolves the result `Arrow::DataType` according to `#op` and `TypeCoercion` rules.
     def data_type(schema : Arrow::Schema) : Arrow::DataType
       lt = @left.data_type(schema)
       rt = @right.data_type(schema)
@@ -436,18 +455,22 @@ module QueryFlow
       end
     end
 
+    # Returns `true` if either `#left` or `#right` is nullable.
     def nullable?(schema : Arrow::Schema) : Bool
       @left.nullable?(schema) || @right.nullable?(schema)
     end
 
+    # Returns the default SQL-formatted column name for this binary expression.
     def output_name : String
       to_s
     end
 
+    # Returns `true` if `other` is a `BinaryExpr` with equal operator and operands.
     def ==(other : LogicalExpr) : Bool
       other.is_a?(BinaryExpr) && @op == other.op && @left == other.left && @right == other.right
     end
 
+    # Formats this expression as `(left op right)` to `io`.
     def to_s(io : IO) : Nil
       io << '(' << @left << ' ' << @op.symbol << ' ' << @right << ')'
     end
@@ -462,14 +485,17 @@ module QueryFlow
     def initialize(@expr : LogicalExpr)
     end
 
+    # Returns `[#expr]`.
     def children : Array(LogicalExpr)
       [@expr] of LogicalExpr
     end
 
+    # Returns a new `NotExpr` negating `children[0]`.
     def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
       NotExpr.new(children[0])
     end
 
+    # Validates that `#expr` is boolean or null and returns `Arrow::DataType.boolean`.
     def data_type(schema : Arrow::Schema) : Arrow::DataType
       dt = @expr.data_type(schema)
       unless dt.boolean? || dt.kind.null?
@@ -478,18 +504,22 @@ module QueryFlow
       Arrow::DataType.boolean
     end
 
+    # Returns `true` if `#expr` is nullable.
     def nullable?(schema : Arrow::Schema) : Bool
       @expr.nullable?(schema)
     end
 
+    # Returns the default SQL-formatted column name for this negation.
     def output_name : String
       to_s
     end
 
+    # Returns `true` if `other` is a `NotExpr` with an equal inner `#expr`.
     def ==(other : LogicalExpr) : Bool
       other.is_a?(NotExpr) && @expr == other.expr
     end
 
+    # Formats this expression as `(NOT expr)` to `io`.
     def to_s(io : IO) : Nil
       io << "(NOT " << @expr << ')'
     end
@@ -510,30 +540,37 @@ module QueryFlow
     def initialize(@expr : LogicalExpr, @target_type : Arrow::DataType, @strict : Bool = true)
     end
 
+    # Returns `[#expr]`.
     def children : Array(LogicalExpr)
       [@expr] of LogicalExpr
     end
 
+    # Returns a new `CastExpr` casting `children[0]` to `#target_type` with the same `#strict?` flag.
     def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
       CastExpr.new(children[0], @target_type, @strict)
     end
 
+    # Returns `#target_type`.
     def data_type(schema : Arrow::Schema) : Arrow::DataType
       @target_type
     end
 
+    # Returns `#expr`'s nullability for strict `CAST`, or `true` for `TRY_CAST`.
     def nullable?(schema : Arrow::Schema) : Bool
       @strict ? @expr.nullable?(schema) : true
     end
 
+    # Returns the default SQL-formatted column name for this cast expression.
     def output_name : String
       to_s
     end
 
+    # Returns `true` if `other` is a `CastExpr` with equal operand, target type, and `#strict?` flag.
     def ==(other : LogicalExpr) : Bool
       other.is_a?(CastExpr) && @expr == other.expr && @target_type == other.target_type && @strict == other.strict?
     end
 
+    # Formats this expression as `CAST(expr AS target_type)` to `io`.
     def to_s(io : IO) : Nil
       io << "CAST(" << @expr << " AS " << @target_type << ')'
     end
@@ -551,30 +588,37 @@ module QueryFlow
     def initialize(@expr : LogicalExpr, @name : String)
     end
 
+    # Returns `[#expr]`.
     def children : Array(LogicalExpr)
       [@expr] of LogicalExpr
     end
 
+    # Returns a new `AliasExpr` wrapping `children[0]` under `#name`.
     def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
       AliasExpr.new(children[0], @name)
     end
 
+    # Delegates type resolution to the wrapped `#expr`.
     def data_type(schema : Arrow::Schema) : Arrow::DataType
       @expr.data_type(schema)
     end
 
+    # Delegates nullability resolution to the wrapped `#expr`.
     def nullable?(schema : Arrow::Schema) : Bool
       @expr.nullable?(schema)
     end
 
+    # Returns the alias `#name`.
     def output_name : String
       @name
     end
 
+    # Returns `true` if `other` is an `AliasExpr` with identical `#name` and `#expr`.
     def ==(other : LogicalExpr) : Bool
       other.is_a?(AliasExpr) && @name == other.name && @expr == other.expr
     end
 
+    # Formats this expression as `expr AS name` to `io`.
     def to_s(io : IO) : Nil
       io << @expr << " AS " << @name
     end
@@ -582,14 +626,23 @@ module QueryFlow
 
   # Extended SQL binary operators (modulo, concatenation, bitwise, null-safe distinct).
   enum ExtendedBinaryOp : UInt8
+    # Remainder / modulo operator (`%`).
     Mod
+    # String or list concatenation operator (`||`).
     Concat
+    # Bitwise AND operator (`&`).
     BitAnd
+    # Bitwise OR operator (`|`).
     BitOr
+    # Bitwise XOR operator (`^`).
     BitXor
+    # Bitwise left-shift operator (`<<`).
     ShiftLeft
+    # Bitwise right-shift operator (`>>`).
     ShiftRight
+    # Null-safe inequality predicate (`IS DISTINCT FROM`).
     IsDistinctFrom
+    # Null-safe equality predicate (`IS NOT DISTINCT FROM`).
     IsNotDistinctFrom
 
     # Returns the SQL operator symbol string (e.g. `"%"`, `"||"`, `"IS DISTINCT FROM"`).
@@ -634,14 +687,17 @@ module QueryFlow
     def initialize(@left : LogicalExpr, @op : ExtendedBinaryOp, @right : LogicalExpr)
     end
 
+    # Returns `[#left, #right]`.
     def children : Array(LogicalExpr)
       [@left, @right] of LogicalExpr
     end
 
+    # Returns a new `ExtendedBinaryExpr` combining `children[0]` and `children[1]` with `#op`.
     def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
       ExtendedBinaryExpr.new(children[0], @op, children[1])
     end
 
+    # Resolves the result `Arrow::DataType` for `#op` against `schema`.
     def data_type(schema : Arrow::Schema) : Arrow::DataType
       lt = @left.data_type(schema)
       rt = @right.data_type(schema)
@@ -674,19 +730,23 @@ module QueryFlow
       end
     end
 
+    # Returns `false` for `IS [NOT] DISTINCT FROM`, otherwise `true` if either operand is nullable.
     def nullable?(schema : Arrow::Schema) : Bool
       return false if @op.distinct?
       @left.nullable?(schema) || @right.nullable?(schema)
     end
 
+    # Returns the default SQL-formatted column name for this expression.
     def output_name : String
       to_s
     end
 
+    # Returns `true` if `other` is an `ExtendedBinaryExpr` with equal operator and operands.
     def ==(other : LogicalExpr) : Bool
       other.is_a?(ExtendedBinaryExpr) && @op == other.op && @left == other.left && @right == other.right
     end
 
+    # Formats this expression as `(left op right)` to `io`.
     def to_s(io : IO) : Nil
       io << '(' << @left << ' ' << @op.symbol << ' ' << @right << ')'
     end
@@ -707,14 +767,17 @@ module QueryFlow
     def initialize(@expr : LogicalExpr, @expected : Bool, @negated : Bool = false)
     end
 
+    # Returns `[#expr]`.
     def children : Array(LogicalExpr)
       [@expr] of LogicalExpr
     end
 
+    # Returns a new `IsBoolExpr` wrapping `children[0]` with the same `#expected?` and `#negated?` flags.
     def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
       IsBoolExpr.new(children[0], @expected, @negated)
     end
 
+    # Validates that `#expr` is boolean or null and returns `Arrow::DataType.boolean`.
     def data_type(schema : Arrow::Schema) : Arrow::DataType
       dt = @expr.data_type(schema)
       unless dt.boolean? || dt.kind.null?
@@ -723,18 +786,22 @@ module QueryFlow
       Arrow::DataType.boolean
     end
 
+    # Always returns `false` because `IS [NOT] TRUE/FALSE` never produces `NULL`.
     def nullable?(schema : Arrow::Schema) : Bool
       false
     end
 
+    # Returns the default SQL-formatted column name for this predicate.
     def output_name : String
       to_s
     end
 
+    # Returns `true` if `other` is an `IsBoolExpr` with equal operand, `#expected?`, and `#negated?`.
     def ==(other : LogicalExpr) : Bool
       other.is_a?(IsBoolExpr) && @expr == other.expr && @expected == other.expected? && @negated == other.negated?
     end
 
+    # Formats this expression as `(expr IS [NOT] TRUE|FALSE)` to `io`.
     def to_s(io : IO) : Nil
       io << '(' << @expr << (@negated ? " IS NOT " : " IS ") << (@expected ? "TRUE" : "FALSE") << ')'
     end
@@ -749,14 +816,17 @@ module QueryFlow
     def initialize(@elements : Array(LogicalExpr))
     end
 
+    # Returns `#elements` as the child expressions of this array literal.
     def children : Array(LogicalExpr)
       @elements
     end
 
+    # Returns a new `ArrayLiteralExpr` holding `children` as its elements.
     def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
       ArrayLiteralExpr.new(children)
     end
 
+    # Resolves the `Arrow::DataType.list(...)` type by unifying all element types against `schema`.
     def data_type(schema : Arrow::Schema) : Arrow::DataType
       return Arrow::DataType.list(Arrow::DataType.null) if @elements.empty?
       dt = Arrow::DataType.null
@@ -766,18 +836,22 @@ module QueryFlow
       Arrow::DataType.list(dt)
     end
 
+    # Always returns `false` because an `ARRAY[...]` literal itself is non-null.
     def nullable?(schema : Arrow::Schema) : Bool
       false
     end
 
+    # Returns the default SQL-formatted column name for this array literal.
     def output_name : String
       to_s
     end
 
+    # Returns `true` if `other` is an `ArrayLiteralExpr` with equal `#elements`.
     def ==(other : LogicalExpr) : Bool
       other.is_a?(ArrayLiteralExpr) && @elements == other.elements
     end
 
+    # Formats this expression as `ARRAY[e1, e2, ...]` to `io`.
     def to_s(io : IO) : Nil
       io << "ARRAY[" << @elements.map(&.to_s).join(", ") << ']'
     end
@@ -795,14 +869,17 @@ module QueryFlow
     def initialize(@expr : LogicalExpr, @index : LogicalExpr)
     end
 
+    # Returns `[#expr, #index]`.
     def children : Array(LogicalExpr)
       [@expr, @index] of LogicalExpr
     end
 
+    # Returns a new `SubscriptExpr` indexing `children[0]` by `children[1]`.
     def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
       SubscriptExpr.new(children[0], children[1])
     end
 
+    # Returns the list element type or map value type of `#expr` against `schema`.
     def data_type(schema : Arrow::Schema) : Arrow::DataType
       dt = @expr.data_type(schema)
       if dt.list?
@@ -814,18 +891,22 @@ module QueryFlow
       end
     end
 
+    # Always returns `true` because out-of-bounds indices or missing keys yield `NULL`.
     def nullable?(schema : Arrow::Schema) : Bool
       true
     end
 
+    # Returns the default SQL-formatted column name for this subscript expression.
     def output_name : String
       to_s
     end
 
+    # Returns `true` if `other` is a `SubscriptExpr` with equal `#expr` and `#index`.
     def ==(other : LogicalExpr) : Bool
       other.is_a?(SubscriptExpr) && @expr == other.expr && @index == other.index
     end
 
+    # Formats this expression as `expr[index]` to `io`.
     def to_s(io : IO) : Nil
       io << @expr << '[' << @index << ']'
     end
@@ -843,14 +924,17 @@ module QueryFlow
     def initialize(@expr : LogicalExpr, @field_name : String)
     end
 
+    # Returns `[#expr]`.
     def children : Array(LogicalExpr)
       [@expr] of LogicalExpr
     end
 
+    # Returns a new `GetFieldExpr` extracting `#field_name` from `children[0]`.
     def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
       GetFieldExpr.new(children[0], @field_name)
     end
 
+    # Looks up `#field_name` in `#expr`'s `Struct` type and returns its `Arrow::DataType`.
     def data_type(schema : Arrow::Schema) : Arrow::DataType
       dt = @expr.data_type(schema)
       unless dt.struct?
@@ -862,18 +946,22 @@ module QueryFlow
       raise SchemaError.new("Struct field #{@field_name.inspect} not found in #{dt}")
     end
 
+    # Always returns `true` because a null struct or nullable field yields `NULL`.
     def nullable?(schema : Arrow::Schema) : Bool
       true
     end
 
+    # Returns `"<expr>.<field_name>"` as the default output column name.
     def output_name : String
       "#{@expr.output_name}.#{@field_name}"
     end
 
+    # Returns `true` if `other` is a `GetFieldExpr` with equal `#expr` and `#field_name`.
     def ==(other : LogicalExpr) : Bool
       other.is_a?(GetFieldExpr) && @expr == other.expr && @field_name == other.field_name
     end
 
+    # Formats this expression as `expr.field_name` to `io`.
     def to_s(io : IO) : Nil
       io << @expr << '.' << @field_name
     end

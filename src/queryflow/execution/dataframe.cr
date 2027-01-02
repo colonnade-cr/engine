@@ -266,6 +266,7 @@ module QueryFlow
       @builder.explain
     end
 
+    # Renders `batches` conforming to `schema` as a padded ASCII grid table.
     private def format_batches(schema : Arrow::Schema, batches : Array(Arrow::RecordBatch)) : String
       headers = schema.fields.map(&.name)
       rows = [] of Array(String)
@@ -313,6 +314,7 @@ module QueryFlow
       end
     end
 
+    # Formats the cell at physical row `r` of `col` as a display string.
     private def format_cell(col : Arrow::ColumnArray, r : Int32) : String
       if col.is_a?(Arrow::ConstantArray)
         return format_cell(col.value, 0)

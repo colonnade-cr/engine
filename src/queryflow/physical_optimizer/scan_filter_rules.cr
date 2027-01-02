@@ -2,6 +2,7 @@ require "./physical_optimizer"
 require "../physical_plan/runtime_filter"
 
 module QueryFlow
+  # Scan-level and runtime-filter physical optimization rules.
   module PhysicalOptimizerRules
     # Moves `FilterExec` predicates into scans that support them through
     # `ExecutionPlan#with_row_filter`, so that these need not decode the other
@@ -72,6 +73,8 @@ module QueryFlow
         changed ? plan.with_new_children(optimized) : plan
       end
 
+      # Inspects `join` and attaches runtime filters to probe-side scans for each
+      # selective equi-join key.
       private def add_filters(join : Physical::HashJoinExec) : ExecutionPlan
         build, probe = join.build_left? ? {join.left, join.right} : {join.right, join.left}
         build_keys, probe_keys = join.left_key_indices, join.right_key_indices
@@ -127,6 +130,8 @@ module QueryFlow
         known.min unless known.empty? || (rows.nil? && below.nil?)
       end
 
+      # Estimates the number of distinct values for `column` produced by `join`
+      # by combining estimates from its left and right inputs.
       private def estimate_join_keys(join : Physical::HashJoinExec, column : Int32) : Int64?
         source = (projection = join.output_projection) ? projection[column] : column
         width = join.left.schema.size
@@ -171,10 +176,12 @@ module QueryFlow
         end
       end
 
+      # Pushes `target` remapped to `column` into a single-child operator's input.
       private def push_into_input(node : ExecutionPlan, column : Int32, target : Physical::RuntimeFilterTarget) : ExecutionPlan?
         push(node.children[0], target.copy_with(column: column)).try { |input| node.with_new_children([input]) }
       end
 
+      # Pushes `target` into each branch of `UnionExec` whose column type matches.
       private def push_into_union(node : Physical::UnionExec, target : Physical::RuntimeFilterTarget) : ExecutionPlan?
         kind = node.schema[target.column].data_type.kind
         left, right = {node.left, node.right}.map do |input|
@@ -206,6 +213,7 @@ module QueryFlow
         node.with_new_children([left || node.left, right || node.right]) if left || right
       end
 
+      # Pushes `target` into one join input side when `column` is present and matches `kind`.
       private def push_into_side(input : ExecutionPlan, column : Int32?, kind : Arrow::TypeKind, target : Physical::RuntimeFilterTarget) : ExecutionPlan?
         return nil unless column && input.schema[column].data_type.kind == kind
         push(input, target.copy_with(column: column))

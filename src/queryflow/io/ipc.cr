@@ -5,6 +5,7 @@ require "../physical_plan/execution_plan"
 require "../physical_plan/channel_stream"
 
 module QueryFlow
+  # Reopens `IOFormat` to add the QIPC binary stream codec and scan operator.
   module IOFormat
     # Self-describing QueryFlow Columnar Binary IPC stream format (`QIPC`).
     # Losslessly serializes schema + off-GC `RecordBatch` streams directly to/from

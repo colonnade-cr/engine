@@ -63,7 +63,9 @@ module QueryFlow
         write_line(io, indent, "VirtualTableExec: #{@name}")
       end
 
+      # Single-batch `RecordBatchStream` that lazily invokes the virtual table producer.
       private class VirtualTableStream < RecordBatchStream
+        # Projected output schema of this stream.
         getter schema : Arrow::Schema
         @projection : Array(Int32)?
         @fetch : Int64?
@@ -71,9 +73,11 @@ module QueryFlow
         @pool : Arrow::MemoryPool
         @state = 0
 
+        # Creates a stream wrapping `producer` with optional `projection` and `fetch` limit.
         def initialize(@schema, @projection, @fetch, @producer, @pool)
         end
 
+        # Emits the produced batch (if non-empty), followed by `Watermark::MAX` and `EndOfStream`.
         def next_message : StreamMessage
           case @state
           when 0
@@ -104,6 +108,7 @@ module QueryFlow
           end
         end
 
+        # Marks the stream as finished so subsequent reads return `EndOfStream`.
         def close : Nil
           @state = 3
         end
@@ -140,6 +145,7 @@ module QueryFlow
       @schema = plan.schema
     end
 
+    # Returns `Boundedness::Bounded` for SQL views.
     def boundedness : Boundedness
       Boundedness::Bounded
     end
@@ -187,6 +193,7 @@ module QueryFlow
   class NdjsonTable
     include TableProvider
 
+    # Arrow schema of the NDJSON table.
     getter schema : Arrow::Schema
     @store : IOStore::ObjectStore
     @path : String
@@ -197,6 +204,7 @@ module QueryFlow
       @schema = schema || infer_schema
     end
 
+    # Returns `Boundedness::Bounded` because NDJSON files are finite.
     def boundedness : Boundedness
       Boundedness::Bounded
     end
@@ -215,6 +223,7 @@ module QueryFlow
       end
     end
 
+    # Infers an `Arrow::Schema` from the first non-empty JSON object line in `@path`.
     private def infer_schema : Arrow::Schema
       fields = [] of Arrow::Field
       @store.open_read(@path) do |io|
@@ -267,6 +276,7 @@ module QueryFlow
       end
     end
 
+    # Builds a single typed `Arrow::ColumnArray` for `field` across parsed JSON `rows`.
     private def self.build_col(
       field : Arrow::Field,
       rows : Array(Hash(String, JSON::Any)),
@@ -322,10 +332,12 @@ module QueryFlow
       }
     end
 
+    # Returns the list of built-in `information_schema` table names.
     def table_names : Array(String)
       @tables.keys
     end
 
+    # Looks up a built-in `information_schema` table case-insensitively by `name`.
     def table?(name : String) : TableProvider?
       @tables[name.downcase]?
     end
@@ -350,6 +362,7 @@ module QueryFlow
     def initialize(@session : Session)
     end
 
+    # Returns the fixed `SCHEMA` for `information_schema.tables`.
     def schema : Arrow::Schema
       SCHEMA
     end
@@ -420,6 +433,7 @@ module QueryFlow
     def initialize(@session : Session)
     end
 
+    # Returns the fixed `SCHEMA` for `information_schema.columns`.
     def schema : Arrow::Schema
       SCHEMA
     end
@@ -492,6 +506,7 @@ module QueryFlow
     def initialize(@session : Session)
     end
 
+    # Returns the fixed `SCHEMA` for `information_schema.schemata`.
     def schema : Arrow::Schema
       SCHEMA
     end

@@ -379,6 +379,7 @@ module QueryFlow
     end
   end
 
+  # Reopens `Session` to expose Apache ORC registration and export helpers.
   class Session
     # Registers an Apache ORC file at `uri` as a queryable SQL table named `name`,
     # enabling projection pushdown and stripe/row-group statistics pruning.

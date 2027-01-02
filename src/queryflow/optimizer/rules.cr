@@ -107,14 +107,17 @@ module QueryFlow
       def initialize
       end
 
+      # Returns `"constant_folding"`.
       def name : String
         "constant_folding"
       end
 
+      # Rewrites `plan` bottom-up, folding constant expressions and pruning provably empty subtrees.
       def rewrite(plan : LogicalPlan) : LogicalPlan
         rewrite_node(plan)
       end
 
+      # Recursively folds expressions and collapses always-false filters or zero-row limits.
       private def rewrite_node(node : LogicalPlan) : LogicalPlan
         case node
         when Plan::Filter
@@ -184,6 +187,7 @@ module QueryFlow
         end
       end
 
+      # Recursively folds constant subexpressions within `expr`.
       private def fold_expr(expr : LogicalExpr) : LogicalExpr
         case expr
         when ColumnExpr, LiteralExpr
@@ -237,6 +241,7 @@ module QueryFlow
         end
       end
 
+      # Applies boolean short-circuit identities and constant evaluation to a `BinaryExpr`.
       private def fold_binary(node : BinaryExpr) : LogicalExpr
         l = node.left
         r = node.right
@@ -286,6 +291,7 @@ module QueryFlow
         node
       end
 
+      # Evaluates a constant `Int64` binary operation `op`, returning `nil` for division by zero or unsupported ops.
       private def fold_int64(a : Int64, b : Int64, op : BinaryOp) : LogicalExpr?
         case op
         when .add? then LiteralExpr.new(ScalarValue.from(a &+ b))
@@ -302,6 +308,7 @@ module QueryFlow
         end
       end
 
+      # Evaluates a constant `Int32` binary operation `op`, returning `nil` for division by zero or unsupported ops.
       private def fold_int32(a : Int32, b : Int32, op : BinaryOp) : LogicalExpr?
         case op
         when .add? then LiteralExpr.new(ScalarValue.from(a &+ b))
@@ -318,6 +325,7 @@ module QueryFlow
         end
       end
 
+      # Evaluates a constant `Float64` binary operation `op`, returning `nil` for unsupported ops.
       private def fold_float64(a : Float64, b : Float64, op : BinaryOp) : LogicalExpr?
         case op
         when .add? then LiteralExpr.new(ScalarValue.from(a + b))
@@ -334,6 +342,7 @@ module QueryFlow
         end
       end
 
+      # Evaluates a constant `String` comparison `op`, returning `nil` for non-comparison ops.
       private def fold_string(a : String, b : String, op : BinaryOp) : LogicalExpr?
         case op
         when .eq?  then LiteralExpr.new(ScalarValue.from(a == b))
@@ -359,14 +368,17 @@ module QueryFlow
       def initialize
       end
 
+      # Returns `"filter_pushdown"`.
       def name : String
         "filter_pushdown"
       end
 
+      # Rewrites `plan` by pushing `Plan::Filter` predicates as far down the tree as semantics allow.
       def rewrite(plan : LogicalPlan) : LogicalPlan
         push(plan)
       end
 
+      # Recursively descends `node` and pushes any encountered `Plan::Filter` into its input.
       private def push(node : LogicalPlan) : LogicalPlan
         if node.is_a?(Plan::Filter)
           inner = push(node.input)
@@ -377,6 +389,7 @@ module QueryFlow
         end
       end
 
+      # Pushes `predicate` through `input` (merging filters, rewriting projections, pushing into joins/scans/aggregates/windows).
       private def push_filter_into(
         input : LogicalPlan,
         predicate : LogicalExpr,
@@ -693,6 +706,7 @@ module QueryFlow
         end
       end
 
+      # Replaces `ColumnExpr` references in `expr` using `mapping`.
       private def rewrite_columns(expr : LogicalExpr, mapping : Hash(String, LogicalExpr)) : LogicalExpr
         case expr
         when ColumnExpr
@@ -723,6 +737,7 @@ module QueryFlow
         end
       end
 
+      # Rewrites disambiguated right-side join column names in `expr` back to their original `right_fields` names.
       private def rewrite_right_join_columns(
         expr : LogicalExpr,
         right_out_names : Array(String),
@@ -778,6 +793,7 @@ module QueryFlow
         @small : Array(String)
         @large : Set(String)?
 
+        # Creates a `ColSet` pre-sized for `capacity` column names.
         def initialize(capacity : Int32 = 8)
           if capacity > 16
             @small = [] of String
@@ -788,9 +804,12 @@ module QueryFlow
           end
         end
 
+        # Internal copy constructor for `#dup`.
+        # :nodoc:
         protected def initialize(@small : Array(String), @large : Set(String)?)
         end
 
+        # Returns `true` if no column names are stored in this set.
         def empty? : Bool
           if l = @large
             l.empty?
@@ -799,6 +818,7 @@ module QueryFlow
           end
         end
 
+        # Returns `true` if `name` is present in this set.
         def includes?(name : String) : Bool
           if l = @large
             l.includes?(name)
@@ -808,6 +828,7 @@ module QueryFlow
           end
         end
 
+        # Inserts `name` into this set, promoting to `Set(String)` once size exceeds 16.
         def <<(name : String) : self
           if l = @large
             l << name
@@ -826,6 +847,7 @@ module QueryFlow
           self
         end
 
+        # Removes `name` from this set if present.
         def delete(name : String) : Nil
           if l = @large
             l.delete(name)
@@ -834,6 +856,7 @@ module QueryFlow
           end
         end
 
+        # Returns a shallow copy of this column set.
         def dup : ColSet
           if l = @large
             ColSet.new([] of String, l.dup)
@@ -843,10 +866,12 @@ module QueryFlow
         end
       end
 
+      # Returns `"projection_pushdown"`.
       def name : String
         "projection_pushdown"
       end
 
+      # Rewrites `plan` top-down, pruning unused columns and pushing column projections into `Plan::TableScan`.
       def rewrite(plan : LogicalPlan) : LogicalPlan
         sch = plan.schema
         required = ColSet.new(sch.size)
@@ -854,6 +879,7 @@ module QueryFlow
         prune(plan, required)
       end
 
+      # Adds all columns referenced by `expr` to `required` (copy-on-write via `copied`).
       private def ensure_expr_columns(required : ColSet, expr : LogicalExpr, copied : Bool) : {ColSet, Bool}
         out = required
         c_flag = copied
@@ -869,6 +895,7 @@ module QueryFlow
         {out, c_flag}
       end
 
+      # Recursively prunes unused columns from `node` given the `required` upstream column set.
       private def prune(node : LogicalPlan, required : ColSet) : LogicalPlan
         case node
         when Plan::Projection
@@ -1104,14 +1131,17 @@ module QueryFlow
       def initialize
       end
 
+      # Returns `"limit_pushdown"`.
       def name : String
         "limit_pushdown"
       end
 
+      # Rewrites `plan` by composing adjacent limits and pushing `Limit` nodes into scans.
       def rewrite(plan : LogicalPlan) : LogicalPlan
         push(plan)
       end
 
+      # Recursively descends `node` and pushes any encountered `Plan::Limit` into its input.
       private def push(node : LogicalPlan) : LogicalPlan
         if node.is_a?(Plan::Limit)
           inner = push(node.input)
@@ -1122,6 +1152,7 @@ module QueryFlow
         end
       end
 
+      # Pushes `skip` and `fetch` through `Projection`, `WatermarkAssign`, adjacent `Limit`, or into `TableScan#fetch`.
       private def push_limit(
         input : LogicalPlan,
         skip : Int64,
@@ -1173,14 +1204,17 @@ module QueryFlow
       def initialize
       end
 
+      # Returns `"simplify_expressions"`.
       def name : String
         "simplify_expressions"
       end
 
+      # Rewrites `plan` bottom-up, simplifying filter predicates and projection expressions.
       def rewrite(plan : LogicalPlan) : LogicalPlan
         rewrite_node(plan)
       end
 
+      # Recursively simplifies predicates in `Plan::Filter` and expressions in `Plan::Projection`.
       private def rewrite_node(node : LogicalPlan) : LogicalPlan
         case node
         when Plan::Filter
@@ -1205,6 +1239,7 @@ module QueryFlow
         end
       end
 
+      # Simplifies a filter predicate, deduplicating conjuncts and tightening/checking numeric column bounds.
       private def simplify_predicate(expr : LogicalExpr) : LogicalExpr
         simp = simplify_expr(expr)
         conjuncts = simp.split_conjuncts
@@ -1284,6 +1319,7 @@ module QueryFlow
         LogicalExpr.combine_conjuncts(common)
       end
 
+      # Extracts `{column_name, is_lower, inclusive, value}` from a simple column-vs-literal range comparison.
       private def extract_numeric_bound(expr : LogicalExpr) : {String, Bool, Bool, Float64}?
         return nil unless expr.is_a?(BinaryExpr)
         if expr.left.is_a?(ColumnExpr) && expr.right.is_a?(LiteralExpr)
@@ -1313,6 +1349,7 @@ module QueryFlow
         end
       end
 
+      # Converts a numeric `ScalarValue` to `Float64`, returning `nil` for non-numeric or `NaN` values.
       private def literal_to_f64(sv : ScalarValue) : Float64?
         case v = sv.value
         when Int8    then v.to_f64
@@ -1329,6 +1366,7 @@ module QueryFlow
         end
       end
 
+      # Rewrites `expr` bottom-up using algebraic/boolean identities (`NOT`, `AND`/`OR`, `IN`, `CASE`).
       private def simplify_expr(expr : LogicalExpr) : LogicalExpr
         expr.transform_up do |node|
           case node
@@ -1415,20 +1453,24 @@ module QueryFlow
       def initialize
       end
 
+      # Returns `"common_subexpr_eliminate"`.
       def name : String
         "common_subexpr_eliminate"
       end
 
+      # Rewrites `plan` bottom-up, hoisting repeated subexpressions inside `Plan::Projection` nodes.
       def rewrite(plan : LogicalPlan) : LogicalPlan
         rewrite_node(plan)
       end
 
+      # Recursively visits children and applies CSE to each `Plan::Projection`.
       private def rewrite_node(node : LogicalPlan) : LogicalPlan
         current = OptimizerRules.rewrite_children(node) { |c| rewrite_node(c) }
         return current unless current.is_a?(Plan::Projection)
         eliminate_in_projection(current)
       end
 
+      # Splits `proj` into an inner CSE-computing projection and an outer projection referencing hoisted columns.
       private def eliminate_in_projection(proj : Plan::Projection) : LogicalPlan
         counts = Hash(String, Int32).new(0)
         expr_by_key = {} of String => LogicalExpr
@@ -1493,6 +1535,7 @@ module QueryFlow
         Plan::Projection.new(inner_proj, working_exprs)
       end
 
+      # Returns `true` if `expr` is a non-trivial, non-volatile expression worth hoisting.
       private def eligible_cse?(expr : LogicalExpr) : Bool
         case expr
         when BinaryExpr, ExtendedBinaryExpr, CastExpr, CaseExpr, LikeExpr, InListExpr
@@ -1504,15 +1547,18 @@ module QueryFlow
         end
       end
 
+      # Returns `true` if `expr` or any descendant invokes a volatile `ScalarUDF`.
       private def contains_volatile?(expr : LogicalExpr) : Bool
         return true if expr.is_a?(ScalarUdfExpr) && expr.udf.volatile?
         expr.children.any? { |c| contains_volatile?(c) }
       end
 
+      # Returns the cached canonical string key for `expr`.
       private def expr_key(expr : LogicalExpr, cache : Hash(UInt64, String)) : String
         cache[expr.object_id] ||= expr.to_s
       end
 
+      # Counts occurrences of eligible non-volatile subexpressions in `expr`, returning whether any descendant is volatile.
       private def count_subexprs(
         expr : LogicalExpr,
         counts : Hash(String, Int32),
@@ -1531,6 +1577,7 @@ module QueryFlow
         has_volatile
       end
 
+      # Counts how many times eligible subexpressions matching `key` appear inside `expr`.
       private def count_occurrences(expr : LogicalExpr, key : String, key_cache : Hash(UInt64, String)) : Int32
         if eligible_cse?(expr) && expr_key(expr, key_cache) == key
           return 1
@@ -1540,6 +1587,7 @@ module QueryFlow
         total
       end
 
+      # Replaces occurrences of `key` in `expr` with `ColumnExpr.new(col_name)` while preserving `expr`'s output column name.
       private def replace_key_preserving_alias(expr : LogicalExpr, key : String, col_name : String, key_cache : Hash(UInt64, String)) : LogicalExpr
         if expr.is_a?(AliasExpr)
           replaced = replace_key(expr.expr, key, col_name, key_cache)
@@ -1551,6 +1599,7 @@ module QueryFlow
         end
       end
 
+      # Replaces every eligible subexpression matching `key` in `expr` with `ColumnExpr.new(col_name)`.
       private def replace_key(expr : LogicalExpr, key : String, col_name : String, key_cache : Hash(UInt64, String)) : LogicalExpr
         return ColumnExpr.new(col_name) if eligible_cse?(expr) && expr_key(expr, key_cache) == key
         expr.transform_up do |n|
@@ -1569,14 +1618,17 @@ module QueryFlow
       def initialize
       end
 
+      # Returns `"eliminate_cross_join"`.
       def name : String
         "eliminate_cross_join"
       end
 
+      # Rewrites `plan` bottom-up, converting `Filter(CrossJoin)` nodes with equi-join predicates into inner `Plan::Join`s.
       def rewrite(plan : LogicalPlan) : LogicalPlan
         rewrite_node(plan)
       end
 
+      # Recursively visits children and extracts equi-join key pairs from `Filter(CrossJoin)` nodes.
       private def rewrite_node(node : LogicalPlan) : LogicalPlan
         current = OptimizerRules.rewrite_children(node) { |c| rewrite_node(c) }
         return current unless current.is_a?(Plan::Filter) && current.input.is_a?(Plan::CrossJoin)
@@ -1633,14 +1685,17 @@ module QueryFlow
       def initialize
       end
 
+      # Returns `"eliminate_outer_join"`.
       def name : String
         "eliminate_outer_join"
       end
 
+      # Rewrites `plan` bottom-up, narrowing outer joins when an enclosing `Filter` rejects NULLs from nullable sides.
       def rewrite(plan : LogicalPlan) : LogicalPlan
         rewrite_node(plan)
       end
 
+      # Recursively visits children and downgrades outer `Plan::Join` types under null-rejecting `Plan::Filter`s.
       private def rewrite_node(node : LogicalPlan) : LogicalPlan
         current = OptimizerRules.rewrite_children(node) { |c| rewrite_node(c) }
         return current unless current.is_a?(Plan::Filter) && current.input.is_a?(Plan::Join)
@@ -1694,6 +1749,7 @@ module QueryFlow
         Plan::Filter.new(new_join, current.predicate)
       end
 
+      # Returns `true` if `expr` evaluates to `false` or `NULL` whenever all columns in `side_cols` are `NULL`.
       private def rejects_nulls?(expr : LogicalExpr, side_cols : Set(String)) : Bool
         case expr
         when IsNullExpr
@@ -1721,6 +1777,7 @@ module QueryFlow
         end
       end
 
+      # Returns `true` if `expr` strictly evaluates to `NULL` when any column in `side_cols` is `NULL`.
       private def strictly_propagates_null?(expr : LogicalExpr, side_cols : Set(String)) : Bool
         case expr
         when ColumnExpr
@@ -1744,14 +1801,17 @@ module QueryFlow
       def initialize
       end
 
+      # Returns `"eliminate_duplicated_expr"`.
       def name : String
         "eliminate_duplicated_expr"
       end
 
+      # Rewrites `plan` bottom-up, removing duplicate sort keys and group-by expressions.
       def rewrite(plan : LogicalPlan) : LogicalPlan
         rewrite_node(plan)
       end
 
+      # Recursively visits children and deduplicates expressions in `Plan::Sort` and `Plan::Aggregate`.
       private def rewrite_node(node : LogicalPlan) : LogicalPlan
         current = OptimizerRules.rewrite_children(node) { |c| rewrite_node(c) }
         case current
@@ -1796,14 +1856,17 @@ module QueryFlow
       def initialize
       end
 
+      # Returns `"unwrap_cast_in_comparison"`.
       def name : String
         "unwrap_cast_in_comparison"
       end
 
+      # Rewrites `plan` bottom-up, unwrapping widening numeric casts in `Plan::Filter` comparisons.
       def rewrite(plan : LogicalPlan) : LogicalPlan
         rewrite_node(plan)
       end
 
+      # Recursively visits children and unwraps widening casts inside `Plan::Filter#predicate`.
       private def rewrite_node(node : LogicalPlan) : LogicalPlan
         current = OptimizerRules.rewrite_children(node) { |c| rewrite_node(c) }
         return current unless current.is_a?(Plan::Filter)
@@ -1813,6 +1876,7 @@ module QueryFlow
         rewritten.same?(current.predicate) ? current : Plan::Filter.new(current.input, rewritten)
       end
 
+      # Rewrites comparisons of the form `CAST(col AS Wide) op lit` into `col op narrowed_lit` when lossless.
       private def unwrap_expr(expr : LogicalExpr, schema : Arrow::Schema) : LogicalExpr
         expr.transform_up do |n|
           if n.is_a?(BinaryExpr) && n.op.comparison?
@@ -1837,6 +1901,7 @@ module QueryFlow
         end
       end
 
+      # Attempts to losslessly narrow `lit` to the source type of a widening `cast`, returning `nil` if not exact.
       private def try_narrow(cast : CastExpr, lit : LiteralExpr, schema : Arrow::Schema) : LiteralExpr?
         return nil if lit.value.null?
         src_dt = begin
@@ -1887,6 +1952,7 @@ module QueryFlow
         end
       end
 
+      # Returns `true` if casting from `src` to `dst` is a widening numeric conversion.
       private def widening_numeric_cast?(src : Arrow::DataType, dst : Arrow::DataType) : Bool
         case src.kind
         when .int8?    then dst.kind.int16? || dst.kind.int32? || dst.kind.int64? || dst.kind.float32? || dst.kind.float64?
@@ -1901,6 +1967,7 @@ module QueryFlow
         end
       end
 
+      # Returns `v` as an exact `Int64` if representable without precision loss, otherwise `nil`.
       private def exact_int64?(v) : Int64?
         case v
         when Int8   then v.to_i64

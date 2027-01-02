@@ -659,11 +659,13 @@ module QueryFlow
     end
   end
 
+  # Reopens `IOFormat` to expose `QueryFlow::Delta` under `QueryFlow::IOFormat::Delta`.
   module IOFormat
     # Convenience alias referencing `QueryFlow::Delta`.
     alias Delta = QueryFlow::Delta
   end
 
+  # Reopens `Session` to expose Delta Lake registration and export helpers.
   class Session
     # Registers a Delta Lake table at `uri` (optionally pinned to `version` for
     # time-travel queries).

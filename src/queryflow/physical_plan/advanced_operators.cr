@@ -106,7 +106,10 @@ module QueryFlow
         @right.describe(io, indent + 1)
       end
 
+      # Pull-based stream executing a nested-loop join by materializing the right
+      # input once and probing it with each incoming left batch.
       private class NestedLoopJoinStream < RecordBatchStream
+        # Returns the output `Arrow::Schema` produced by the join.
         getter schema : Arrow::Schema
 
         @left : RecordBatchStream
@@ -125,12 +128,15 @@ module QueryFlow
         @closed = false
         @ready = Deque(StreamMessage).new
 
+        # Creates a `NestedLoopJoinStream` joining `left` and `right` under `filter`.
         def initialize(
           @left, @right, @left_schema, @right_schema, @filter, @join_type, @schema, @filter_schema,
           @pool, @cancellation,
         )
         end
 
+        # Pulls the next joined `RecordBatch` or control message, emitting any
+        # unmatched right rows for `Right`/`Full` joins upon left `EndOfStream`.
         def next_message : StreamMessage
           return @ready.shift unless @ready.empty?
           return EndOfStream.new if @closed
@@ -162,6 +168,7 @@ module QueryFlow
           end
         end
 
+        # Releases the materialized right batch, drains queued messages, and closes both inputs.
         def close : Nil
           return if @closed
           @closed = true
@@ -174,6 +181,7 @@ module QueryFlow
           @right.close
         end
 
+        # Materializes and concatenates the entire right input stream once on first pull.
         private def ensure_right_loaded! : Nil
           return if @built
           @built = true
@@ -199,6 +207,8 @@ module QueryFlow
           end
         end
 
+        # Evaluates `#filter` against every left row paired with all right rows
+        # and returns the resulting joined batch, or `nil` if no rows matched.
         private def process_left_batch(raw_left : Arrow::RecordBatch) : Arrow::RecordBatch?
           left_dense = raw_left.filtered? ? Arrow::Kernels.compact(raw_left, @pool) : raw_left.retain
           begin
@@ -287,6 +297,8 @@ module QueryFlow
           end
         end
 
+        # Gathers matched left and right columns by index into an output `RecordBatch`,
+        # filling `-1` indices with nulls for outer joins.
         private def build_output(
           left_b : Arrow::RecordBatch,
           right_b : Arrow::RecordBatch?,
@@ -311,6 +323,8 @@ module QueryFlow
           end
         end
 
+        # Appends a batch of unmatched right rows paired with null left columns
+        # to `@ready` for `Right` and `Full` outer joins.
         private def emit_unmatched_right : Nil
           rb = @right_batch
           rm = @right_matched
@@ -330,6 +344,7 @@ module QueryFlow
           end
         end
 
+        # Releases the materialized right batch and clears right-match tracking.
         private def release_right : Nil
           @right_batch.try(&.release)
           @right_batch = nil
@@ -456,7 +471,9 @@ module QueryFlow
         @right.describe(io, indent + 1)
       end
 
+      # Pull-based stream executing a sort-merge equi-join over pre-sorted left and right streams.
       private class SortMergeJoinStream < RecordBatchStream
+        # Returns the output `Arrow::Schema` produced by the join.
         getter schema : Arrow::Schema
 
         @left : RecordBatchStream
@@ -472,12 +489,15 @@ module QueryFlow
         @computed = false
         @closed = false
 
+        # Creates a `SortMergeJoinStream` merging `left` and `right` on `left_keys` = `right_keys`.
         def initialize(
           @left, @right, @left_schema, @right_schema, @left_keys, @right_keys,
           @join_type, @schema, @pool, @cancellation,
         )
         end
 
+        # Pulls the next joined `RecordBatch` or control message, running the
+        # merge pass lazily on the first pull.
         def next_message : StreamMessage
           return @ready.shift unless @ready.empty?
           return EndOfStream.new if @closed
@@ -488,6 +508,7 @@ module QueryFlow
           @ready.empty? ? EndOfStream.new : @ready.shift
         end
 
+        # Drains queued messages and closes both input streams.
         def close : Nil
           return if @closed
           @closed = true
@@ -499,6 +520,8 @@ module QueryFlow
           @right.close
         end
 
+        # Collects both sorted inputs and performs a linear two-pointer merge
+        # over equal-key runs, enqueuing the output batch and terminal markers.
         private def run_merge : Nil
           l_chunks = @left.collect_batches
           r_chunks = begin
@@ -641,10 +664,12 @@ module QueryFlow
           end
         end
 
+        # Returns `true` if any join key column in `keys` is null at `row`.
         private def has_null_key?(batch : Arrow::RecordBatch, keys : Array(Int32), row : Int32) : Bool
           keys.any? { |k| batch[k].null?(row) }
         end
 
+        # Lexicographically compares non-null join keys at `lr` in `lb` against `rr` in `rb`.
         private def compare_keys(
           lb : Arrow::RecordBatch,
           lkeys : Array(Int32),
@@ -795,21 +820,35 @@ module QueryFlow
         @input.describe(io, indent + 1)
       end
 
+      # Cursor tracking the current batch, evaluated sort keys, and row position
+      # of a single sorted input partition during k-way merge.
       private class PartCursor
+        # Underlying sorted partition `RecordBatchStream`.
         getter stream : RecordBatchStream
+
+        # Currently buffered dense `RecordBatch` for this partition, if any.
         property batch : Arrow::RecordBatch? = nil
+
+        # Evaluated sort key arrays corresponding to `#batch`.
         property key_cols = [] of Arrow::ColumnArray
+
+        # Current row offset within `#batch`.
         property pos : Int32 = 0
+
+        # Returns `true` once `#stream` has reached `EndOfStream`.
         property? eof : Bool = false
 
+        # Creates a `PartCursor` wrapping `stream`.
         def initialize(@stream : RecordBatchStream)
         end
 
+        # Returns `true` if no buffered batch is loaded or `#pos` has reached its end.
         def exhausted? : Bool
           b = @batch
           b.nil? || @pos >= b.row_count
         end
 
+        # Releases `#key_cols` and `#batch` and resets `#pos` to `0`.
         def release_current : Nil
           @key_cols.each(&.release)
           @key_cols.clear
@@ -818,6 +857,7 @@ module QueryFlow
           @pos = 0
         end
 
+        # Releases buffered resources, closes `#stream`, and marks the cursor EOF.
         def close : Nil
           release_current
           @stream.close
@@ -825,7 +865,10 @@ module QueryFlow
         end
       end
 
+      # Pull-based stream performing a k-way binary min-heap merge across sorted
+      # partition streams into globally ordered batches.
       private class SortPreservingMergeStream < RecordBatchStream
+        # Returns the merged output `Arrow::Schema`.
         getter schema : Arrow::Schema
         @cursors : Array(PartCursor)
         @exprs : Array(PhysicalSortExpr)
@@ -837,10 +880,13 @@ module QueryFlow
         @closed = false
         @wm_sent = false
 
+        # Creates a `SortPreservingMergeStream` merging `streams` by `exprs`.
         def initialize(streams : Array(RecordBatchStream), @schema, @exprs, @batch_size, @pool, @cancellation)
           @cursors = streams.map { |s| PartCursor.new(s) }
         end
 
+        # Pulls the next globally ordered `RecordBatch` of up to `@batch_size` rows
+        # via a min-heap over active partition cursors.
         def next_message : StreamMessage
           return EndOfStream.new if @closed || @finished
           @cancellation.check!
@@ -926,12 +972,15 @@ module QueryFlow
           out_batch
         end
 
+        # Closes all partition cursors and releases their buffered batches.
         def close : Nil
           return if @closed
           @closed = true
           @cursors.each(&.close)
         end
 
+        # Pulls the next non-empty batch for `cur`, compacts it if filtered, and
+        # evaluates its sort key columns.
         private def advance_cursor!(cur : PartCursor) : Nil
           cur.release_current
           loop do
@@ -963,6 +1012,7 @@ module QueryFlow
           end
         end
 
+        # Evaluates all sort expressions in `@exprs` against `batch`, materializing constants.
         private def eval_keys(batch : Arrow::RecordBatch) : Array(Arrow::ColumnArray)
           cols = Array(Arrow::ColumnArray).new(@exprs.size)
           begin
@@ -979,6 +1029,7 @@ module QueryFlow
           end
         end
 
+        # Restores the min-heap invariant in `heap` starting at index `start`.
         private def sift_down(heap : Array(Int32), start : Int32) : Nil
           size = heap.size
           pos = start
@@ -998,6 +1049,7 @@ module QueryFlow
           heap[pos] = item
         end
 
+        # Compares the current rows of cursors `a_idx` and `b_idx` according to `@exprs`.
         private def compare_cursors(a_idx : Int32, b_idx : Int32) : Int32
           ca = @cursors[a_idx]
           cb = @cursors[b_idx]
@@ -1094,7 +1146,10 @@ module QueryFlow
         @input.describe(io, indent + 1)
       end
 
+      # Pull-based stream buffering one pre-sorted window partition at a time and
+      # flushing window results as soon as a partition boundary is crossed.
       private class BoundedWindowStream < RecordBatchStream
+        # Returns the output `Arrow::Schema` including appended window columns.
         getter schema : Arrow::Schema
         @input : RecordBatchStream
         @specs : Array(PhysicalWindowSpec)
@@ -1107,11 +1162,14 @@ module QueryFlow
         @eos = false
         @closed = false
 
+        # Creates a `BoundedWindowStream` evaluating `specs` over pre-sorted `input`.
         def initialize(@input, @specs, @schema, @context)
           @pool = @context.memory_pool
           @part_exprs = @specs.empty? ? [] of PhysicalExpr : @specs[0].partition_by
         end
 
+        # Pulls the next window-evaluated `RecordBatch` or control message,
+        # flushing the final partition upon `EndOfStream`.
         def next_message : StreamMessage
           return @ready.shift unless @ready.empty?
           return EndOfStream.new if @closed || @eos
@@ -1139,6 +1197,7 @@ module QueryFlow
           end
         end
 
+        # Releases buffered partition batches, drains queued messages, and closes upstream.
         def close : Nil
           return if @closed
           @closed = true
@@ -1151,6 +1210,8 @@ module QueryFlow
           @input.close
         end
 
+        # Splits `raw` at partition key boundaries, buffering slices of the active
+        # partition and flushing whenever the partition key changes.
         private def process_incoming(raw : Arrow::RecordBatch) : Nil
           dense = raw.filtered? ? Arrow::Kernels.compact(raw, @pool) : raw.retain
           begin
@@ -1197,6 +1258,8 @@ module QueryFlow
           end
         end
 
+        # Concatenates the currently buffered partition, evaluates `@specs` via
+        # `WindowExec`, and enqueues the resulting batches onto `@ready`.
         private def flush_current_partition! : Nil
           return if @cur_batches.empty?
           part_batch = Arrow::Kernels.concat_batches(@cur_batches, @input.schema, @pool)

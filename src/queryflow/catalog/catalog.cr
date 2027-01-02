@@ -36,18 +36,22 @@ module QueryFlow
     @mutex = Sync::RWLock.new
     @tables = {} of String => TableProvider
 
+    # Returns all table names currently registered in this schema.
     def table_names : Array(String)
       @mutex.read { @tables.keys }
     end
 
+    # Returns the `TableProvider` registered under `name`, or `nil` if absent.
     def table?(name : String) : TableProvider?
       @mutex.read { @tables[name]? }
     end
 
+    # Registers or replaces `provider` under `name`.
     def register_table(name : String, provider : TableProvider) : Nil
       @mutex.write { @tables[name] = provider }
     end
 
+    # Removes and returns the `TableProvider` registered under `name`, or `nil` if absent.
     def deregister_table(name : String) : TableProvider?
       @mutex.write { @tables.delete(name) }
     end
@@ -92,14 +96,17 @@ module QueryFlow
       @schemas[default_schema] = MemorySchemaProvider.new
     end
 
+    # Returns all schema names currently registered in this catalog.
     def schema_names : Array(String)
       @mutex.read { @schemas.keys }
     end
 
+    # Returns the `SchemaProvider` registered under `name`, or `nil` if absent.
     def schema?(name : String) : SchemaProvider?
       @mutex.read { @schemas[name]? }
     end
 
+    # Registers or replaces `provider` under `name`.
     def register_schema(name : String, provider : SchemaProvider) : Nil
       @mutex.write { @schemas[name] = provider }
     end

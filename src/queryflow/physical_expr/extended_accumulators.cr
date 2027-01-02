@@ -115,6 +115,7 @@ module QueryFlow
       Arrow::DataType.boolean
     end
 
+    # Accumulates non-null boolean values from `values` into their assigned groups.
     def update_batch(
       values : Arrow::ColumnArray?,
       group_ids : Pointer(Int32),
@@ -130,6 +131,7 @@ module QueryFlow
       end
     end
 
+    # Accumulates selected rows `row_indices[0...count]` of `values` into `group_ids[0...count]`.
     def update_batch_indexed(
       values : Arrow::ColumnArray?,
       row_indices : Pointer(Int32),
@@ -147,21 +149,25 @@ module QueryFlow
       end
     end
 
+    # Materializes the accumulated boolean extremum for each group as an `Arrow::BooleanArray`.
     def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       result = Array(Bool?).new(total_groups) { |g| g < @vals.size ? @vals[g] : nil }
       Arrow::BooleanArray.from_nullable(result, pool: pool)
     end
 
+    # Clears per-group boolean state.
     def release : Nil
       @vals.clear
     end
 
+    # Grows the internal group array to hold at least `needed` slots.
     private def ensure_groups(needed : Int32) : Nil
       while @vals.size < needed
         @vals << nil
       end
     end
 
+    # Updates group `gid`'s extremum with a single non-null boolean `val`.
     private def update_one(gid : Int32, val : Bool) : Nil
       cur = @vals[gid]
       if cur.nil?
@@ -197,6 +203,7 @@ module QueryFlow
       @data_type
     end
 
+    # Accumulates non-null `Decimal128` values from `values` into their assigned groups.
     def update_batch(
       values : Arrow::ColumnArray?,
       group_ids : Pointer(Int32),
@@ -212,6 +219,7 @@ module QueryFlow
       end
     end
 
+    # Accumulates selected rows `row_indices[0...count]` of `values` into `group_ids[0...count]`.
     def update_batch_indexed(
       values : Arrow::ColumnArray?,
       row_indices : Pointer(Int32),
@@ -229,6 +237,7 @@ module QueryFlow
       end
     end
 
+    # Materializes the accumulated `Decimal128` extremum for each group as an `Arrow::Decimal128Array`.
     def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       builder = Arrow::Decimal128ArrayBuilder.new(@data_type, total_groups, pool: pool)
       begin
@@ -246,16 +255,19 @@ module QueryFlow
       end
     end
 
+    # Clears per-group decimal state.
     def release : Nil
       @vals.clear
     end
 
+    # Grows the internal group array to hold at least `needed` slots.
     private def ensure_groups(needed : Int32) : Nil
       while @vals.size < needed
         @vals << nil
       end
     end
 
+    # Updates group `gid`'s extremum with a single non-null `Int128` decimal value.
     private def update_one(gid : Int32, val : Int128) : Nil
       cur = @vals[gid]
       if cur.nil?
@@ -286,6 +298,7 @@ module QueryFlow
       Arrow::DataType.binary_view
     end
 
+    # Accumulates non-null binary values from `values` into their assigned groups.
     def update_batch(
       values : Arrow::ColumnArray?,
       group_ids : Pointer(Int32),
@@ -301,6 +314,7 @@ module QueryFlow
       end
     end
 
+    # Accumulates selected rows `row_indices[0...count]` of `values` into `group_ids[0...count]`.
     def update_batch_indexed(
       values : Arrow::ColumnArray?,
       row_indices : Pointer(Int32),
@@ -318,6 +332,7 @@ module QueryFlow
       end
     end
 
+    # Materializes the accumulated binary extremum for each group as an `Arrow::BinaryViewArray`.
     def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       builder = Arrow::BinaryViewArrayBuilder.new(total_groups, pool: pool)
       begin
@@ -335,16 +350,19 @@ module QueryFlow
       end
     end
 
+    # Clears per-group binary state.
     def release : Nil
       @vals.clear
     end
 
+    # Grows the internal group array to hold at least `needed` slots.
     private def ensure_groups(needed : Int32) : Nil
       while @vals.size < needed
         @vals << nil
       end
     end
 
+    # Updates group `gid`'s extremum with a single non-null byte slice `val`.
     private def update_one(gid : Int32, val : Bytes) : Nil
       cur = @vals[gid]
       if cur.nil?
@@ -360,6 +378,7 @@ module QueryFlow
       end
     end
 
+    # Lexicographically compares two byte slices, returning negative, zero, or positive.
     private def compare_bytes(a : Bytes, b : Bytes) : Int32
       min_len = Math.min(a.size, b.size)
       if min_len > 0
@@ -389,6 +408,7 @@ module QueryFlow
       @data_type
     end
 
+    # Adds non-null `Decimal128` values into per-group sums with overflow checking.
     def update_batch(
       values : Arrow::ColumnArray?,
       group_ids : Pointer(Int32),
@@ -429,6 +449,8 @@ module QueryFlow
       end
     end
 
+    # Adds selected rows `row_indices[0...count]` of `values` into `group_ids[0...count]`
+    # with overflow checking.
     def update_batch_indexed(
       values : Arrow::ColumnArray?,
       row_indices : Pointer(Int32),
@@ -452,6 +474,8 @@ module QueryFlow
       end
     end
 
+    # Materializes per-group decimal sums as an `Arrow::Decimal128Array`, emitting
+    # `NULL` for groups that saw no non-null inputs.
     def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       builder = Arrow::Decimal128ArrayBuilder.new(@data_type, total_groups, pool: pool)
       begin
@@ -470,6 +494,7 @@ module QueryFlow
       end
     end
 
+    # Releases the aligned sum and seen-flag buffers.
     def release : Nil
       @sums.try(&.release)
       @seen.try(&.release)
@@ -478,12 +503,14 @@ module QueryFlow
       @cap = 0
     end
 
+    # Yields and translates any `OverflowError` into an `ArithmeticError`.
     private def checked(&) : Nil
       yield
     rescue OverflowError
       raise ArithmeticError.new("SUM(#{@data_type}) arithmetic overflow")
     end
 
+    # Grows the aligned sum and seen-flag buffers to fit at least `needed` groups.
     private def ensure_capacity(needed : Int32) : Nil
       @sums, new_cap = StateBufferHelper.grow_buffer(@sums, @cap, needed, Int128, @pool, zero: true)
       @seen, _ = StateBufferHelper.grow_buffer(@seen, @cap, new_cap, UInt8, @pool, zero: true)
@@ -507,6 +534,7 @@ module QueryFlow
       Arrow::DataType.boolean
     end
 
+    # Accumulates non-null boolean values into per-group `BOOL_AND` or `BOOL_OR` states.
     def update_batch(
       values : Arrow::ColumnArray?,
       group_ids : Pointer(Int32),
@@ -522,6 +550,7 @@ module QueryFlow
       end
     end
 
+    # Accumulates selected rows `row_indices[0...count]` of `values` into `group_ids[0...count]`.
     def update_batch_indexed(
       values : Arrow::ColumnArray?,
       row_indices : Pointer(Int32),
@@ -539,21 +568,25 @@ module QueryFlow
       end
     end
 
+    # Materializes per-group logical boolean results as an `Arrow::BooleanArray`.
     def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       result = Array(Bool?).new(total_groups) { |g| g < @vals.size ? @vals[g] : nil }
       Arrow::BooleanArray.from_nullable(result, pool: pool)
     end
 
+    # Clears per-group boolean state.
     def release : Nil
       @vals.clear
     end
 
+    # Grows the internal group array to hold at least `needed` slots.
     private def ensure_groups(needed : Int32) : Nil
       while @vals.size < needed
         @vals << nil
       end
     end
 
+    # Folds a single non-null boolean `v` into group `gid` using AND or OR.
     private def update_one(gid : Int32, v : Bool) : Nil
       cur = @vals[gid]
       if cur.nil?
@@ -581,8 +614,11 @@ module QueryFlow
   class BitwiseGroupsAccumulator(T) < GroupsAccumulator
     # Bitwise aggregation operator applied across non-null integers in each group.
     enum Mode : UInt8
+      # Bitwise AND (`BIT_AND`).
       And
+      # Bitwise OR (`BIT_OR`).
       Or
+      # Bitwise XOR (`BIT_XOR`).
       Xor
     end
 
@@ -606,6 +642,7 @@ module QueryFlow
       @data_type
     end
 
+    # Accumulates non-null integer values from `values` using the configured bitwise mode.
     def update_batch(
       values : Arrow::ColumnArray?,
       group_ids : Pointer(Int32),
@@ -629,6 +666,7 @@ module QueryFlow
       end
     end
 
+    # Accumulates selected rows `row_indices[0...count]` of `values` into `group_ids[0...count]`.
     def update_batch_indexed(
       values : Arrow::ColumnArray?,
       row_indices : Pointer(Int32),
@@ -654,6 +692,7 @@ module QueryFlow
       end
     end
 
+    # Materializes per-group bitwise results as an `Arrow::PrimitiveArray(T)`.
     def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       out_buf = Arrow::AlignedBuffer.allocate(total_groups * sizeof(T), pool: pool, zero: true)
       vb = Arrow::ValidityBitmapBuilder.new(total_groups, pool: pool)
@@ -667,6 +706,7 @@ module QueryFlow
       Arrow::PrimitiveArray(T).new(out_buf, total_groups, vb.finish, @data_type)
     end
 
+    # Releases the aligned value and seen-flag buffers.
     def release : Nil
       @vals.try(&.release)
       @seen.try(&.release)
@@ -675,6 +715,7 @@ module QueryFlow
       @cap = 0
     end
 
+    # Applies a single integer `val` to group `gid` in `out_ptr`, marking `seen_ptr[gid]`.
     @[AlwaysInline]
     private def update_one(out_ptr : Pointer(T), seen_ptr : Pointer(UInt8), gid : Int32, val : T) : Nil
       if seen_ptr[gid] == 0_u8
@@ -689,6 +730,7 @@ module QueryFlow
       end
     end
 
+    # Grows the aligned value and seen-flag buffers to fit at least `needed` groups.
     private def ensure_capacity(needed : Int32) : Nil
       @vals, new_cap = StateBufferHelper.grow_buffer(@vals, @cap, needed, T, @pool, zero: true)
       @seen, _ = StateBufferHelper.grow_buffer(@seen, @cap, new_cap, UInt8, @pool, zero: true)
@@ -713,8 +755,11 @@ module QueryFlow
   class CovarCorrGroupsAccumulator < GroupsAccumulator
     # Two-variable statistical measure computed by this accumulator.
     enum Mode : UInt8
+      # Pearson correlation coefficient (`CORR(y, x)`).
       Corr
+      # Population covariance (`COVAR_POP(y, x)`).
       CovarPop
+      # Sample covariance (`COVAR_SAMP(y, x)`).
       CovarSamp
     end
 
@@ -736,6 +781,8 @@ module QueryFlow
       Arrow::DataType.float64
     end
 
+    # Raises `UnsupportedError` because correlation/covariance requires two input columns;
+    # use `update_batch_pair` instead.
     def update_batch(
       values : Arrow::ColumnArray?,
       group_ids : Pointer(Int32),
@@ -745,6 +792,8 @@ module QueryFlow
       raise UnsupportedError.new("#{@mode} requires 2 arguments")
     end
 
+    # Raises `UnsupportedError` because correlation/covariance requires two input columns;
+    # use `update_batch_pair_indexed` instead.
     def update_batch_indexed(
       values : Arrow::ColumnArray?,
       row_indices : Pointer(Int32),
@@ -755,6 +804,8 @@ module QueryFlow
       raise UnsupportedError.new("#{@mode} requires 2 arguments")
     end
 
+    # Accumulates paired `(y_col[i], x_col[i])` observations into `group_ids[i]`
+    # using Pébay's numerically stable online update, skipping nulls and `NaN`s.
     def update_batch_pair(
       y_col : Arrow::ColumnArray,
       x_col : Arrow::ColumnArray,
@@ -795,6 +846,8 @@ module QueryFlow
       end
     end
 
+    # Computes the final correlation or covariance per group as an `Arrow::Float64Array`,
+    # emitting `NULL` when sample size or variance is insufficient.
     def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       out_buf = Arrow::AlignedBuffer.allocate(total_groups * sizeof(Float64), pool: pool, zero: true)
       out_ptr = out_buf.as_ptr(Float64)
@@ -835,6 +888,8 @@ module QueryFlow
       Arrow::Float64Array.new(out_buf, total_groups, vb.finish)
     end
 
+    # Serializes the 6 Pébay moment columns `[count, mean_x, mean_y, c_xy, m2_x, m2_y]`
+    # for two-phase partial aggregation.
     def state(total_groups : Int32, pool : Arrow::MemoryPool) : Array(Arrow::ColumnArray)
       ensure_groups(total_groups)
       [
@@ -847,6 +902,7 @@ module QueryFlow
       ] of Arrow::ColumnArray
     end
 
+    # Merges 6-column partial Pébay moment states into this accumulator's group states.
     def merge_batch(
       states : Array(Arrow::ColumnArray),
       group_ids : Pointer(Int32),
@@ -889,6 +945,7 @@ module QueryFlow
       end
     end
 
+    # Clears all per-group Pébay moment arrays.
     def release : Nil
       @counts.clear
       @mean_x.clear
@@ -898,6 +955,7 @@ module QueryFlow
       @m2_y.clear
     end
 
+    # Grows all 6 per-group moment arrays to hold at least `needed` slots.
     private def ensure_groups(needed : Int32) : Nil
       while @counts.size < needed
         @counts << 0_i64
@@ -909,6 +967,7 @@ module QueryFlow
       end
     end
 
+    # Updates group `gid`'s running means, co-moment, and sum-of-squares with pair `(x, y)`.
     private def add_pair(gid : Int32, x : Float64, y : Float64) : Nil
       n = @counts[gid] + 1_i64
       @counts[gid] = n
@@ -923,6 +982,7 @@ module QueryFlow
       @m2_y[gid] += dy * dy2
     end
 
+    # Extracts a numeric value at `row` from `arr` as a `Float64`.
     private def read_num_f64(arr : Arrow::ColumnArray, row : Int32) : Float64
       case arr
       when Arrow::Float64Array then arr.raw_value(row)
@@ -955,6 +1015,7 @@ module QueryFlow
       Arrow::DataType.float64
     end
 
+    # Appends non-null numeric samples from `values` into each group's sample buffer.
     def update_batch(
       values : Arrow::ColumnArray?,
       group_ids : Pointer(Int32),
@@ -973,6 +1034,7 @@ module QueryFlow
       end
     end
 
+    # Appends selected rows `row_indices[0...count]` of `values` into `group_ids[0...count]`.
     def update_batch_indexed(
       values : Arrow::ColumnArray?,
       row_indices : Pointer(Int32),
@@ -993,6 +1055,7 @@ module QueryFlow
       end
     end
 
+    # Selects the discrete quantile value for each group as an `Arrow::Float64Array`.
     def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       out_buf = Arrow::AlignedBuffer.allocate(total_groups * sizeof(Float64), pool: pool, zero: true)
       out_ptr = out_buf.as_ptr(Float64)
@@ -1017,10 +1080,12 @@ module QueryFlow
       Arrow::Float64Array.new(out_buf, total_groups, vb.finish)
     end
 
+    # Serializes per-group sample arrays for two-phase partial aggregation.
     def state(total_groups : Int32, pool : Arrow::MemoryPool) : Array(Arrow::ColumnArray)
       [@groups.serialize(total_groups, pool)] of Arrow::ColumnArray
     end
 
+    # Merges serialized per-group sample states into this accumulator.
     def merge_batch(
       states : Array(Arrow::ColumnArray),
       group_ids : Pointer(Int32),
@@ -1031,6 +1096,7 @@ module QueryFlow
       @groups.merge(states[0].as(Arrow::Utf8ViewArray), group_ids, row_count, total_groups)
     end
 
+    # Clears all collected group samples.
     def release : Nil
       @groups.clear
     end
@@ -1060,6 +1126,7 @@ module QueryFlow
       @out_type
     end
 
+    # Inserts non-null numeric values from `values` into each group's distinct value set.
     def update_batch(
       values : Arrow::ColumnArray?,
       group_ids : Pointer(Int32),
@@ -1075,6 +1142,7 @@ module QueryFlow
       end
     end
 
+    # Inserts selected rows `row_indices[0...count]` of `values` into `group_ids[0...count]`.
     def update_batch_indexed(
       values : Arrow::ColumnArray?,
       row_indices : Pointer(Int32),
@@ -1092,6 +1160,7 @@ module QueryFlow
       end
     end
 
+    # Computes the sum or average over each group's distinct value set.
     def evaluate(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       if @out_type.kind.float64?
         out_buf = Arrow::AlignedBuffer.allocate(total_groups * sizeof(Float64), pool: pool, zero: true)
@@ -1146,6 +1215,7 @@ module QueryFlow
       end
     end
 
+    # Materializes distinct `Decimal128` sums with overflow checking.
     private def evaluate_decimals(total_groups : Int32, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       builder = Arrow::Decimal128ArrayBuilder.new(@out_type, total_groups, pool: pool)
       total_groups.times do |g|
@@ -1158,6 +1228,8 @@ module QueryFlow
       raise ex.is_a?(OverflowError) ? ArithmeticError.new("SUM(DISTINCT #{@out_type}) arithmetic overflow") : ex
     end
 
+    # Serializes each group's distinct value set as raw little-endian bytes for
+    # two-phase partial aggregation.
     def state(total_groups : Int32, pool : Arrow::MemoryPool) : Array(Arrow::ColumnArray)
       builder = Arrow::Utf8ViewArrayBuilder.new(total_groups, pool: pool)
       begin
@@ -1207,6 +1279,7 @@ module QueryFlow
       end
     end
 
+    # Merges serialized distinct value sets into this accumulator's per-group sets.
     def merge_batch(
       states : Array(Arrow::ColumnArray),
       group_ids : Pointer(Int32),
@@ -1238,6 +1311,7 @@ module QueryFlow
       end
     end
 
+    # Clears all per-group distinct value sets.
     def release : Nil
       @int_sets.clear
       @uint_sets.clear
@@ -1245,6 +1319,7 @@ module QueryFlow
       @decimal_sets.clear
     end
 
+    # Grows the active per-group set array to hold at least `needed` slots.
     private def ensure_groups(needed : Int32) : Nil
       if @out_type.kind.float64?
         while @flt_sets.size < needed
@@ -1265,6 +1340,7 @@ module QueryFlow
       end
     end
 
+    # Extracts the numeric value at `row` from `arr` and inserts it into group `gid`'s set.
     private def record_val(gid : Int32, arr : Arrow::ColumnArray, row : Int32) : Nil
       if @out_type.kind.float64?
         v = case arr

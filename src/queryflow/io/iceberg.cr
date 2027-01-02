@@ -555,6 +555,7 @@ module QueryFlow
     end
   end
 
+  # Reopens `Catalogs` to expose Apache Iceberg REST Catalog client, server, and schema adapters.
   module Catalogs
     # Alias for `Arrow::Iceberg::CatalogError`.
     alias CatalogError = Arrow::Iceberg::CatalogError
@@ -866,6 +867,7 @@ module QueryFlow
     end
   end
 
+  # Reopens `Session` to expose Apache Iceberg registration and export helpers.
   class Session
     # Registers an Apache Iceberg v2 table at `uri` (optionally pinned to
     # `snapshot_id` or `as_of_timestamp_ms` for time-travel queries).

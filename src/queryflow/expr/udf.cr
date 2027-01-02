@@ -74,22 +74,27 @@ module QueryFlow
       @fn = block
     end
 
+    # Returns the fixed output `Arrow::DataType` configured for this block UDF.
     def return_type(arg_types : Array(Arrow::DataType)) : Arrow::DataType
       @return_type
     end
 
+    # Returns the configured nullability flag for this block UDF.
     def nullable?(arg_nullables : Array(Bool)) : Bool
       @nullable
     end
 
+    # Returns `true` if this block UDF was marked volatile (non-deterministic).
     def volatile? : Bool
       @volatile
     end
 
+    # Returns `true` if this block UDF accepts `Arrow::ConstantArray` arguments directly.
     def accepts_constants? : Bool
       @accepts_constants
     end
 
+    # Invokes the backing block over columnar `args`, allocating output from `pool`.
     def invoke(
       args : Array(Arrow::ColumnArray),
       pool : Arrow::MemoryPool,
@@ -110,30 +115,37 @@ module QueryFlow
     def initialize(@udf : ScalarUDF, @args : Array(LogicalExpr))
     end
 
+    # Returns `#args` as the child expressions of this UDF call.
     def children : Array(LogicalExpr)
       @args
     end
 
+    # Returns a new `ScalarUdfExpr` invoking `#udf` with `children` as arguments.
     def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
       ScalarUdfExpr.new(@udf, children)
     end
 
+    # Resolves the UDF's output `Arrow::DataType` for `#args` against `schema`.
     def data_type(schema : Arrow::Schema) : Arrow::DataType
       @udf.return_type_for_args(@args, schema)
     end
 
+    # Delegates nullability inference to `#udf` based on each argument's nullability.
     def nullable?(schema : Arrow::Schema) : Bool
       @udf.nullable?(@args.map(&.nullable?(schema)))
     end
 
+    # Returns the default SQL-formatted column name for this UDF call.
     def output_name : String
       to_s
     end
 
+    # Returns `true` if `other` is a `ScalarUdfExpr` with the same UDF name and equal arguments.
     def ==(other : LogicalExpr) : Bool
       other.is_a?(ScalarUdfExpr) && @udf.name == other.udf.name && @args == other.args
     end
 
+    # Formats this UDF invocation as `name(arg1, arg2, ...)` to `io`.
     def to_s(io : IO) : Nil
       io << @udf.name << '(' << @args.map(&.to_s).join(", ") << ')'
     end
@@ -151,31 +163,38 @@ module QueryFlow
     def initialize(@expr : LogicalExpr, @negated : Bool = false)
     end
 
+    # Returns `[#expr]`.
     def children : Array(LogicalExpr)
       [@expr] of LogicalExpr
     end
 
+    # Returns a new `IsNullExpr` wrapping `children[0]` with the same `#negated?` flag.
     def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
       IsNullExpr.new(children[0], @negated)
     end
 
+    # Validates `#expr` against `schema` and returns `Arrow::DataType.boolean`.
     def data_type(schema : Arrow::Schema) : Arrow::DataType
       @expr.data_type(schema)
       Arrow::DataType.boolean
     end
 
+    # Always returns `false` because `IS [NOT] NULL` never evaluates to `NULL`.
     def nullable?(schema : Arrow::Schema) : Bool
       false
     end
 
+    # Returns the default SQL-formatted column name for this predicate.
     def output_name : String
       to_s
     end
 
+    # Returns `true` if `other` is an `IsNullExpr` with an equal operand and `#negated?` flag.
     def ==(other : LogicalExpr) : Bool
       other.is_a?(IsNullExpr) && @expr == other.expr && @negated == other.negated?
     end
 
+    # Formats this expression as `(expr IS [NOT] NULL)` to `io`.
     def to_s(io : IO) : Nil
       io << '(' << @expr << (@negated ? " IS NOT NULL)" : " IS NULL)")
     end
@@ -194,6 +213,7 @@ module QueryFlow
       raise ArgumentError.new("CaseExpr requires at least one branch") if @branches.empty?
     end
 
+    # Returns all condition, result, and optional `ELSE` child expressions in order.
     def children : Array(LogicalExpr)
       list = [] of LogicalExpr
       @branches.each do |c, v|
@@ -206,6 +226,7 @@ module QueryFlow
       list
     end
 
+    # Reconstructs a `CaseExpr` from replacement `children` matching `#children` order.
     def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
       new_branches = [] of {LogicalExpr, LogicalExpr}
       idx = 0
@@ -217,6 +238,7 @@ module QueryFlow
       CaseExpr.new(new_branches, new_else)
     end
 
+    # Validates boolean branch conditions and returns the unified `Arrow::DataType` across all results and `ELSE`.
     def data_type(schema : Arrow::Schema) : Arrow::DataType
       dt = Arrow::DataType.null
       @branches.each do |cond, val|
@@ -232,19 +254,23 @@ module QueryFlow
       dt
     end
 
+    # Returns `true` if `ELSE` is omitted or any branch/fallback expression is nullable.
     def nullable?(schema : Arrow::Schema) : Bool
       return true if @else_expr.nil?
       @branches.any? { |_, v| v.nullable?(schema) } || @else_expr.not_nil!.nullable?(schema)
     end
 
+    # Returns the default SQL-formatted column name for this `CASE` expression.
     def output_name : String
       to_s
     end
 
+    # Returns `true` if `other` is a `CaseExpr` with identical branches and `ELSE` expression.
     def ==(other : LogicalExpr) : Bool
       other.is_a?(CaseExpr) && @branches == other.branches && @else_expr == other.else_expr
     end
 
+    # Formats this expression in SQL `CASE WHEN ... THEN ... [ELSE ...] END` syntax to `io`.
     def to_s(io : IO) : Nil
       io << "CASE"
       @branches.each do |c, v|
@@ -284,33 +310,40 @@ module QueryFlow
     )
     end
 
+    # Returns `[#expr, #pattern]`.
     def children : Array(LogicalExpr)
       [@expr, @pattern] of LogicalExpr
     end
 
+    # Returns a new `LikeExpr` with replacement target and pattern `children`.
     def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
       LikeExpr.new(children[0], children[1], @case_insensitive, @negated, @escape)
     end
 
+    # Validates both operands against `schema` and returns `Arrow::DataType.boolean`.
     def data_type(schema : Arrow::Schema) : Arrow::DataType
       @expr.data_type(schema)
       @pattern.data_type(schema)
       Arrow::DataType.boolean
     end
 
+    # Returns `true` if either `#expr` or `#pattern` is nullable.
     def nullable?(schema : Arrow::Schema) : Bool
       @expr.nullable?(schema) || @pattern.nullable?(schema)
     end
 
+    # Returns the default SQL-formatted column name for this predicate.
     def output_name : String
       to_s
     end
 
+    # Returns `true` if `other` is a `LikeExpr` with equal operands, flags, and escape character.
     def ==(other : LogicalExpr) : Bool
       other.is_a?(LikeExpr) && @expr == other.expr && @pattern == other.pattern &&
         @case_insensitive == other.case_insensitive? && @negated == other.negated? && @escape == other.escape
     end
 
+    # Formats this expression as `(expr [NOT] [I]LIKE pattern)` to `io`.
     def to_s(io : IO) : Nil
       op = @case_insensitive ? "ILIKE" : "LIKE"
       io << '(' << @expr << (@negated ? " NOT " : " ") << op << ' ' << @pattern << ')'
@@ -332,6 +365,7 @@ module QueryFlow
     def initialize(@expr : LogicalExpr, @list : Array(LogicalExpr), @negated : Bool = false)
     end
 
+    # Returns `[#expr, *#list]` as the child expressions.
     def children : Array(LogicalExpr)
       out = Array(LogicalExpr).new(1 + @list.size)
       out << @expr
@@ -339,34 +373,41 @@ module QueryFlow
       out
     end
 
+    # Returns a new `InListExpr` with `children[0]` as `#expr` and `children[1..]` as `#list`.
     def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
       InListExpr.new(children[0], children[1..], @negated)
     end
 
+    # Validates `#expr` and every element of `#list` against `schema` and returns `Arrow::DataType.boolean`.
     def data_type(schema : Arrow::Schema) : Arrow::DataType
       @expr.data_type(schema)
       @list.each(&.data_type(schema))
       Arrow::DataType.boolean
     end
 
+    # Returns `false` for an empty list, or `true` if `#expr` or any list item is nullable.
     def nullable?(schema : Arrow::Schema) : Bool
       return false if @list.empty?
       @expr.nullable?(schema) || @list.any?(&.nullable?(schema))
     end
 
+    # Returns the default SQL-formatted column name for this predicate.
     def output_name : String
       to_s
     end
 
+    # Returns `true` if `other` is an `InListExpr` with equal operand, candidate list, and `#negated?` flag.
     def ==(other : LogicalExpr) : Bool
       other.is_a?(InListExpr) && @expr == other.expr && @list == other.list && @negated == other.negated?
     end
 
+    # Formats this expression as `(expr [NOT] IN (e1, e2, ...))` to `io`.
     def to_s(io : IO) : Nil
       io << '(' << @expr << (@negated ? " NOT IN (" : " IN (") << @list.map(&.to_s).join(", ") << "))"
     end
   end
 
+  # Null-check predicate helpers on `LogicalExpr`.
   abstract class LogicalExpr
     # Builds an `IS NULL` predicate over this expression.
     def is_null : IsNullExpr

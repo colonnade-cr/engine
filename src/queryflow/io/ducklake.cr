@@ -421,15 +421,22 @@ module QueryFlow
       end
     end
 
+    # Physical execution plan that materializes a virtual `ducklake_meta.*` table batch.
     private class DuckLakeMetadataScanExec < ExecutionPlan
+      # Name of the DuckLake metadata table being scanned.
       getter table_name : String
+      # Full unprojected Arrow schema of the metadata table.
       getter full_schema : Arrow::Schema
+      # Projected output Arrow schema emitted by this scan.
       getter schema : Arrow::Schema
+      # Optional column index projection applied to the metadata batch.
       getter projection : Array(Int32)?
+      # Optional maximum row count to emit.
       getter fetch : Int64?
 
       @catalog : Arrow::DuckLake::Catalog
 
+      # Creates a metadata scan operator for `table_name` in `catalog`.
       def initialize(
         @catalog : Arrow::DuckLake::Catalog,
         @table_name : String,
@@ -444,14 +451,17 @@ module QueryFlow
                   end
       end
 
+      # Returns `Boundedness::Bounded` because metadata tables are finite.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns an empty array because this is a leaf execution plan.
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Executes partition `0` and streams the projected/limited metadata batch.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         raise ArgumentError.new("DuckLakeMetadataScanExec only has 1 partition, got #{partition}") unless partition == 0
 
@@ -487,6 +497,7 @@ module QueryFlow
         end
       end
 
+      # Writes a human-readable summary of this metadata scan operator to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         write_line(io, indent, "DuckLakeMetadataScanExec: #{@table_name}")
       end
@@ -907,6 +918,7 @@ module QueryFlow
     alias DuckLakeTypes = Arrow::DuckLake::Types
   end
 
+  # Reopens `Session` to expose DuckLake catalog registration helpers.
   class Session
     # Opens an ObjectStore-backed `DuckLakeCatalog` at `uri` and registers it as
     # a named SQL catalog (`SELECT * FROM <name>.<schema>.<table>`).
