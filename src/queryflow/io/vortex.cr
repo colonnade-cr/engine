@@ -997,6 +997,7 @@ module QueryFlow
         @late_single_contains_col : Int32? = nil
         @late_single_contains_bytes : Bytes? = nil
         @match_rows_scratch = [] of UInt32
+        @match_rows_cap = 0
         @chunk_match_rows_scratch = [] of UInt32
 
         def initialize(
@@ -1342,27 +1343,73 @@ module QueryFlow
               end
 
               mask_arr = pred.evaluate(filter_batch, @pool)
+              all_match = false
+              matched_count = 0
+              limit_cap = rc
+              if (f = @fetch) && @late_all_filters_compiled
+                rem = (f - @emitted).to_i32
+                if rem <= 0
+                  mask_arr.release
+                  return nil
+                end
+                limit_cap = rem if rem < limit_cap
+              end
+              if h = hint
+                hcap = h.to_i32
+                limit_cap = hcap if hcap < limit_cap
+              end
+
               match_rows = @match_rows_scratch
               match_rows.clear
               begin
                 if mask_arr.is_a?(Arrow::ConstantArray)
                   inner = mask_arr.value
                   if !inner.null?(0) && inner.as(Arrow::BooleanArray).raw_value(0)
-                    rc.times { |r| match_rows << r.to_u32 }
+                    matched_count = rc
+                    if cur == s && win_end == e && rc <= limit_cap
+                      all_match = true
+                    else
+                      need = Math.min(rc, limit_cap)
+                      if @match_rows_cap < need
+                        match_rows = Array(UInt32).new(need)
+                        @match_rows_scratch = match_rows
+                        @match_rows_cap = need
+                      end
+                      need.times { |r| match_rows << r.to_u32 }
+                    end
                   end
                 else
                   ba = mask_arr.as(Arrow::BooleanArray)
-                  if ba.null_count == 0
-                    rc.times { |r| match_rows << r.to_u32 if ba.raw_value(r) }
-                  else
-                    rc.times { |r| match_rows << r.to_u32 if !ba.null?(r) && ba.raw_value(r) }
+                  matched_count = ba.true_count
+                  if matched_count == rc && cur == s && win_end == e && rc <= limit_cap
+                    all_match = true
+                  elsif matched_count > 0
+                    need = Math.min(matched_count, limit_cap)
+                    if @match_rows_cap < need
+                      match_rows = Array(UInt32).new(need)
+                      @match_rows_scratch = match_rows
+                      @match_rows_cap = need
+                    end
+                    if ba.null_count == 0
+                      r = 0
+                      while r < rc && match_rows.size < need
+                        match_rows << r.to_u32 if ba.raw_value(r)
+                        r += 1
+                      end
+                    else
+                      r = 0
+                      while r < rc && match_rows.size < need
+                        match_rows << r.to_u32 if !ba.null?(r) && ba.raw_value(r)
+                        r += 1
+                      end
+                    end
                   end
                 end
               ensure
                 mask_arr.release
               end
 
-              if match_rows.empty?
+              if matched_count == 0
                 if hint
                   @chunk_pos += 1
                   @chunk_cursor = -1_i64
@@ -1370,30 +1417,11 @@ module QueryFlow
                 next
               end
 
-              if (f = @fetch) && @late_all_filters_compiled
-                rem = (f - @emitted).to_i32
-                return nil if rem <= 0
-                if match_rows.size > rem
-                  match_rows.truncate(0, rem)
-                end
-              end
-
-              if h = hint
-                cap = h.to_i32
-                if match_rows.size > cap
-                  match_rows.truncate(0, cap)
-                  @chunk_cursor = cur + match_rows.last.to_i64 + 1_i64
-                  if @chunk_cursor >= e
-                    @chunk_pos += 1
-                    @chunk_cursor = -1_i64
-                  end
-                else
+              if all_match
+                if hint
                   @chunk_pos += 1
                   @chunk_cursor = -1_i64
                 end
-              end
-
-              if cur == s && win_end == e && match_rows.size == rc
                 out_cols = Array(Arrow::ColumnArray).new(@col_indices.size)
                 begin
                   @col_indices.each do |col_idx|
@@ -1411,6 +1439,20 @@ module QueryFlow
                 rescue ex
                   out_cols.each(&.release)
                   raise ex
+                end
+              end
+
+              if h = hint
+                cap = h.to_i32
+                if matched_count > cap && match_rows.size == cap
+                  @chunk_cursor = cur + match_rows.last.to_i64 + 1_i64
+                  if @chunk_cursor >= e
+                    @chunk_pos += 1
+                    @chunk_cursor = -1_i64
+                  end
+                else
+                  @chunk_pos += 1
+                  @chunk_cursor = -1_i64
                 end
               end
 
