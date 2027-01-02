@@ -114,6 +114,8 @@ module QueryFlow
         @input.estimated_row_count.try { |n| n > 0 ? Math.max(1_i64, n // 2) : 0_i64 }
       end
 
+      # Estimates the fraction of rows (`0.0..1.0`) matching `expr` using column
+      # statistics (distinct counts, null counts, and min/max bounds) when available.
       private def estimate_selectivity(expr : PhysicalExpr, stats : TableStatistics) : Float64
         case expr
         when PhysicalBinary
@@ -199,6 +201,8 @@ module QueryFlow
         {((v - lo) / (hi - lo)).clamp(0.0, 1.0), is_less}
       end
 
+      # Extracts a `{PhysicalColumn, PhysicalLiteral}` pair from a binary comparison
+      # regardless of operand order, or `{nil, nil}` if not a column-literal comparison.
       private def extract_col_lit(expr : PhysicalBinary) : {PhysicalColumn?, PhysicalLiteral?}
         if expr.left.is_a?(PhysicalColumn) && expr.right.is_a?(PhysicalLiteral)
           {expr.left.as(PhysicalColumn), expr.right.as(PhysicalLiteral)}
@@ -209,6 +213,7 @@ module QueryFlow
         end
       end
 
+      # Converts a numeric `ScalarValue` to `Float64`, or returns `nil` for non-numeric values.
       private def scalar_to_f64?(sv : ScalarValue) : Float64?
         case v = sv.value
         when Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float32, Float64
@@ -255,6 +260,8 @@ module QueryFlow
         @input.describe(io, indent + 1)
       end
 
+      # Pull-based stream evaluating `#predicate` against upstream batches using
+      # late materialization (`SelectionVector`) and optional fused `fetch` limit.
       private class FilterStream < RecordBatchStream
         @input : RecordBatchStream
         @predicate : PhysicalExpr
@@ -264,13 +271,17 @@ module QueryFlow
         @emitted = 0_i64
         @done = false
 
+        # Creates a `FilterStream` filtering `input` with `predicate`.
         def initialize(@input, @predicate, @pool, @compact_threshold, @fetch = nil)
         end
 
+        # Returns the output `Arrow::Schema` inherited from the upstream stream.
         def schema : Arrow::Schema
           @input.schema
         end
 
+        # Pulls and filters the next non-empty `RecordBatch`, forwarding control
+        # messages and stopping early once `fetch` rows have been emitted.
         def next_message : StreamMessage
           return EndOfStream.new if @done
           if (f = @fetch) && @emitted >= f
@@ -365,6 +376,7 @@ module QueryFlow
           end
         end
 
+        # Marks the filter stream complete and closes the upstream stream.
         def close : Nil
           @done = true
           @input.close
@@ -474,16 +486,22 @@ module QueryFlow
         @input.describe(io, indent + 1)
       end
 
+      # Pull-based stream evaluating projection expressions per batch, with a
+      # zero-copy fast path for pure column projections.
       private class ProjectionStream < RecordBatchStream
         @input : RecordBatchStream
         @exprs : Array(PhysicalExpr)
+
+        # Returns the projected output `Arrow::Schema`.
         getter schema : Arrow::Schema
         @pure_indices : Array(Int32)?
         @pool : Arrow::MemoryPool
 
+        # Creates a `ProjectionStream` evaluating `exprs` against batches from `input`.
         def initialize(@input, @exprs, @schema, @pure_indices, @pool)
         end
 
+        # Pulls the next message from upstream and projects any `RecordBatch`.
         def next_message : StreamMessage
           msg = @input.next_message
           return msg unless msg.is_a?(Arrow::RecordBatch)
@@ -530,6 +548,7 @@ module QueryFlow
           end
         end
 
+        # Closes the upstream stream.
         def close : Nil
           @input.close
         end
@@ -610,6 +629,8 @@ module QueryFlow
         @input.describe(io, indent + 1)
       end
 
+      # Pull-based stream enforcing `skip` (`OFFSET`) and `fetch` (`LIMIT`)
+      # via zero-copy `RecordBatch#slice` and immediate upstream closure.
       private class LimitStream < RecordBatchStream
         @input : RecordBatchStream
         @skip : Int64
@@ -618,13 +639,17 @@ module QueryFlow
         @emitted = 0_i64
         @done = false
 
+        # Creates a `LimitStream` skipping `skip` rows and emitting at most `fetch` rows.
         def initialize(@input, @skip, @fetch)
         end
 
+        # Returns the output `Arrow::Schema` inherited from the upstream stream.
         def schema : Arrow::Schema
           @input.schema
         end
 
+        # Pulls the next sliced `RecordBatch` within the offset/limit window,
+        # forwarding control messages and closing upstream once `fetch` is met.
         def next_message : StreamMessage
           return EndOfStream.new if @done
           if (f = @fetch) && @emitted >= f
@@ -683,6 +708,7 @@ module QueryFlow
           end
         end
 
+        # Marks the limit stream complete and closes the upstream stream.
         def close : Nil
           @done = true
           @input.close
@@ -763,6 +789,8 @@ module QueryFlow
         @input.describe(io, indent + 1)
       end
 
+      # Pull-based stream tracking the monotonic maximum event-time timestamp
+      # and emitting `Watermark` messages after advancing the frontier.
       private class WatermarkStream < RecordBatchStream
         @input : RecordBatchStream
         @column_index : Int32
@@ -770,13 +798,17 @@ module QueryFlow
         @current_watermark : Int64 = Int64::MIN
         @pending_watermark : Watermark? = nil
 
+        # Creates a `WatermarkStream` inspecting `column_index` with `lateness_ns` slack.
         def initialize(@input, @column_index, @lateness_ns)
         end
 
+        # Returns the output `Arrow::Schema` inherited from the upstream stream.
         def schema : Arrow::Schema
           @input.schema
         end
 
+        # Pulls the next message, emitting any pending `Watermark` generated by
+        # the previous batch and suppressing non-advancing upstream watermarks.
         def next_message : StreamMessage
           if pending = @pending_watermark
             @pending_watermark = nil
@@ -809,6 +841,7 @@ module QueryFlow
           end
         end
 
+        # Clears any pending watermark and closes the upstream stream.
         def close : Nil
           @pending_watermark = nil
           @input.close
@@ -1009,13 +1042,17 @@ module QueryFlow
         @pending_control : StreamMessage? = nil
         @done = false
 
+        # Creates a `SyncCoalesceStream` buffering batches from `input` up to `target` rows.
         def initialize(@input, @target, @pool)
         end
 
+        # Returns the output `Arrow::Schema` inherited from the upstream stream.
         def schema : Arrow::Schema
           @input.schema
         end
 
+        # Pulls upstream batches until reaching `target` rows or a control message,
+        # always flushing buffered rows before emitting control markers.
         def next_message : StreamMessage
           if ctrl = @pending_control
             @pending_control = nil
@@ -1057,6 +1094,7 @@ module QueryFlow
           end
         end
 
+        # Releases all buffered batches and closes the upstream stream.
         def close : Nil
           @done = true
           @pending_control = nil
@@ -1066,6 +1104,7 @@ module QueryFlow
           @input.close
         end
 
+        # Concatenates and clears all buffered batches into a single dense `RecordBatch`.
         private def flush_buffered : Arrow::RecordBatch
           batch = Arrow::Kernels.concat_batches(@buffered, @input.schema, @pool)
           @buffered.each(&.release)

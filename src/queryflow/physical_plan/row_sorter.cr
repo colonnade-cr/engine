@@ -38,6 +38,7 @@ module QueryFlow
         end
       end
 
+      # Releases the scratch entry buffer back to the memory pool.
       def release : Nil
         @entries.try(&.release)
         @entries = nil
@@ -79,6 +80,8 @@ module QueryFlow
         0
       end
 
+      # Compares non-null values at rows `a` and `b` in column `key`, returning
+      # `-1`, `0`, or `1`.
       private def self.compare_values(key : Arrow::ColumnArray, a : Int32, b : Int32) : Int32
         {% begin %}
         case key
@@ -184,11 +187,16 @@ module QueryFlow
 
       # What remains to be sorted by among rows with equal prefixes.
       private enum Rest
+        # The current key is completely resolved; tie-break on the next sort key.
         NextKey
+        # More bytes remain in the current variable-length key; encode the next 8-byte chunk.
         NextBytes
+        # Prefix encoding cannot distinguish the tie; fall back to full comparison sort.
         Unknown
       end
 
+      # Determines how a run of rows sharing `prefix` at key `level` and byte
+      # `offset` should be tie-broken.
       private def rest_after(rows : Pointer(UInt32), count : Int32, level : Int32, offset : Int32, prefix : UInt64) : Rest
         key = @keys[level]
         case key
@@ -207,6 +215,9 @@ module QueryFlow
         end
       end
 
+      # Inspects byte lengths of tied string/binary rows at `offset` to decide
+      # whether to advance to the next key, encode the next 8 bytes, or fall back
+      # to full comparison.
       private def rest_of_bytes(rows : Pointer(UInt32), count : Int32, offset : Int32, &) : Rest
         shortest = Int32::MAX
         longest = 0
@@ -258,6 +269,8 @@ module QueryFlow
         @entries.not_nil!.as_ptr(Entry) + (rows - @base)
       end
 
+      # Populates `entries` with order-preserving `UInt64` prefixes for `rows`,
+      # bitwise-inverting prefixes when sorting descending (`asc == false`).
       @[AlwaysInline]
       private def encode(rows : Pointer(UInt32), count : Int32, entries : Pointer(Entry), asc : Bool, & : Int32 -> UInt64) : Nil
         flip = asc ? 0_u64 : UInt64::MAX
@@ -283,6 +296,8 @@ module QueryFlow
         end
       end
 
+      # Encodes a `Float64` as a `UInt64` whose unsigned order matches SQL float
+      # ordering (`-0.0 == +0.0`, `NaN` sorts last).
       @[AlwaysInline]
       def self.encode_float(value : Float64) : UInt64
         return UInt64::MAX if value.nan?
@@ -291,6 +306,7 @@ module QueryFlow
         bits >> 63 == 1 ? ~bits : bits | (1_u64 << 63)
       end
 
+      # Stable insertion sort for small runs (`count <= INSERTION_ROWS`) starting at key `level`.
       private def insertion_sort(rows : Pointer(UInt32), count : Int32, level : Int32) : Nil
         i = 1
         while i < count
@@ -305,6 +321,7 @@ module QueryFlow
         end
       end
 
+      # Comparison-based fallback sort starting at key `level`, breaking ties by row index for stability.
       private def compare_sort(rows : Pointer(UInt32), count : Int32, level : Int32) : Nil
         Slice.new(rows, count).sort! do |a, b|
           result = compare(a, b, level)
@@ -312,6 +329,8 @@ module QueryFlow
         end
       end
 
+      # Sorts `entries` by `prefix` (and stably by `row` on ties), using an 8-pass
+      # LSD radix sort for `count >= RADIX_ROWS` and comparison sort for smaller runs.
       private def sort_entries(entries : Pointer(Entry), count : Int32) : Nil
         if count < RADIX_ROWS
           Slice.new(entries, count).unstable_sort! do |a, b|

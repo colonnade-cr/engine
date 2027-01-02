@@ -28,6 +28,7 @@ module QueryFlow
         Boundedness::Bounded
       end
 
+      # Returns the exact row count (`1` if `#produce_one_row?`, otherwise `0`).
       def estimated_row_count : Int64?
         @produce_one_row ? 1_i64 : 0_i64
       end
@@ -52,13 +53,17 @@ module QueryFlow
         write_line(io, indent, @produce_one_row ? "EmptyExec(produce_one_row=true)" : "EmptyExec")
       end
 
+      # Stream yielding `Watermark::MAX` followed by `EndOfStream` without any batches.
       private class EmptyStream < RecordBatchStream
+        # Output Arrow schema declared by this empty stream.
         getter schema : Arrow::Schema
         @state = 0
 
+        # Creates an `EmptyStream` with the given `schema`.
         def initialize(@schema : Arrow::Schema)
         end
 
+        # Emits `Watermark::MAX` on the first call and `EndOfStream` thereafter.
         def next_message : StreamMessage
           case @state
           when 0
@@ -70,18 +75,23 @@ module QueryFlow
           end
         end
 
+        # Marks the stream closed so subsequent `#next_message` calls return `EndOfStream`.
         def close : Nil
           @state = 2
         end
       end
 
+      # Stream yielding a single 1-row empty-column batch, then `Watermark::MAX` and `EndOfStream`.
       private class SingleRowStream < RecordBatchStream
+        # Output Arrow schema for the single emitted placeholder batch.
         getter schema : Arrow::Schema
         @state = 0
 
+        # Creates a `SingleRowStream` with the given `schema`.
         def initialize(@schema : Arrow::Schema)
         end
 
+        # Emits one 0-column batch with 1 row, then `Watermark::MAX`, then `EndOfStream`.
         def next_message : StreamMessage
           case @state
           when 0
@@ -96,6 +106,7 @@ module QueryFlow
           end
         end
 
+        # Marks the stream closed so subsequent `#next_message` calls return `EndOfStream`.
         def close : Nil
           @state = 3
         end
@@ -123,6 +134,7 @@ module QueryFlow
         Boundedness::Bounded
       end
 
+      # Always returns `1_i64` because this operator emits a single row.
       def estimated_row_count : Int64?
         1_i64
       end
@@ -142,13 +154,17 @@ module QueryFlow
         write_line(io, indent, "SingleRowExec")
       end
 
+      # Stream yielding a single 1-row batch, followed by `Watermark::MAX` and `EndOfStream`.
       private class SingleRowStream < RecordBatchStream
+        # Output Arrow schema for the emitted single-row batch.
         getter schema : Arrow::Schema
         @state = 0
 
+        # Creates a `SingleRowStream` with the given `schema`.
         def initialize(@schema : Arrow::Schema)
         end
 
+        # Emits a single 1-row batch, then `Watermark::MAX`, then `EndOfStream`.
         def next_message : StreamMessage
           case @state
           when 0
@@ -163,6 +179,7 @@ module QueryFlow
           end
         end
 
+        # Marks the stream closed so subsequent `#next_message` calls return `EndOfStream`.
         def close : Nil
           @state = 3
         end
@@ -228,6 +245,8 @@ module QueryFlow
         Boundedness::Bounded
       end
 
+      # Returns table statistics for this source, clamped by `#fetch` when set.
+      # Uses precomputed statistics if provided, otherwise computes row and byte totals from `#batches`.
       def statistics : TableStatistics?
         if ts = @table_statistics
           if f = @fetch
@@ -244,6 +263,7 @@ module QueryFlow
         end
       end
 
+      # Returns the total row count across `#batches`, capped by `#fetch` when set.
       def estimated_row_count : Int64?
         total = @batches.sum(&.row_count.to_i64)
         if f = @fetch
@@ -253,6 +273,8 @@ module QueryFlow
         end
       end
 
+      # Returns a re-partitioned copy of this source targeting `target_partitions`
+      # when currently single-partition, unbounded by `#fetch`, and backed by multiple batches.
       def with_target_partitions(target_partitions : Int32) : ExecutionPlan
         if @partitions == 1 && @fetch.nil? && @batches.size > 1 && target_partitions > 1
           MemorySourceExec.new(
@@ -307,7 +329,9 @@ module QueryFlow
         write_line(io, indent, parts.join(' '))
       end
 
+      # Stream yielding retained/projected in-memory batches for a single partition shard.
       private class MemoryStream < RecordBatchStream
+        # Projected output Arrow schema emitted by this stream.
         getter schema : Arrow::Schema
         @batches : Array(Arrow::RecordBatch)
         @projection : Array(Int32)?
@@ -319,10 +343,13 @@ module QueryFlow
         @watermark_sent = false
         @closed = false
 
+        # Creates a `MemoryStream` over `batches` with optional `projection` and `fetch` limit.
         def initialize(@schema, @batches, @projection, @fetch, @context)
           @cancellation = @context.cancellation
         end
 
+        # Returns the next non-empty projected batch (sliced to respect `@fetch`),
+        # followed by `Watermark::MAX` and `EndOfStream`.
         def next_message : StreamMessage
           return EndOfStream.new if @closed || @cancellation.cancelled?
 
@@ -370,6 +397,7 @@ module QueryFlow
           EndOfStream.new
         end
 
+        # Marks the stream closed so subsequent calls return `EndOfStream`.
         def close : Nil
           @closed = true
         end
@@ -441,7 +469,9 @@ module QueryFlow
         write_line(io, indent, parts.join(' '))
       end
 
+      # Stream receiving live `StreamMessage` values from a `Channel` with optional projection and fetch.
       private class ChannelInputStream < RecordBatchStream
+        # Projected output Arrow schema emitted by this stream.
         getter schema : Arrow::Schema
         @channel : Channel(StreamMessage)
         @projection : Array(Int32)?
@@ -451,10 +481,13 @@ module QueryFlow
         @emitted = 0_i64
         @closed = Atomic(Bool).new(false)
 
+        # Creates a `ChannelInputStream` draining `channel` under `context`.
         def initialize(@schema, @channel, @projection, @fetch, @context)
           @cancellation = @context.cancellation
         end
 
+        # Receives the next message from `@channel`, projecting and slicing batches as configured
+        # and raising on `StreamError`.
         def next_message : StreamMessage
           return EndOfStream.new if @closed.get || @cancellation.cancelled?
           if (f = @fetch) && @emitted >= f
@@ -509,6 +542,7 @@ module QueryFlow
           end
         end
 
+        # Closes `@channel` idempotently and releases any queued `RecordBatch` messages.
         def close : Nil
           prev = @closed.swap(true)
           return if prev

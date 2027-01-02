@@ -117,12 +117,14 @@ module QueryFlow
       end
     end
 
+    # Lowers a `Plan::Filter` node into a `Physical::FilterExec`.
     private def build_filter(plan : Plan::Filter, runtime_env : RuntimeEnv?, config : SessionConfig?) : ExecutionPlan
       input_exec = create_physical_plan(plan.input, runtime_env, config)
       pred = PhysicalExprCompiler.compile(plan.predicate, input_exec.schema)
       Physical::FilterExec.new(input_exec, pred, @compact_threshold)
     end
 
+    # Lowers a `Plan::Projection` node into a `Physical::ProjectionExec`.
     private def build_projection(plan : Plan::Projection, runtime_env : RuntimeEnv?, config : SessionConfig?) : ExecutionPlan
       input_exec = create_physical_plan(plan.input, runtime_env, config)
       in_schema = input_exec.schema
@@ -131,12 +133,14 @@ module QueryFlow
       Physical::ProjectionExec.new(input_exec, exprs, plan.schema)
     end
 
+    # Lowers a `Plan::WatermarkAssign` node into a `Physical::WatermarkExec`.
     private def build_watermark(plan : Plan::WatermarkAssign, runtime_env : RuntimeEnv?, config : SessionConfig?) : ExecutionPlan
       input_exec = create_physical_plan(plan.input, runtime_env, config)
       col_idx = input_exec.schema.index_of(plan.column)
       Physical::WatermarkExec.new(input_exec, plan.column, col_idx, plan.max_out_of_orderness_ns)
     end
 
+    # Lowers a `Plan::Distinct` node into a keyless `Physical::HashAggregateExec`.
     private def build_distinct(plan : Plan::Distinct, runtime_env : RuntimeEnv?, config : SessionConfig?) : ExecutionPlan
       input_exec = create_physical_plan(plan.input, runtime_env, config)
       in_schema = input_exec.schema
@@ -149,6 +153,7 @@ module QueryFlow
       )
     end
 
+    # Lowers a `Plan::Aggregate` node into a `Physical::HashAggregateExec` (with distinct-aggregate rewriting when applicable).
     private def build_aggregate(plan : Plan::Aggregate, runtime_env : RuntimeEnv?, config : SessionConfig?) : ExecutionPlan
       input_exec = create_physical_plan(plan.input, runtime_env, config)
       in_schema = input_exec.schema
@@ -199,6 +204,7 @@ module QueryFlow
       )
     end
 
+    # Lowers a `Plan::Join` node into `SymmetricHashJoinExec`, `NestedLoopJoinExec`, or `HashJoinExec`.
     private def build_join(plan : Plan::Join, runtime_env : RuntimeEnv?, config : SessionConfig?) : ExecutionPlan
       left_exec = create_physical_plan(plan.left, runtime_env, config)
       right_exec = create_physical_plan(plan.right, runtime_env, config)
@@ -239,6 +245,7 @@ module QueryFlow
       end
     end
 
+    # Lowers a `Plan::Sort` node into `ExternalSortExec` (when spill is configured) or in-memory `SortExec`.
     private def build_sort(plan : Plan::Sort, runtime_env : RuntimeEnv?, config : SessionConfig?) : ExecutionPlan
       input_exec = create_physical_plan(plan.input, runtime_env, config)
       in_schema = input_exec.schema
@@ -261,6 +268,7 @@ module QueryFlow
       end
     end
 
+    # Lowers a `Plan::Window` node into a `Physical::WindowExec`.
     private def build_window(plan : Plan::Window, runtime_env : RuntimeEnv?, config : SessionConfig?) : ExecutionPlan
       input_exec = create_physical_plan(plan.input, runtime_env, config)
       in_schema = input_exec.schema
@@ -469,6 +477,7 @@ module QueryFlow
       @mutex.read { @closed }
     end
 
+    # Registers the built-in CSV, IPC/Arrow, and NDJSON/JSON external table format handlers.
     private def register_builtin_external_formats : Nil
       register_external_format("CSV") do |sess, _name, uri, schema, opts|
         store, path = sess.object_stores.resolve(uri)
@@ -981,6 +990,7 @@ module QueryFlow
       create_physical_plan_from_optimized(optimize(plan), target_partitions_override: target_partitions_override)
     end
 
+    # Lowers an already-optimized `LogicalPlan` to a physical `ExecutionPlan` and runs `PhysicalOptimizer`.
     private def create_physical_plan_from_optimized(
       opt_plan : LogicalPlan,
       target_partitions_override : Int32? = nil,
@@ -1056,13 +1066,16 @@ module QueryFlow
       @runtime_env : RuntimeEnv
       @released = Atomic(Bool).new(false)
 
+      # Wraps `inner` so `runtime_env`'s active query counter is decremented on completion or close.
       def initialize(@inner : RecordBatchStream, @runtime_env : RuntimeEnv)
       end
 
+      # Returns the output schema of the wrapped stream.
       def schema : Arrow::Schema
         @inner.schema
       end
 
+      # Pulls the next `StreamMessage` from the wrapped stream, releasing the active-query slot on termination or error.
       def next_message : StreamMessage
         msg = @inner.next_message
         if msg.is_a?(EndOfStream) || msg.is_a?(StreamError)
@@ -1074,15 +1087,18 @@ module QueryFlow
         raise ex
       end
 
+      # Releases the active-query slot and closes the wrapped stream.
       def close : Nil
         release_slot
         @inner.close
       end
 
+      # Finalizer fallback ensuring the active-query slot is released if the stream is garbage-collected unclosed.
       def finalize : Nil
         release_slot
       end
 
+      # Atomically decrements `RuntimeEnv#active_queries` at most once.
       private def release_slot : Nil
         unless @released.swap(true)
           @runtime_env.decrement_active_queries
@@ -1105,6 +1121,7 @@ module QueryFlow
       execute_optimized_stream(optimize(plan), cancellation)
     end
 
+    # Executes an already-optimized `LogicalPlan`, accounting for active-query concurrency and partition coalescing.
     private def execute_optimized_stream(
       opt_plan : LogicalPlan,
       cancellation : CancellationToken = CancellationToken.new,
@@ -1214,6 +1231,7 @@ module QueryFlow
       nil
     end
 
+    # Serializes the cell at physical row `r` of `col` into the JSON builder `jb`.
     private def write_json_value(jb : JSON::Builder, col : Arrow::ColumnArray, r : Int32) : Nil
       if col.is_a?(Arrow::ConstantArray)
         write_json_value(jb, col.value, 0)

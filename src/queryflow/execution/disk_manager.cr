@@ -119,6 +119,7 @@ module QueryFlow
       end
     end
 
+    # Writes a 1-byte presence flag followed by packed validity bitmap words if any nulls exist.
     private def write_validity(io : IO, validity : Arrow::ValidityBitmap?, row_count : Int32) : Nil
       if v = validity
         if v.null_count > 0
@@ -140,6 +141,7 @@ module QueryFlow
       io.write_byte(0_u8)
     end
 
+    # Reads the validity presence flag and optional bitmap words into a new `Arrow::ValidityBitmap`.
     private def read_validity(io : IO, row_count : Int32, pool : Arrow::MemoryPool) : Arrow::ValidityBitmap?
       flag = io.read_byte || raise Error.new("Unexpected EOF reading validity flag")
       return nil if flag == 0_u8
@@ -156,6 +158,7 @@ module QueryFlow
       end
     end
 
+    # Serializes `col` (validity bitmap and typed payload) for `row_count` rows to `io`.
     private def write_column(io : IO, col : Arrow::ColumnArray, row_count : Int32) : Nil
       if col.is_a?(Arrow::ConstantArray)
         sel = Arrow::SelectionVector.from_indices(Array(UInt32).new(row_count, 0_u32))
@@ -307,11 +310,13 @@ module QueryFlow
       end
     end
 
+    # Writes raw little-endian primitive buffer bytes for `col` to `io`.
     private def write_primitive(io : IO, col : Arrow::PrimitiveArray(T), row_count : Int32) : Nil forall T
       byte_len = row_count * sizeof(T)
       io.write(Bytes.new(col.values.data_ptr, byte_len)) if byte_len > 0
     end
 
+    # Deserializes a column of Arrow type `dt` with `row_count` rows from `io` into `pool`.
     private def read_column(
       io : IO,
       dt : Arrow::DataType,
@@ -510,6 +515,7 @@ module QueryFlow
       end
     end
 
+    # Allocates an empty zero-length `Arrow::ColumnArray` matching `dt`.
     private def empty_column_for(dt : Arrow::DataType, pool : Arrow::MemoryPool) : Arrow::ColumnArray
       case dt.kind
       when .int8?  then Arrow::Int8Array.from_values([] of Int8, pool: pool)
@@ -530,6 +536,7 @@ module QueryFlow
       end
     end
 
+    # Reads `row_count` raw primitive values of type `T` from `io` into an `Arrow::PrimitiveArray(T)`.
     private def read_primitive(
       io : IO,
       type : T.class,
@@ -783,6 +790,7 @@ module QueryFlow
       @io_jobs.close
     end
 
+    # Dispatches `block` onto the isolated disk I/O worker pool and awaits its result or exception.
     private def run_on_io(&block : -> T) : T forall T
       ch = Channel(T | Exception).new(1)
       @io_jobs.send(-> do

@@ -2,6 +2,7 @@ require "./optimizer"
 require "./rules"
 
 module QueryFlow
+  # Join-focused logical optimization rules (`ReorderCrossJoins`, `DeriveDisjunctFilters`, `PushJoinFilter`).
   module OptimizerRules
     # Reorders comma-style inner joins (`FROM a, b, c WHERE ...`) so relations
     # are joined along equi-join predicates instead of forming cross products
@@ -19,20 +20,25 @@ module QueryFlow
       def initialize
       end
 
+      # Returns `"reorder_cross_joins"`.
       def name : String
         "reorder_cross_joins"
       end
 
+      # Rewrites `plan` bottom-up, reordering comma-style cross joins along equi-join edges.
       def rewrite(plan : LogicalPlan) : LogicalPlan
         rewrite_node(plan)
       end
 
+      # Recursively rewrites children and attempts to reorder `Filter(CrossJoin)` nodes.
       private def rewrite_node(node : LogicalPlan) : LogicalPlan
         current = OptimizerRules.rewrite_children(node) { |c| rewrite_node(c) }
         return current unless current.is_a?(Plan::Filter) && current.input.is_a?(Plan::CrossJoin)
         reorder(current, current.input.as(Plan::CrossJoin)) || current
       end
 
+      # Flattens a `CrossJoin` tree under `filter`, orders relations along equi-join edges,
+      # and returns a replacement plan (or `nil` if no improvement is possible).
       private def reorder(filter : Plan::Filter, cross : Plan::CrossJoin) : LogicalPlan?
         return nil if cross.boundedness.unbounded?
         out_names = cross.schema.column_names
@@ -109,6 +115,7 @@ module QueryFlow
         Plan::Projection.new(plan, out_names.map { |n| ColumnExpr.new(n).as(LogicalExpr) })
       end
 
+      # Recursively collects leaf relations and their disambiguated output column names from `node`.
       private def flatten(
         node : LogicalPlan,
         names : Array(String),
@@ -125,6 +132,7 @@ module QueryFlow
         end
       end
 
+      # Computes a greedy connected join order starting from relation 0, preferring smaller filtered tables.
       private def connected_order(
         count : Int32,
         edges : Array({Int32, Int32, String, String}),
@@ -154,6 +162,7 @@ module QueryFlow
         end
       end
 
+      # Returns `true` if `relation` already has a filter or pushed-down scan predicate.
       private def filtered?(relation : LogicalPlan) : Bool
         case relation
         when Plan::Filter     then true
@@ -163,10 +172,12 @@ module QueryFlow
         end
       end
 
+      # Counts how many join steps in `order` lack an equi-join edge to previously joined relations.
       private def cross_products(order : Array(Int32), edges : Array({Int32, Int32, String, String})) : Int32
         (1...order.size).count { |pos| !connected?(order[pos], order[0, pos], edges) }
       end
 
+      # Returns `true` if relation `idx` shares at least one equi-join edge with `joined`.
       private def connected?(idx : Int32, joined : Array(Int32), edges : Array({Int32, Int32, String, String})) : Bool
         edges.any? { |lo, ro, _, _| (lo == idx && joined.includes?(ro)) || (ro == idx && joined.includes?(lo)) }
       end
@@ -198,14 +209,17 @@ module QueryFlow
       def initialize
       end
 
+      # Returns `"derive_disjunct_filters"`.
       def name : String
         "derive_disjunct_filters"
       end
 
+      # Returns `true` so derived predicates are added only on the optimizer's first pass.
       def once? : Bool
         true
       end
 
+      # Rewrites `plan` bottom-up, conjoining derived single-table `OR` filters to multi-table `Filter` nodes.
       def rewrite(plan : LogicalPlan) : LogicalPlan
         current = OptimizerRules.rewrite_children(plan) { |c| rewrite(c) }
         return current unless current.is_a?(Plan::Filter)
@@ -221,6 +235,7 @@ module QueryFlow
         Plan::Filter.new(current.input, LogicalExpr.combine_conjuncts(conjuncts + derived).not_nil!)
       end
 
+      # Extracts per-table `OR` predicates implied by every branch of `disjuncts`.
       private def derive(disjuncts : Array(LogicalExpr), tables : Hash(String, Int32)) : Array(LogicalExpr)
         # For each disjunct, its conjuncts grouped by the one table they need.
         by_table = disjuncts.map do |disjunct|
@@ -246,11 +261,13 @@ module QueryFlow
         end
       end
 
+      # Flattens a tree of `OR` expressions into its constituent disjuncts.
       private def split_disjuncts(expr : LogicalExpr) : Array(LogicalExpr)
         return [expr] of LogicalExpr unless expr.is_a?(BinaryExpr) && expr.op.or?
         split_disjuncts(expr.left) + split_disjuncts(expr.right)
       end
 
+      # Returns `true` if `expr` contains any volatile `ScalarUdfExpr`.
       private def volatile?(expr : LogicalExpr) : Bool
         found = false
         expr.transform_up do |node|
@@ -277,6 +294,7 @@ module QueryFlow
         end
       end
 
+      # Assigns table numbers to `left` and `right` join inputs using their slice of `names`.
       private def assign_sides(left, right, names : Array(String), tables : Hash(String, Int32), number : Int32) : Int32
         width = left.schema.size
         number = assign_tables(left, names[0, width], tables, number)
@@ -296,14 +314,17 @@ module QueryFlow
       def initialize
       end
 
+      # Returns `"push_join_filter"`.
       def name : String
         "push_join_filter"
       end
 
+      # Rewrites `plan` bottom-up, pushing single-side join `ON` filters into eligible join inputs.
       def rewrite(plan : LogicalPlan) : LogicalPlan
         rewrite_node(plan)
       end
 
+      # Recursively rewrites children and splits single-side conjuncts out of `Plan::Join#filter`.
       private def rewrite_node(node : LogicalPlan) : LogicalPlan
         current = OptimizerRules.rewrite_children(node) { |c| rewrite_node(c) }
         return current unless current.is_a?(Plan::Join) && current.interval.nil? && (filter = current.filter)
@@ -357,11 +378,13 @@ module QueryFlow
         )
       end
 
+      # Wraps `input` in a `Plan::Filter` when `preds` is non-empty, otherwise returns `input`.
       private def filtered(input : LogicalPlan, preds : Array(LogicalExpr)) : LogicalPlan
         pred = LogicalExpr.combine_conjuncts(preds)
         pred ? Plan::Filter.new(input, pred) : input
       end
 
+      # Rewrites disambiguated right-side column names in `expr` back to `right`'s original column names.
       private def to_right_input(expr : LogicalExpr, right_names : Array(String), right : Arrow::Schema) : LogicalExpr
         expr.transform_up do |e|
           if e.is_a?(ColumnExpr) && (idx = right_names.index(e.name)) && right[idx].name != e.name

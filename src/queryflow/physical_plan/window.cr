@@ -150,7 +150,10 @@ module QueryFlow
         @input.describe(io, indent + 1)
       end
 
+      # Stream that buffers all bounded input batches, evaluates each `PhysicalWindowSpec`
+      # over its partitions, and emits the augmented `RecordBatch` followed by `Watermark::MAX` and `EndOfStream`.
       private class WindowStream < RecordBatchStream
+        # Output Arrow schema consisting of input fields followed by window output columns.
         getter schema : Arrow::Schema
 
         @input : RecordBatchStream
@@ -161,9 +164,11 @@ module QueryFlow
         @finished = false
         @closed = false
 
+        # Creates a `WindowStream` evaluating `specs` over `input` into `schema`.
         def initialize(@input, @specs, @schema, @pool, @cancellation = CancellationToken.new)
         end
 
+        # Computes all window columns on first pull and drains queued messages thereafter.
         def next_message : StreamMessage
           return @ready.shift unless @ready.empty?
           return EndOfStream.new if @closed || @finished
@@ -173,6 +178,7 @@ module QueryFlow
           @ready.empty? ? EndOfStream.new : @ready.shift
         end
 
+        # Closes the stream, releasing any buffered `RecordBatch` instances and closing `@input`.
         def close : Nil
           return if @closed
           @closed = true
@@ -183,6 +189,8 @@ module QueryFlow
           @input.close
         end
 
+        # Concatenates all non-empty input batches, evaluates every window spec with partition caching,
+        # and queues the resulting `RecordBatch`, `Watermark::MAX`, and `EndOfStream`.
         private def compute_all : Nil
           chunks = [] of Arrow::RecordBatch
           begin
@@ -250,6 +258,8 @@ module QueryFlow
           @ready << EndOfStream.new
         end
 
+        # Extracts column indices if all `part_exprs` are simple `PhysicalColumn` references,
+        # enabling partition reuse across multiple window specs; returns `nil` otherwise.
         private def partition_col_key(part_exprs : Array(PhysicalExpr)) : Array(Int32)?
           key = Array(Int32).new(part_exprs.size)
           part_exprs.each do |pe|
@@ -259,6 +269,8 @@ module QueryFlow
           key
         end
 
+        # Evaluates `ORDER BY` and argument expressions for `spec`, sorts rows within `partitions`,
+        # and delegates to `#eval_function` to compute the output column.
         private def eval_window(
           batch : Arrow::RecordBatch,
           spec : PhysicalWindowSpec,
@@ -295,6 +307,7 @@ module QueryFlow
           end
         end
 
+        # Sorts row indices in place within each partition according to `order_by`.
         private def sort_partitions!(
           partitions : RowPartitions,
           order_cols : Array(Arrow::ColumnArray),
@@ -308,6 +321,7 @@ module QueryFlow
           end
         end
 
+        # Attempts a fast single-key numeric radix sort across all partitions; returns `false` if unsupported.
         private def sort_partitions_single_numeric!(
           partitions : RowPartitions,
           col : Arrow::ColumnArray,
@@ -339,6 +353,7 @@ module QueryFlow
           end
         end
 
+        # Maps an IEEE-754 `Float32` to a `UInt32` preserving total sort order (with `-0.0 == +0.0` and `NaN` last in ASC).
         @[AlwaysInline]
         private def float32_to_sortable_u32(v : Float32, asc : Bool) : UInt32
           u = if v.nan?
@@ -353,6 +368,7 @@ module QueryFlow
           asc ? u : ~u
         end
 
+        # Maps an IEEE-754 `Float64` to a `UInt64` preserving total sort order (with `-0.0 == +0.0` and `NaN` last in ASC).
         @[AlwaysInline]
         private def float64_to_sortable_u64(v : Float64, asc : Bool) : UInt64
           u = if v.nan?
@@ -367,6 +383,8 @@ module QueryFlow
           asc ? u : ~u
         end
 
+        # Sorts each partition in place using insertion sort (for small partitions) or
+        # off-GC 8-bit LSD radix sort over 64-bit sortable keys derived from `col`.
         private def radix_sort_partitions_64(
           partitions : RowPartitions,
           col : Arrow::PrimitiveArray(T),
@@ -573,6 +591,8 @@ module QueryFlow
           end
         end
 
+        # Sorts each partition in place using off-GC 4-pass 8-bit LSD radix sort
+        # over 32-bit sortable keys derived from `col`.
         private def radix_sort_partitions_32(
           partitions : RowPartitions,
           col : Arrow::PrimitiveArray(T),
@@ -713,6 +733,7 @@ module QueryFlow
           end
         end
 
+        # Groups row indices of `batch` into `RowPartitions` by evaluating `part_exprs`.
         private def build_partitions(
           batch : Arrow::RecordBatch,
           part_exprs : Array(PhysicalExpr),
@@ -861,6 +882,8 @@ module QueryFlow
           end
         end
 
+        # Evaluates the specific window function in `spec` across sorted `partitions`
+        # and returns the resulting `n`-row `Arrow::ColumnArray`.
         private def eval_function(
           spec : PhysicalWindowSpec,
           partitions : RowPartitions,
@@ -1132,6 +1155,8 @@ module QueryFlow
           end
         end
 
+        # Computes the inclusive `{lo, hi}` position range within `rows` for row position `pos`
+        # under the specified `ROWS` or `RANGE` window `frame`.
         private def frame_range_for(
           rows : Slice(Int32),
           pos : Int32,
@@ -1335,6 +1360,8 @@ module QueryFlow
           {lo, hi}
         end
 
+        # Evaluates `LAG`/`LEAD` using `gather_idx`, substituting values from `default_col`
+        # wherever `gather_idx[r] < 0`.
         private def eval_lag_lead_with_default(
           src : Arrow::ColumnArray,
           default_col : Arrow::ColumnArray,
@@ -1414,6 +1441,7 @@ module QueryFlow
           end
         end
 
+        # Typed primitive implementation of `LAG`/`LEAD` with a per-row fallback `default_col`.
         private def lag_default_prim(
           type : T.class,
           src : Arrow::PrimitiveArray(T),
@@ -1445,6 +1473,7 @@ module QueryFlow
           Arrow::PrimitiveArray(T).new(buf, n, vb.finish, src.data_type)
         end
 
+        # Reads the non-null value at `row` from `col` and converts it to primitive type `T`.
         private def read_prim_as(type : T.class, col : Arrow::ColumnArray, row : Int32) : T forall T
           if col.is_a?(Arrow::PrimitiveArray(T))
             return col.raw_value(row)
@@ -1472,6 +1501,7 @@ module QueryFlow
           {% end %}
         end
 
+        # Evaluates `COUNT(*)` or `COUNT(expr)` over explicit `frame` bounds for each row.
         private def eval_window_count_framed(
           src : Arrow::ColumnArray?,
           partitions : RowPartitions,
@@ -1501,6 +1531,7 @@ module QueryFlow
           Arrow::Int64Array.new(buf, n, nil)
         end
 
+        # Evaluates `SUM(expr)` over explicit `frame` bounds for each row.
         private def eval_window_sum_framed(
           src : Arrow::ColumnArray,
           out_type : Arrow::DataType,
@@ -1565,6 +1596,7 @@ module QueryFlow
           end
         end
 
+        # Evaluates `AVG(expr)` over explicit `frame` bounds for each row.
         private def eval_window_avg_framed(
           src : Arrow::ColumnArray,
           partitions : RowPartitions,
@@ -1600,6 +1632,7 @@ module QueryFlow
           Arrow::Float64Array.new(buf, n, vb)
         end
 
+        # Dispatches `MIN`/`MAX` window evaluation to the typed primitive, bytes, or decimal helper.
         private def eval_window_minmax(
           src : Arrow::ColumnArray,
           is_min : Bool,
@@ -1657,6 +1690,8 @@ module QueryFlow
           end
         end
 
+        # Evaluates `SUM(Decimal128)` across partitions using incremental frame extension
+        # and raises `ExecutionError` on `Int128` overflow.
         private def eval_window_decimal_sum(
           src : Arrow::Decimal128Array,
           out_type : Arrow::DataType,
@@ -1693,6 +1728,7 @@ module QueryFlow
           raise ExecutionError.new("Decimal128 overflow in window SUM: #{ex.message}")
         end
 
+        # Evaluates `MIN`/`MAX` on a `Decimal128Array` across partitions and window frames.
         private def eval_window_decimal_minmax(
           src : Arrow::Decimal128Array,
           is_min : Bool,
@@ -1728,6 +1764,8 @@ module QueryFlow
           Arrow::Kernels.take_nullable(src, best_rows, @pool)
         end
 
+        # Evaluates `MIN` or `MAX` on a primitive column across partitions, handling framed,
+        # peer-ordered, and whole-partition modes.
         private def eval_minmax_prim(
           type : T.class,
           src : Arrow::PrimitiveArray(T),
@@ -1823,6 +1861,7 @@ module QueryFlow
           Arrow::PrimitiveArray(T).new(buf, n, vb, src.data_type)
         end
 
+        # Performs a lexicographical unsigned byte comparison between `a` and `b`.
         @[AlwaysInline]
         private def compare_raw_bytes(a : Bytes, b : Bytes) : Int32
           min_len = Math.min(a.size, b.size)
@@ -1833,6 +1872,7 @@ module QueryFlow
           a.size <=> b.size
         end
 
+        # Evaluates `MIN` or `MAX` on `Utf8ViewArray` or `BinaryViewArray` columns across partitions.
         private def eval_minmax_bytes(
           src : Arrow::Utf8ViewArray | Arrow::BinaryViewArray,
           is_min : Bool,
@@ -1939,6 +1979,7 @@ module QueryFlow
           end
         end
 
+        # Evaluates unframed `SUM(expr)` across partitions (whole-partition or running peer sum).
         private def eval_window_sum(
           src : Arrow::ColumnArray,
           out_type : Arrow::DataType,
@@ -2079,6 +2120,7 @@ module QueryFlow
           end
         end
 
+        # Evaluates unframed `AVG(expr)` across partitions (whole-partition or running peer average).
         private def eval_window_avg(
           src : Arrow::ColumnArray,
           partitions : RowPartitions,
@@ -2145,6 +2187,7 @@ module QueryFlow
           Arrow::Float64Array.new(buf, n, vb)
         end
 
+        # Reads the numeric value at `row` from `arr` as a `Float64`.
         @[AlwaysInline]
         private def read_f64(arr : Arrow::ColumnArray, row : Int32) : Float64
           case arr
@@ -2162,6 +2205,7 @@ module QueryFlow
           end
         end
 
+        # Reads the integer value at `row` from `arr` as an `Int64`.
         @[AlwaysInline]
         private def read_i64(arr : Arrow::ColumnArray, row : Int32) : Int64
           case arr
@@ -2177,6 +2221,7 @@ module QueryFlow
           end
         end
 
+        # Reads the exact integer or `Decimal128` value at `row` from `arr` as an `Int128`.
         @[AlwaysInline]
         private def read_i128(arr : Arrow::ColumnArray, row : Int32) : Int128
           case arr
@@ -2193,6 +2238,7 @@ module QueryFlow
           end
         end
 
+        # Compares rows `a` and `b` according to `specs` over `cols` using `RowSorter.compare`.
         private def compare_order_rows(
           cols : Array(Arrow::ColumnArray),
           specs : Array(PhysicalSortExpr),

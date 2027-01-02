@@ -25,10 +25,15 @@ module QueryFlow
 
     # Kind of extracted SQL literal parameter placeholder.
     enum ParamKind : UInt8
+      # Single-quoted SQL string literal (`$sN`).
       String
+      # Integer literal in a `WHERE` comparison (`$iN`).
       Int64
+      # Floating-point literal in a `WHERE` comparison (`$fN`).
       Float64
+      # Positive integer argument to `LIMIT` (`$lN`).
       Limit
+      # Positive integer argument to `OFFSET` (`$oN`).
       Offset
     end
 
@@ -117,39 +122,51 @@ module QueryFlow
       end
     end
 
+    # Scanner state tracking the immediately preceding operator or clause keyword.
     private enum PrevOp : UInt8
+      # No eligible preceding operator.
       None
+      # Preceded by a `WHERE` comparison operator (`=`, `<`, `>`, `<=`, `>=`, `<>`, `!=`).
       Comp
+      # Preceded by `LIKE` or `ILIKE` in `WHERE`.
       Like
+      # Preceded by `LIMIT`.
       Limit
+      # Preceded by `OFFSET`.
       Offset
     end
 
+    # Returns `true` if `b` is an ASCII whitespace byte.
     @[AlwaysInline]
     private def ascii_space?(b : UInt8) : Bool
       b == 32_u8 || b == 9_u8 || b == 10_u8 || b == 13_u8
     end
 
+    # Returns `true` if `b` is an ASCII letter or underscore.
     @[AlwaysInline]
     private def ascii_alpha?(b : UInt8) : Bool
       (b >= 65_u8 && b <= 90_u8) || (b >= 97_u8 && b <= 122_u8) || b == 95_u8
     end
 
+    # Returns `true` if `b` is an ASCII decimal digit (`0`-`9`).
     @[AlwaysInline]
     private def ascii_digit?(b : UInt8) : Bool
       b >= 48_u8 && b <= 57_u8
     end
 
+    # Returns `true` if `b` is valid inside an ASCII SQL identifier.
     @[AlwaysInline]
     private def ascii_ident_cont?(b : UInt8) : Bool
       ascii_alpha?(b) || ascii_digit?(b)
     end
 
+    # Converts lowercase ASCII letter bytes to uppercase, leaving other bytes unchanged.
     @[AlwaysInline]
     private def ascii_up(b : UInt8) : UInt8
       (b >= 97_u8 && b <= 122_u8) ? (b &- 32_u8) : b
     end
 
+    # Case-insensitively compares `bytes[start, wlen]` against uppercase ASCII `target`.
     @[AlwaysInline]
     private def word_eq_upper?(bytes : Bytes, start : Int32, wlen : Int32, target : String) : Bool
       return false unless wlen == target.bytesize
@@ -163,6 +180,7 @@ module QueryFlow
       true
     end
 
+    # Returns the next non-whitespace byte at or after `pos`, or `0_u8` at EOF.
     @[AlwaysInline]
     private def peek_next_non_space(bytes : Bytes, pos : Int32) : UInt8
       len = bytes.size
@@ -173,6 +191,7 @@ module QueryFlow
       p < len ? bytes[p] : 0_u8
     end
 
+    # Returns `true` if `b` is an operator that could combine with a preceding literal (arithmetic, cast, indexing).
     @[AlwaysInline]
     private def dangerous_after_literal?(b : UInt8) : Bool
       b == '+'.ord.to_u8 || b == '-'.ord.to_u8 || b == '*'.ord.to_u8 ||
@@ -181,6 +200,7 @@ module QueryFlow
         b == '^'.ord.to_u8 || b == '~'.ord.to_u8
     end
 
+    # Returns `true` if `bytes[start, wlen]` is a SQL keyword that disqualifies parameterized caching.
     private def forbidden_keyword?(bytes : Bytes, start : Int32, wlen : Int32) : Bool
       return false if wlen < 2 || wlen > 10
       case ascii_up(bytes[start])
@@ -563,6 +583,7 @@ module QueryFlow
       rebind_plan(cached.template, cached, params)
     end
 
+    # Recursively walks `node` to bind template `LiteralExpr` and `Limit` slots to `params`.
     private def walk_template_plan(
       node : LogicalPlan,
       params : Array(ParamValue),
@@ -616,6 +637,7 @@ module QueryFlow
       end
     end
 
+    # Returns `true` if `expr` or any descendant invokes a volatile `ScalarUDF`.
     private def has_volatile_udf?(expr : LogicalExpr) : Bool
       case expr
       when ScalarUdfExpr
@@ -638,6 +660,7 @@ module QueryFlow
       end
     end
 
+    # Recursively inspects `expr` to map matching `LiteralExpr` nodes into `lit_map`.
     private def walk_template_expr(
       expr : LogicalExpr,
       params : Array(ParamValue),
@@ -711,6 +734,7 @@ module QueryFlow
       end
     end
 
+    # Clones only the plan nodes affected by rebound `params`, sharing unchanged subtrees.
     private def rebind_plan(
       node : LogicalPlan,
       cached : CachedParamPlan,
@@ -809,6 +833,7 @@ module QueryFlow
       end
     end
 
+    # Rewrites mapped `LiteralExpr` nodes inside `expr` with values from `params`.
     private def rebind_expr(
       expr : LogicalExpr,
       lit_map : Hash(UInt64, Int32),
@@ -856,6 +881,7 @@ module QueryFlow
       end
     end
 
+    # Coerces a `ParamValue` into a `ScalarValue` matching `dt`, returning `nil` on overflow or type mismatch.
     private def coerce_param_scalar(p : ParamValue, dt : Arrow::DataType) : ScalarValue?
       case p.kind
       when .string?

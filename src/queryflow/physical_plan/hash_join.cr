@@ -478,16 +478,31 @@ module QueryFlow
       # direct array load (`head[key - min_key]`), chaining duplicate build rows
       # through `next_row` in ascending build-row order.
       private class DenseIntJoinIndex
-        MIN_SPAN_LIMIT =      65_536_u64
-        MAX_SPAN_LIMIT = 268_435_456_u64
-        SPAN_PER_ROW   =           8_u64
+        # Minimum dense array span always permitted regardless of build row count.
+        MIN_SPAN_LIMIT = 65_536_u64
 
+        # Maximum dense array span permitted to bound memory allocation.
+        MAX_SPAN_LIMIT = 268_435_456_u64
+
+        # Maximum number of dense table slots allowed per build row.
+        SPAN_PER_ROW = 8_u64
+
+        # Smallest build-side key encoded as a `UInt64` offset origin.
         getter min_key : UInt64
+
+        # Inclusive difference (`max_key - min_key`) covered by `#head`.
         getter span : UInt64
+
+        # Direct-indexed table mapping `(key - min_key)` to the first matching build row, or `-1`.
         getter head : Array(Int32)
+
+        # Next build row sharing the same key as each build row, or `-1` at chain end.
         getter next_row : Array(Int32)
+
+        # Returns `true` if every non-null build-side key in this index is distinct.
         getter? unique_keys : Bool
 
+        # Creates a `DenseIntJoinIndex` from prebuilt lookup tables.
         def initialize(
           @min_key : UInt64,
           @span : UInt64,
@@ -497,26 +512,33 @@ module QueryFlow
         )
         end
 
+        # Reinterprets a signed `Int64` join key as a `UInt64` for unsigned offset arithmetic.
         @[AlwaysInline]
         def self.to_u64_key(v : Int64) : UInt64
           v.to_u64!
         end
 
+        # Sign-extends an `Int32` join key and reinterprets it as a `UInt64`.
         @[AlwaysInline]
         def self.to_u64_key(v : Int32) : UInt64
           v.to_i64.to_u64!
         end
 
+        # Returns a `UInt64` join key unchanged.
         @[AlwaysInline]
         def self.to_u64_key(v : UInt64) : UInt64
           v
         end
 
+        # Zero-extends a `UInt32` join key to `UInt64`.
         @[AlwaysInline]
         def self.to_u64_key(v : UInt32) : UInt64
           v.to_u64
         end
 
+        # Attempts to build a dense direct-indexed table for integer column `col`,
+        # yielding the byte reservation before allocating, or returns `nil` if
+        # `col` is not a supported integer type or its span is too wide.
         def self.try_build(col : Arrow::ColumnArray, row_count : Int32, & : Int64 -> _) : DenseIntJoinIndex?
           return nil if row_count <= 0
           case col
@@ -528,6 +550,8 @@ module QueryFlow
           end
         end
 
+        # Computes key min/max for typed integer column `col` and populates the
+        # direct-indexed `#head` and `#next_row` arrays when the span fits.
         private def self.try_build_typed(col : Arrow::PrimitiveArray(T), row_count : Int32, & : Int64 -> _) : DenseIntJoinIndex? forall T
           ptr = col.values_ptr
           has_nulls = col.null_count > 0
@@ -587,17 +611,34 @@ module QueryFlow
       # at <= 25% load for up to `L1_ROWS` rows, <= 50% load beyond that)
       # and chains duplicate build rows in ascending build-row order via `next_row`.
       private class FlatIntJoinIndex
-        L1_ROWS  =                      256
-        MAX_ROWS =              268_435_456
+        # Build row threshold below which the table targets <= 25% load to stay L1-resident.
+        L1_ROWS = 256
+
+        # Maximum build row count supported by this flat integer hash table.
+        MAX_ROWS = 268_435_456
+
+        # 64-bit Fibonacci hashing multiplier (`floor(2^64 / phi)`).
         FIB_MULT = 11400714819323198485_u64
 
+        # Open-addressed table of stored `UInt64` keys.
         getter keys : Array(UInt64)
+
+        # First matching build row index for each slot, or `-1` if the slot is empty.
         getter heads : Array(Int32)
+
+        # Next build row sharing the same key as each build row, or `-1` at chain end.
         getter next_row : Array(Int32)
+
+        # Bitmask (`capacity - 1`) for power-of-2 linear probing wrap-around.
         getter mask : Int32
+
+        # Right-shift amount (`64 - log2(capacity)`) extracting the top hash bits.
         getter shift : Int32
+
+        # Returns `true` if every non-null build-side key in this index is distinct.
         getter? unique_keys : Bool
 
+        # Creates a `FlatIntJoinIndex` from prebuilt open-addressed lookup arrays.
         def initialize(
           @keys : Array(UInt64),
           @heads : Array(Int32),
@@ -608,6 +649,8 @@ module QueryFlow
         )
         end
 
+        # Probes the open-addressed table for `k` and returns the first matching
+        # build row index, or `-1` if absent.
         @[AlwaysInline]
         def find_head(k : UInt64) : Int32
           keys_ptr = @keys.to_unsafe
@@ -622,6 +665,9 @@ module QueryFlow
           end
         end
 
+        # Attempts to build a flat open-addressed integer hash table for `col`,
+        # yielding the byte reservation before allocating, or returns `nil` if
+        # `col` is unsupported or exceeds `MAX_ROWS`.
         def self.try_build(col : Arrow::ColumnArray, row_count : Int32, & : Int64 -> _) : FlatIntJoinIndex?
           return nil if row_count <= 0 || row_count > MAX_ROWS
           case col
@@ -633,6 +679,7 @@ module QueryFlow
           end
         end
 
+        # Populates the open-addressed flat hash table for typed integer column `col`.
         private def self.try_build_typed(col : Arrow::PrimitiveArray(T), row_count : Int32, & : Int64 -> _) : FlatIntJoinIndex? forall T
           ptr = col.values_ptr
           has_nulls = col.null_count > 0
@@ -695,11 +742,14 @@ module QueryFlow
         # Marks probe rows that cannot match. Packed keys are never negative.
         NO_MATCH = -1_i64
 
+        # Minimum value and inclusive span of one integer key column.
         private record Column, min : UInt64, span : UInt64
 
+        # Creates a packer configured with per-column value ranges `columns`.
         def initialize(@columns : Array(Column))
         end
 
+        # Returns `true` if `kind` is an integer-backed Arrow type eligible for key packing.
         def self.supported?(kind : Arrow::TypeKind) : Bool
           kind.int64? || kind.uint64? || kind.int32? || kind.uint32? || kind.timestamp? || kind.duration? || kind.date32?
         end
@@ -730,6 +780,8 @@ module QueryFlow
           Arrow::Int64Array.new(pack(cols, row_count, pool), row_count, nil)
         end
 
+        # Encodes `cols` across `row_count` rows into a mixed-radix `Int64` buffer,
+        # writing `NO_MATCH` for rows with a NULL or out-of-range component.
         private def pack(cols : Array(Arrow::ColumnArray), row_count : Int32, pool : Arrow::MemoryPool) : Arrow::AlignedBuffer
           buffer = Arrow::AlignedBuffer.allocate(row_count.to_i64 * sizeof(Int64), pool: pool, zero: true)
           begin
@@ -755,6 +807,7 @@ module QueryFlow
           end
         end
 
+        # Computes the min/span `Column` range of `col`, or returns `nil` if unsupported or all-null.
         private def self.value_range(col : Arrow::ColumnArray, row_count : Int32) : Column?
           case col
           when Arrow::Int64Array  then value_range_typed(col, row_count)
@@ -764,6 +817,7 @@ module QueryFlow
           end
         end
 
+        # Scans typed integer column `col` to compute its non-null minimum and span.
         private def self.value_range_typed(col : Arrow::PrimitiveArray(T), row_count : Int32) : Column? forall T
           values = col.values_ptr
           has_nulls = col.null_count > 0
@@ -780,6 +834,7 @@ module QueryFlow
           Column.new(low, DenseIntJoinIndex.to_u64_key(max) &- low)
         end
 
+        # Folds one column's normalized digits into the running mixed-radix `keys` array.
         private def append_digit(col : Arrow::PrimitiveArray(T), row_count : Int32, column : Column, keys : Pointer(Int64)) : Nil forall T
           values = col.values_ptr
           has_nulls = col.null_count > 0
@@ -801,6 +856,7 @@ module QueryFlow
       # rows. It reads the keys where they are instead of keeping a copy of them,
       # and chains the build rows of equal keys in ascending order.
       private class BytesJoinIndex
+        # Returns `true` if every non-null build-side key inserted into this index is distinct.
         getter? unique_keys = true
 
         @keys : Arrow::Utf8ViewArray | Arrow::EncodedRows
@@ -851,6 +907,7 @@ module QueryFlow
           @next_rows.as_ptr(Int32)[row]
         end
 
+        # Releases the hash slot buffer, duplicate-chain buffer, and owned encoded keys.
         def release : Nil
           @slots.release
           @next_rows.release
@@ -858,6 +915,7 @@ module QueryFlow
           keys.release if keys.is_a?(Arrow::EncodedRows)
         end
 
+        # Inserts build `row` at the head of its key chain in the open-addressed slot table.
         private def insert(row : Int32) : Nil
           bytes = key(row)
           hash = Arrow::RowEncoder.hash_bytes(bytes.to_unsafe, bytes.size)
@@ -877,6 +935,7 @@ module QueryFlow
           slots[position] = (hash & 0xFFFF_FFFF_0000_0000_u64) | (row.to_u64! &+ 1)
         end
 
+        # Returns the raw byte slice representing the join key of build `row`.
         @[AlwaysInline]
         private def key(row : Int32) : Bytes
           case keys = @keys
@@ -890,15 +949,24 @@ module QueryFlow
       # representation the keys allow. Exactly one of `dense`, `flat`, and
       # `bytes` is set.
       private class JoinIndex
+        # Direct-indexed integer join table when keys are dense single/packed integers.
         getter dense : DenseIntJoinIndex? = nil
+
+        # Open-addressed flat integer join table when keys are sparse single/packed integers.
         getter flat : FlatIntJoinIndex? = nil
+
+        # Byte-oriented hash join table for string or general multi-column keys.
         getter bytes : BytesJoinIndex? = nil
+
+        # Returns `true` if every non-null build-side key in this index is distinct.
         getter? unique_keys = true
         # Whether `bytes` holds the bytes of a single string key rather than encoded rows.
         getter? raw_key = false
 
         @packed : PackedJoinKeys? = nil
 
+        # Builds the cheapest `JoinIndex` representation for `keys` in `batch`,
+        # recording allocated index memory against `reservation`.
         def self.build(
           batch : Arrow::RecordBatch,
           keys : Array(Int32),
@@ -911,6 +979,8 @@ module QueryFlow
           index
         end
 
+        # Selects and constructs the dense, flat, packed-integer, or byte-based
+        # index from `cols` across `row_count` build rows.
         protected def build(
           cols : Array(Arrow::ColumnArray),
           row_count : Int32,
@@ -949,6 +1019,7 @@ module QueryFlow
           end
         end
 
+        # Releases any off-GC index buffers held by this `JoinIndex`.
         def release : Nil
           @bytes.try(&.release)
           @bytes = nil
@@ -956,6 +1027,7 @@ module QueryFlow
           @flat = nil
         end
 
+        # Attempts to build a dense or flat integer index for `col`, returning `true` on success.
         private def build_integer(col : Arrow::ColumnArray, row_count : Int32, reservation : Arrow::MemoryReservation) : Bool
           if dense = DenseIntJoinIndex.try_build(col, row_count) { |bytes| reservation.grow(bytes) }
             @dense = dense
@@ -970,6 +1042,7 @@ module QueryFlow
           end
         end
 
+        # Builds a `BytesJoinIndex` over either raw `Utf8ViewArray` bytes or `RowEncoder` rows.
         private def build_bytes(
           cols : Array(Arrow::ColumnArray),
           row_count : Int32,
@@ -997,9 +1070,16 @@ module QueryFlow
       # batch to all probe partitions, and deterministically releases all build
       # resources when the final probe partition finishes or closes.
       private class SharedBuildCoordinator
+        # Materialized build-side `RecordBatch` shared across all probe partitions, or `nil` when empty or spilled.
         getter build_batch : Arrow::RecordBatch? = nil
+
+        # Read-only `JoinIndex` built over `#build_batch`, or `nil` when empty or spilled.
         getter index : JoinIndex? = nil
+
+        # Returns `true` if the build side exceeded its memory budget and spilled into Grace partitions.
         getter? spilled_mode = false
+
+        # Per-partition spill files written when `#spilled_mode?` is `true`.
         getter build_part_spills : Array(Array(SpillFile))
         # Whether each build row matched any probe row. Shared by all probe
         # partitions, which only ever set entries, so it needs no lock.
@@ -1033,6 +1113,8 @@ module QueryFlow
         @released = Atomic(Bool).new(false)
         @build_started = Atomic(Bool).new(false)
 
+        # Creates a `SharedBuildCoordinator` that builds `build_plan` once for
+        # `total_probe_partitions` probe partitions and publishes any `runtime_filters`.
         def initialize(
           @build_plan,
           @build_keys,
@@ -1061,12 +1143,14 @@ module QueryFlow
           @probe_kinds = probe_keys.map { |idx| probe_schema[idx].data_type.kind }
         end
 
+        # Records that a probe partition has begun setting up its stream.
         def register_attempt! : Nil
           @state_mutex.synchronize do
             @in_flight_starts += 1
           end
         end
 
+        # Marks a previously registered probe partition as successfully started.
         def register_started! : Nil
           @state_mutex.synchronize do
             @in_flight_starts -= 1
@@ -1074,6 +1158,8 @@ module QueryFlow
           end
         end
 
+        # Marks startup as failed after an exception during probe stream creation,
+        # releasing shared build resources once all other in-flight and started streams finish.
         def abort_startup! : Nil
           should_release = @state_mutex.synchronize do
             @in_flight_starts -= 1
@@ -1095,6 +1181,8 @@ module QueryFlow
           end
         end
 
+        # Ensures the build side has been materialized and indexed exactly once,
+        # re-raising any cached build error to all calling probe partitions.
         def ensure_built! : Nil
           @build_mutex.synchronize do
             if err = @build_error
@@ -1128,6 +1216,9 @@ module QueryFlow
           @runtime_filters.each { |(_, slot)| slot.resolve(nil) }
         end
 
+        # Records completion of one probe partition, yielding `build_batch` and
+        # `build_matched` to the final partition when `emit_build_rows` is `true`
+        # before releasing all shared build resources.
         def finish_partition(emit_build_rows : Bool, &block : Arrow::RecordBatch, Array(Bool) -> Nil) : Nil
           is_normal_last = false
           should_release = false
@@ -1152,6 +1243,7 @@ module QueryFlow
           end
         end
 
+        # Safety-net GC finalizer that releases native build resources without acquiring mutexes.
         def finalize : Nil
           # Never acquire any mutex (including HashJoinExec#@build_mutex via @on_cleanup)
           # inside a GC finalizer to avoid deadlocking the GC thread.
@@ -1159,6 +1251,8 @@ module QueryFlow
           release_build_resources!
         end
 
+        # Executes `#build_plan` partition 0, spilling to disk if the memory budget
+        # is exceeded or otherwise concatenating and indexing the build batch.
         private def build_once! : Nil
           bstream = @build_plan.execute(0, @context)
           chunks = [] of Arrow::RecordBatch
@@ -1216,6 +1310,8 @@ module QueryFlow
           end
         end
 
+        # Stores `dense` as `#build_batch`, publishes runtime filters, allocates
+        # `#build_matched` if needed, and builds `#index`.
         private def build_index_from_batch!(dense : Arrow::RecordBatch) : Nil
           @build_batch = dense
           publish_runtime_filters(dense)
@@ -1223,6 +1319,7 @@ module QueryFlow
           @index = JoinIndex.build(dense, @build_keys, @probe_kinds, @reservation, @pool)
         end
 
+        # Releases the build batch, join index, memory reservation, and any build spill files.
         private def release_build_resources! : Nil
           @build_batch.try(&.release)
           @build_batch = nil
@@ -1238,6 +1335,8 @@ module QueryFlow
           end
         end
 
+        # Idempotently resolves any unresolved runtime filters, releases all build
+        # resources under `@build_mutex`, and invokes `@on_cleanup`.
         private def release_all! : Nil
           return if @released.swap(true)
           skip_runtime_filters
@@ -1251,9 +1350,13 @@ module QueryFlow
         end
       end
 
+      # Build-probe hash join stream supporting in-memory shared or private builds,
+      # Grace hash-join disk spilling, residual join filters, and dictionary preservation.
       private class HashJoinStream < RecordBatchStream
+        # Effective output `Arrow::Schema` emitted by this join stream.
         getter schema : Arrow::Schema
 
+        # Number of hash partitions used when spilling to disk in Grace hash-join mode.
         SPILL_PARTITIONS = 8
 
         @left_stream : RecordBatchStream?
@@ -1297,6 +1400,8 @@ module QueryFlow
         @build_matched : Array(Bool)? = nil
         @ready = Deque(StreamMessage).new
 
+        # Creates a `HashJoinStream` joining `left_stream` and `right_stream`
+        # (or probing against `shared_build`) according to `join_type`.
         def initialize(
           @left_stream,
           @right_stream,
@@ -1360,6 +1465,8 @@ module QueryFlow
           @has_projected_build_cols = @out_is_build.any?
         end
 
+        # Hash-partitions `raw_batch` on `key_indices` into `SPILL_PARTITIONS`
+        # buckets and spills each non-empty bucket to `disk`, appending to `dest_spills`.
         def self.partition_batch_to_disk(
           raw_batch : Arrow::RecordBatch,
           key_indices : Array(Int32),
@@ -1428,30 +1535,38 @@ module QueryFlow
           end
         end
 
+        # Returns the streaming probe-side `RecordBatchStream`.
         private def probe_stream : RecordBatchStream
           (@build_left ? @right_stream : @left_stream).not_nil!
         end
 
+        # Returns the build-side `RecordBatchStream`.
         private def build_stream : RecordBatchStream
           (@build_left ? @left_stream : @right_stream).not_nil!
         end
 
+        # Returns the `Arrow::Schema` of the build side.
         private def build_schema : Arrow::Schema
           @build_left ? @left_schema : @right_schema
         end
 
+        # Returns the `Arrow::Schema` of the probe side.
         private def probe_schema : Arrow::Schema
           @build_left ? @right_schema : @left_schema
         end
 
+        # Returns the join key column indices on the build side.
         private def build_keys : Array(Int32)
           @build_left ? @left_keys : @right_keys
         end
 
+        # Returns the join key column indices on the probe side.
         private def probe_keys : Array(Int32)
           @build_left ? @right_keys : @left_keys
         end
 
+        # Builds the join index on the first call, then streams joined batches,
+        # forwarded control messages, and any trailing tracked build rows.
         def next_message : StreamMessage
           return @ready.shift unless @ready.empty?
           return EndOfStream.new if @closed.get
@@ -1493,6 +1608,8 @@ module QueryFlow
           end
         end
 
+        # Closes both input streams, releases buffered and build-side resources,
+        # and detaches from any `SharedBuildCoordinator`.
         def close : Nil
           return if @closed.swap(true)
           release_build_state
@@ -1506,6 +1623,8 @@ module QueryFlow
           @right_stream.try(&.close)
         end
 
+        # Notifies `@shared_build` that this partition has finished, optionally
+        # emitting tracked build rows if this is the final probe partition.
         private def release_shared_partition!(emit_build_rows : Bool) : Nil
           if coord = @shared_build
             return if @shared_released.swap(true)
@@ -1520,6 +1639,8 @@ module QueryFlow
           end
         end
 
+        # Materializes and indexes the build side once (or attaches to `@shared_build`),
+        # switching to Grace hash-join spill mode if the memory budget is exceeded.
         private def ensure_built! : Nil
           return if @built
           @built = true
@@ -1610,6 +1731,8 @@ module QueryFlow
           end
         end
 
+        # Stores `dense` as `#@build_batch`, allocates `#@build_matched` when
+        # needed, and constructs `#@index`.
         private def build_index_from_batch!(dense : Arrow::RecordBatch) : Nil
           @build_batch = dense
           @build_matched = Array(Bool).new(dense.row_count, false) if @track_build_rows
@@ -1617,6 +1740,7 @@ module QueryFlow
           @index = JoinIndex.build(dense, build_keys, probe_kinds, @reservation, @pool)
         end
 
+        # Delegates batch hash-partitioning and spilling to `HashJoinStream.partition_batch_to_disk`.
         private def partition_batch_to_disk(
           raw_batch : Arrow::RecordBatch,
           key_indices : Array(Int32),
@@ -1626,6 +1750,8 @@ module QueryFlow
           HashJoinStream.partition_batch_to_disk(raw_batch, key_indices, dest_spills, @disk.not_nil!, @pool, expected_schema)
         end
 
+        # Joins spilled Grace hash-join partitions one at a time, enqueueing joined
+        # batches into `@ready` and returning the next available `StreamMessage`.
         private def next_grace_message : StreamMessage
           disk = @disk.not_nil!
           bschema = build_schema
@@ -1698,6 +1824,7 @@ module QueryFlow
           @ready.shift
         end
 
+        # Deletes any temporary Grace hash-join spill files owned by this stream.
         private def cleanup_grace_spills : Nil
           if disk = @disk
             if @shared_build.nil?
@@ -1713,6 +1840,8 @@ module QueryFlow
           end
         end
 
+        # Probes the join index with `raw_probe`, dispatching to the fastest
+        # specialized index path and returning the joined `RecordBatch` or `nil`.
         private def probe_batch(raw_probe : Arrow::RecordBatch) : Arrow::RecordBatch?
           probe = raw_probe.filtered? ? Arrow::Kernels.compact(raw_probe, @pool) : raw_probe.retain
           begin
@@ -1909,6 +2038,8 @@ module QueryFlow
           end
         end
 
+        # Fast path for unfiltered `INNER JOIN` with unique dense integer build keys,
+        # writing matching indices directly into off-GC selection buffers.
         private def probe_inner_unique_dense(
           probe : Arrow::RecordBatch,
           col : Arrow::ColumnArray,
@@ -1971,6 +2102,8 @@ module QueryFlow
           end
         end
 
+        # Fast path for unfiltered `INNER JOIN` with unique flat-hashed integer build keys,
+        # writing matching indices directly into off-GC selection buffers.
         private def probe_inner_unique_flat(
           probe : Arrow::RecordBatch,
           col : Arrow::ColumnArray,
@@ -2033,6 +2166,7 @@ module QueryFlow
           end
         end
 
+        # Typed inner loop probing `flat_idx` for unique integer matches, returning match count.
         private def probe_inner_unique_flat_typed(
           col : Arrow::PrimitiveArray(T),
           row_count : Int32,
@@ -2091,6 +2225,7 @@ module QueryFlow
           out_n
         end
 
+        # General probe dispatcher against `flat_idx` supporting duplicates and all join types.
         private def probe_flat_general(
           col : Arrow::ColumnArray,
           row_count : Int32,
@@ -2113,6 +2248,7 @@ module QueryFlow
           end
         end
 
+        # Typed general probe loop against `flat_idx`, returning `true` if probe rows map 1:1 in order.
         private def probe_flat_general_typed(
           col : Arrow::PrimitiveArray(T),
           row_count : Int32,
@@ -2191,6 +2327,8 @@ module QueryFlow
           ident
         end
 
+        # Materializes an `INNER JOIN` output batch directly from off-GC selection vectors,
+        # retaining probe columns zero-copy when `probe_sel` is `nil`.
         private def materialize_inner_from_sel(
           probe : Arrow::RecordBatch,
           build : Arrow::RecordBatch,
@@ -2242,6 +2380,7 @@ module QueryFlow
           Arrow::Kernels.take(bc, build_sel, @pool)
         end
 
+        # Wraps `bc` and `keys_buf` in a zero-copy `Arrow::DictionaryArray` of length `out_n`.
         private def build_zero_copy_dict(
           bc : Arrow::ColumnArray,
           keys_buf : Arrow::AlignedBuffer,
@@ -2284,6 +2423,7 @@ module QueryFlow
           end
         end
 
+        # Typed inner loop probing `dense_idx` for unique integer matches, returning match count.
         private def probe_inner_unique_dense_typed(
           col : Arrow::PrimitiveArray(T),
           row_count : Int32,
@@ -2333,6 +2473,7 @@ module QueryFlow
           out_n
         end
 
+        # General probe dispatcher against `dense_idx` supporting duplicates and all join types.
         private def probe_dense_general(
           col : Arrow::ColumnArray,
           row_count : Int32,
@@ -2355,6 +2496,7 @@ module QueryFlow
           end
         end
 
+        # Typed general probe loop against `dense_idx`, returning `true` if probe rows map 1:1 in order.
         private def probe_dense_general_typed(
           col : Arrow::PrimitiveArray(T),
           row_count : Int32,
@@ -2437,6 +2579,8 @@ module QueryFlow
           ident
         end
 
+        # Fast path for unfiltered `INNER JOIN` on a single unique `Utf8ViewArray`
+        # key, caching consecutive identical string views to skip redundant lookups.
         private def probe_inner_unique_utf8(
           probe : Arrow::RecordBatch,
           col : Arrow::Utf8ViewArray,
@@ -2599,6 +2743,9 @@ module QueryFlow
           end
         end
 
+        # Gathers probe and build columns according to `probe_indices` and
+        # `build_indices`, retaining probe columns zero-copy when `probe_is_identity`
+        # is `true` and emitting zero-copy dictionaries for eligible small build columns.
         private def materialize_join_output(
           probe : Arrow::RecordBatch,
           build : Arrow::RecordBatch?,
@@ -2671,10 +2818,13 @@ module QueryFlow
           end
         end
 
+        # Builds an all-null column array of type `dt` with `length` rows.
         private def null_array_for(dt : Arrow::DataType, length : Int32) : Arrow::ColumnArray
           ScalarValue.null(dt).to_array(length, @pool)
         end
 
+        # Releases the local build batch, join index, and memory reservation when
+        # not owned by a live in-memory `SharedBuildCoordinator`.
         @[AlwaysInline]
         private def release_build_state : Nil
           if @shared_build.nil? || @spilled_mode

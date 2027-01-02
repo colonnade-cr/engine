@@ -101,15 +101,20 @@ module QueryFlow
         @input.describe(io, indent + 1)
       end
 
+      # Stream implementation that expands each incoming `RecordBatch` by
+      # repeating non-list columns and gathering elements from the list column.
       private class UnnestStream < RecordBatchStream
+        # Output Arrow schema with the exploded element column.
         getter schema : Arrow::Schema
         @input : RecordBatchStream
         @list_col_idx : Int32
         @pool : Arrow::MemoryPool
 
+        # Creates a new `UnnestStream` reading from `input` and exploding `@list_col_idx`.
         def initialize(@input, @list_col_idx, @schema, @pool)
         end
 
+        # Returns the next exploded `RecordBatch` or forwards non-batch stream messages.
         def next_message : StreamMessage
           loop do
             msg = @input.next_message
@@ -171,6 +176,7 @@ module QueryFlow
           end
         end
 
+        # Closes the underlying input stream.
         def close : Nil
           @input.close
         end

@@ -2,7 +2,9 @@ require "arrow-parquet"
 require "../physical_plan/execution_plan"
 
 module QueryFlow
+  # Reopens `IOFormat` for Parquet work-stealing row-group scheduling internals.
   module IOFormat
+    # Reopens `Parquet` to define `RowGroupQueue`.
     module Parquet
       # Hands out the row groups of a scan to its partitions. Each has a share of
       # its own, and once that is done takes row groups from other partitions that
@@ -20,6 +22,7 @@ module QueryFlow
         @claimed : Array(Atomic(Bool))
         @claims = 0
 
+        # Creates a work-stealing queue dividing `row_groups` across `partitions` for `context`.
         def initialize(@row_groups : Array(Arrow::Parquet::RowGroupMeta), partitions : Int32, @context : TaskContext)
           total = @row_groups.size
           @next = Array.new(partitions) { |p| Atomic(Int32).new((total.to_i64 * p // partitions).to_i32) }
@@ -44,6 +47,7 @@ module QueryFlow
           Reader.new(self, partition)
         end
 
+        # Returns the next row group for `partition`, stealing from the busiest claimed partition once its own share is exhausted.
         protected def next?(partition : Int32) : Arrow::Parquet::RowGroupMeta?
           if row_group = take?(partition)
             return row_group
@@ -62,6 +66,7 @@ module QueryFlow
           end
         end
 
+        # Atomically claims and returns the next row group from `share`, or `nil` if empty.
         private def take?(share : Int32) : Arrow::Parquet::RowGroupMeta?
           return nil if (@next.to_unsafe + share).value.get >= @ends[share]
           index = (@next.to_unsafe + share).value.add(1)
@@ -70,6 +75,7 @@ module QueryFlow
 
         # The row groups one partition reads.
         struct Reader
+          # Creates a `Reader` pulling work for `partition` from `queue`.
           def initialize(@queue : RowGroupQueue, @partition : Int32)
           end
 

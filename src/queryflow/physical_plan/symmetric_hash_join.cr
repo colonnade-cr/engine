@@ -205,35 +205,57 @@ module QueryFlow
         @right.describe(io, indent + 1)
       end
 
+      # Tagged stream message multiplexed from either the left or right input fiber.
       private struct SideEvent
+        # Returns `true` when `#message` originated from the left input stream.
         getter is_left : Bool
+
+        # Underlying `StreamMessage` received from the tagged input stream.
         getter message : StreamMessage
 
+        # Creates a `SideEvent` tagging `message` with its originating side (`is_left`).
         def initialize(@is_left : Bool, @message : StreamMessage)
         end
       end
 
+      # Retained input batch paired with its maximum event-time timestamp for eviction.
       private struct StoredBatch
+        # Retained `Arrow::RecordBatch` held in join state.
         getter batch : Arrow::RecordBatch
+
+        # Maximum event-time timestamp across rows in `#batch` (or `Int64::MAX` when unbounded).
         getter max_ts : Int64
 
+        # Creates a `StoredBatch` wrapping `batch` and its maximum timestamp `max_ts`.
         def initialize(@batch : Arrow::RecordBatch, @max_ts : Int64)
         end
       end
 
+      # Per-side off-GC hash index and retained batch store for one side of the symmetric hash join.
       private class SideState
+        # Map of monotonic batch IDs to retained `StoredBatch` entries.
         getter batches = {} of Int64 => StoredBatch
+
+        # Off-GC hash table mapping encoded join key bytes to group IDs.
         getter table : QueryFlow::FlatGroupTable
+
+        # Per-group list of `{batch_id, row_idx}` locations matching each hash group.
         getter rows_by_group = [] of Array({Int64, Int32}) # {batch_id, row_idx}
+
+        # Optional column index of the event-time column used for watermark eviction.
         getter time_index : Int32?
+
+        # Running count of batches evicted due to watermark advancement.
         getter evicted_batches : Int64 = 0_i64
 
         @next_batch_id = 0_i64
 
+        # Creates an empty `SideState` backed by `pool` with optional event-time column `time_index`.
         def initialize(@time_index : Int32?, pool : Arrow::MemoryPool)
           @table = QueryFlow::FlatGroupTable.new(64, pool: pool)
         end
 
+        # Retains `batch`, indexes all non-null join keys from `encoded`, and returns its assigned batch ID.
         def insert_batch(
           batch : Arrow::RecordBatch,
           encoded : Arrow::EncodedRows,
@@ -291,6 +313,7 @@ module QueryFlow
           expired.size
         end
 
+        # Releases all retained batches, the off-GC hash table, and group row lists.
         def release : Nil
           @batches.each_value(&.batch.release)
           @batches.clear
@@ -299,6 +322,8 @@ module QueryFlow
         end
       end
 
+      # Spawns concurrent reader fibers for `left_stream` and `right_stream` feeding
+      # a multiplexed join fiber with Chandy-Lamport checkpoint barrier alignment.
       private def spawn_symmetric_join(
         left_stream : RecordBatchStream,
         right_stream : RecordBatchStream,
@@ -545,6 +570,7 @@ module QueryFlow
         end
       end
 
+      # Serializes watermarks and all retained left/right batches into a binary checkpoint payload.
       private def encode_checkpoint_payload(
         left_state : SideState,
         right_state : SideState,
@@ -574,6 +600,8 @@ module QueryFlow
         io.to_slice
       end
 
+      # Deserializes a binary checkpoint payload into `left_state` and `right_state`,
+      # returning the restored `{left_wm, right_wm, emitted_wm}` watermark tuple.
       private def decode_checkpoint_payload(
         payload : Bytes,
         left_state : SideState,
@@ -629,6 +657,7 @@ module QueryFlow
         {left_wm, right_wm, emitted_wm}
       end
 
+      # Evicts expired batches from both sides based on `left_wm`, `right_wm`, and `iv`.
       private def evict_expired(
         left_state : SideState,
         right_state : SideState,

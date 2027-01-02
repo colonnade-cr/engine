@@ -116,6 +116,7 @@ module QueryFlow
         AvroScanExec.new(@store, @path, @files, @schema, projection, fetch)
       end
 
+      # Resolves `path` in `store` to a single file or a sorted list of `.avro` files under a directory prefix.
       private def resolve_files(store : ::ObjectStore, path : ::String) : ::Array(::String)
         if store.exists?(path)
           [path]
@@ -130,6 +131,7 @@ module QueryFlow
         end
       end
 
+      # Reads and returns the native Avro schema from the OCF header of `file_path`.
       private def read_header_schema(store : ::ObjectStore, file_path : ::String) : Arrow::Avro::Schema
         store.open_read(file_path) do |io|
           Arrow::Avro::OcfReader.new(io).schema
@@ -292,6 +294,7 @@ module QueryFlow
     end
   end
 
+  # Reopens `Session` to expose Apache Avro registration and export helpers.
   class Session
     # Registers an Apache Avro OCF file or directory prefix at `uri` as a
     # queryable SQL table named `name`.

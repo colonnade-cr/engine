@@ -627,6 +627,7 @@ module QueryFlow
         end
       end
 
+      # Returns `true` if `expr` is eligible for Vortex zone-map pruning or late materialization.
       private def prunable_expr?(expr : LogicalExpr) : Bool
         return true if IOFormat::PredicateTranslator.prunable_filter?(expr)
         case expr
@@ -840,6 +841,7 @@ module QueryFlow
         end
       end
 
+      # Returns the effective row ranges to scan (either explicit `@scan_ranges` or surviving chunk ranges).
       private def effective_scan_ranges : Array({Int64, Int64})
         if sr = @scan_ranges
           sr
@@ -849,6 +851,7 @@ module QueryFlow
         end
       end
 
+      # Subdivides coarse row ranges into balanced sub-ranges targeting `target_partitions` parallel workers.
       private def split_ranges_for_parallelism(ranges : Array({Int64, Int64}), target_partitions : Int32) : Array({Int64, Int64})
         total = ranges.sum { |(s, e)| e - s }
         min_split = 8_192_i64
@@ -866,6 +869,7 @@ module QueryFlow
         out
       end
 
+      # Assigns a row-count-balanced contiguous subset of `all_ranges` to `partition` out of `nparts`.
       private def row_balanced_shard(
         all_ranges : Array({Int64, Int64}),
         partition : Int32,
@@ -959,6 +963,7 @@ module QueryFlow
       # Direct zero-fiber pull stream over a single `.vortex` file with optional
       # two-phase late materialization.
       private class VortexBatchStream < RecordBatchStream
+        # Output Arrow schema emitted by this stream.
         getter schema : Arrow::Schema
 
         @store : IOStore::ObjectStore
@@ -1000,6 +1005,7 @@ module QueryFlow
         @match_rows_cap = 0
         @chunk_match_rows_scratch = [] of UInt32
 
+        # Creates a pull-based Vortex scan stream over `ranges` and `col_indices`, initializing late materialization if eligible.
         def initialize(
           @store,
           @path,
@@ -1022,6 +1028,7 @@ module QueryFlow
           setup_late_materialization
         end
 
+        # Compiles pushed-down filter conjuncts for two-phase late materialization and fused UTF-8 fast paths.
         private def setup_late_materialization : Nil
           return if @filters.empty? || @col_indices.empty?
           root = @metadata.unwrap_transparent(@metadata.layout)
@@ -1110,6 +1117,7 @@ module QueryFlow
           end
         end
 
+        # Pulls the next `Arrow::RecordBatch`, `Watermark::MAX`, `EndOfStream`, or `StreamError` from the Vortex file.
         def next_message : StreamMessage
           return EndOfStream.new if @closed
           if @context.cancelled?
@@ -1202,6 +1210,7 @@ module QueryFlow
           end
         end
 
+        # Evaluates late-materialized predicates on filter columns first and decodes remaining projected columns only for matching rows.
         private def next_late_materialized_batch(
           io : IO,
           dict_cache : Hash(UInt64, Arrow::ColumnArray),
@@ -1503,12 +1512,14 @@ module QueryFlow
           nil
         end
 
+        # Idempotently closes the stream and releases cached dictionaries and I/O handles.
         def close : Nil
           return if @closed
           @closed = true
           release_resources
         end
 
+        # Releases resources and emits `Watermark::MAX` once before transitioning to `EndOfStream`.
         private def finish_stream : StreamMessage
           release_resources
           unless @watermark_sent
@@ -1519,6 +1530,7 @@ module QueryFlow
           EndOfStream.new
         end
 
+        # Releases cached dictionary arrays, owned I/O handles, and shared scan context leases.
         private def release_resources : Nil
           if dc = @dict_cache
             dc.each_value(&.release)
@@ -1553,6 +1565,7 @@ module QueryFlow
     end
   end
 
+  # Reopens `Session` to expose Vortex registration and export helpers.
   class Session
     # Registers a `.vortex` file (`vortex.dev`) as a queryable SQL table with
     # projection pushdown, zone-map predicate pruning, and limit pushdown.

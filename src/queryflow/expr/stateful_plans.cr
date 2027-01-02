@@ -50,8 +50,17 @@ module QueryFlow
     end
   end
 
+  # Stateful logical plan operators (`Aggregate`, `Join`).
   module Plan
     # Bounded, event-time windowed, or incremental changelog grouped aggregation.
+    #
+    # ```
+    # agg = QueryFlow::Plan::Aggregate.new(
+    #   scan,
+    #   [QueryFlow.col("region").as(QueryFlow::LogicalExpr)],
+    #   [QueryFlow.col("amount").sum.alias("total")],
+    # )
+    # ```
     class Aggregate < LogicalPlan
       # Child plan supplying rows to aggregate.
       getter input : LogicalPlan
@@ -67,6 +76,8 @@ module QueryFlow
 
       # Streaming emission policy (`Final`, `OnWatermark`, or `Changes`).
       getter emit_mode : EmitMode
+
+      # Output `Arrow::Schema` containing optional window bounds, grouping keys, and aggregate columns.
       getter schema : Arrow::Schema
 
       # Creates an `Aggregate` plan node over `input` with `group_exprs` and `aggr_exprs`.
@@ -121,18 +132,22 @@ module QueryFlow
         Aggregate.new(new_input, @group_exprs, @aggr_exprs, @window, @emit_mode, @schema)
       end
 
+      # Reports the boundedness inherited from `#input`.
       def boundedness : Boundedness
         @input.boundedness
       end
 
+      # Returns `[#input]`.
       def children : Array(LogicalPlan)
         [@input] of LogicalPlan
       end
 
+      # Returns a new `Aggregate` node wrapping `children[0]` with the same keys, aggregates, window, and emit mode.
       def with_new_children(children : Array(LogicalPlan)) : LogicalPlan
         Aggregate.new(children[0], @group_exprs, @aggr_exprs, @window, @emit_mode)
       end
 
+      # Writes a formatted description of this aggregate and its input subtree to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         parts = ["Aggregate:"]
         if w = @window
@@ -147,6 +162,15 @@ module QueryFlow
     end
 
     # Equi-join or non-equi join (bounded, stream-dimension lookup, or stream-stream interval join).
+    #
+    # ```
+    # join = QueryFlow::Plan::Join.new(
+    #   orders_scan,
+    #   customers_scan,
+    #   [{"customer_id", "id"}],
+    #   QueryFlow::JoinType::Inner,
+    # )
+    # ```
     class Join < LogicalPlan
       # Left-hand input relation.
       getter left : LogicalPlan
@@ -168,6 +192,8 @@ module QueryFlow
 
       # Optional non-equi residual join predicate evaluated against combined rows.
       getter filter : LogicalExpr?
+
+      # Output `Arrow::Schema` combining left columns and (for non-semi/anti joins) disambiguated right columns.
       getter schema : Arrow::Schema
 
       # Maps each right output column index to its disambiguated output name.
@@ -277,6 +303,7 @@ module QueryFlow
         Join.new(new_left, new_right, @on, @join_type, @interval, @right_suffix, @schema, @right_output_names, @filter)
       end
 
+      # Returns `Boundedness::Unbounded` if either input is unbounded, otherwise `Boundedness::Bounded`.
       def boundedness : Boundedness
         if @left.boundedness.unbounded? || @right.boundedness.unbounded?
           Boundedness::Unbounded
@@ -285,14 +312,17 @@ module QueryFlow
         end
       end
 
+      # Returns `[#left, #right]`.
       def children : Array(LogicalPlan)
         [@left, @right] of LogicalPlan
       end
 
+      # Returns a new `Join` node combining `children[0]` and `children[1]` with the same join configuration.
       def with_new_children(children : Array(LogicalPlan)) : LogicalPlan
         Join.new(children[0], children[1], @on, @join_type, @interval, @right_suffix, @filter)
       end
 
+      # Writes a formatted description of this join and both input subtrees to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         keys = @on.map { |l, r| "#{l} = #{r}" }.join(" AND ")
         parts = ["Join: type=#{@join_type} on=[#{keys}]"]

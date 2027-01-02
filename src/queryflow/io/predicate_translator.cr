@@ -3,6 +3,7 @@ require "../expr/logical_expr"
 require "../physical_plan/execution_plan"
 
 module QueryFlow
+  # Reopens `IOFormat` to add storage predicate translation and Arrow stream adaptation.
   module IOFormat
     # Canonical translator from `QueryFlow::LogicalExpr` filter expressions to
     # unified `Arrow::Predicate` trees shared across Parquet, ORC, Vortex,
@@ -69,6 +70,7 @@ module QueryFlow
         end
       end
 
+      # Recursively translates `expr` into an `Arrow::Predicate` typed against `schema`, or `nil` if unsupported.
       private def expr_to_predicate(
         expr : LogicalExpr,
         schema : Arrow::Schema,
@@ -155,6 +157,7 @@ module QueryFlow
         end
       end
 
+      # Pushes logical `NOT` through `inner` via De Morgan's laws and comparison negation.
       private def not_expr_to_predicate(
         inner : LogicalExpr,
         schema : Arrow::Schema,
@@ -189,6 +192,7 @@ module QueryFlow
         end
       end
 
+      # Maps a QueryFlow comparison `BinaryOp` to the corresponding `Arrow::PredicateOp`.
       private def to_predicate_op(op : BinaryOp) : Arrow::PredicateOp?
         case op
         when .eq?  then Arrow::PredicateOp::Eq
@@ -201,6 +205,7 @@ module QueryFlow
         end
       end
 
+      # Returns the logical negation of a comparison `BinaryOp` (e.g., `Lt` -> `Gte`).
       private def negate_comparison_op(op : BinaryOp) : BinaryOp?
         case op
         when .eq?  then BinaryOp::Neq
@@ -213,6 +218,7 @@ module QueryFlow
         end
       end
 
+      # Coerces a `ScalarValue` literal into an `Arrow::PredicateValue` matching column type `dt`, or `nil` on lossy/unsupported cast.
       private def scalar_to_predicate_value(
         lit : ScalarValue,
         dt : Arrow::DataType,

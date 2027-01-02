@@ -4,8 +4,11 @@ require "../common/stream_message"
 module QueryFlow
   # Query workload isolation priority classes.
   enum WorkloadClass
+    # High-priority, latency-sensitive interactive queries.
     Interactive
+    # Medium-priority background maintenance or dashboard refresh queries.
     Background
+    # Low-priority bulk analytical or ETL batch queries.
     Batch
 
     # Parses a workload class name case-insensitively (`"interactive"`, `"background"`, `"batch"`).
@@ -219,37 +222,57 @@ module QueryFlow
     # Scheduling priority order from highest to lowest workload class.
     PRIORITY_ORDER = {WorkloadClass::Interactive, WorkloadClass::Background, WorkloadClass::Batch}
 
+    # Polling interval used to check `CancellationToken` while waiting for a permit.
     private CANCEL_POLL_INTERVAL = 5.milliseconds
 
+    # Internal queue entry representing a fiber waiting for a concurrency slot.
     private class Waiter
+      # Workload class requested by this waiter.
       getter workload_class : WorkloadClass
+      # Tenant identifier used for per-tenant round-robin fairness.
       getter tenant_id : String
+      # Capacity-1 wakeup channel signaled when a slot is granted.
       getter channel : Channel(Bool)
+      # Whether a slot has been handed off to this waiter.
       property granted : Bool = false
+      # Whether this waiter timed out or was cancelled before receiving a slot.
       property aborted : Bool = false
 
+      # Creates a new `Waiter` for `workload_class` and `tenant_id`.
       def initialize(@workload_class : WorkloadClass, @tenant_id : String)
         @channel = Channel(Bool).new(1)
       end
     end
 
+    # Mutable per-class concurrency counters and per-tenant fair waiter queues.
     private class ClassState
+      # Workload class tracked by this state object.
       getter workload_class : WorkloadClass
+      # Effective concurrency and queueing limits for this class.
       getter config : WorkloadClassConfig
+      # Currently active permits in this class.
       property active : Int32 = 0
+      # Currently queued waiters in this class.
       property queued : Int32 = 0
+      # Cumulative completed permits in this class.
       property completed : Int64 = 0_i64
+      # Cumulative rejected requests in this class.
       property rejected : Int64 = 0_i64
+      # Cumulative timed-out requests in this class.
       property timed_out : Int64 = 0_i64
+      # Cumulative cancelled requests in this class.
       property cancelled : Int64 = 0_i64
+      # Cumulative queue wait time in milliseconds across granted requests.
       property total_wait_ms : Float64 = 0.0
 
       @tenant_queues = Hash(String, Deque(Waiter)).new
       @tenant_order = Deque(String).new
 
+      # Initializes empty counters and queues for `workload_class` with `config`.
       def initialize(@workload_class : WorkloadClass, @config : WorkloadClassConfig)
       end
 
+      # Enqueues `waiter` into its tenant's FIFO queue (caller must hold `@mutex`).
       def enqueue_locked(waiter : Waiter) : Nil
         queue = @tenant_queues[waiter.tenant_id]?
         if queue.nil?
@@ -308,6 +331,7 @@ module QueryFlow
         removed
       end
 
+      # Captures an immutable `WorkloadClassStats` snapshot (caller must hold `@mutex`).
       def snapshot_locked : WorkloadClassStats
         WorkloadClassStats.new(
           workload_class: @workload_class,
@@ -659,6 +683,7 @@ module QueryFlow
       @total_active < (@total_max_concurrency - reserved_by_others)
     end
 
+    # Sums unused reserved slots still guaranteed to classes other than `workload_class` (caller must hold `@mutex`).
     private def reserved_needed_by_other_classes_locked(workload_class : WorkloadClass) : Int32
       needed = 0
       PRIORITY_ORDER.each do |other|
@@ -688,6 +713,7 @@ module QueryFlow
       nil
     end
 
+    # Computes a suggested `Retry-After` backoff in seconds scaled by queue pressure (caller must hold `@mutex`).
     private def retry_after_for_locked(state : ClassState) : Int32
       base = case state.workload_class
              when .interactive? then 1

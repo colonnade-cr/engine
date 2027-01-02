@@ -71,6 +71,7 @@ module QueryFlow
   # batches.size # => 0
   # ```
   class ChannelBatchStream < RecordBatchStream
+    # Returns the `Arrow::Schema` of batches emitted by this stream.
     getter schema : Arrow::Schema
 
     @channel : Channel(StreamMessage)
@@ -128,6 +129,8 @@ module QueryFlow
     )
     end
 
+    # Pulls the next `StreamMessage` from the channel, waking worker fibers and
+    # raising any upstream `StreamError` or cancellation error.
     def next_message : StreamMessage
       return EndOfStream.new if @closed.get
 

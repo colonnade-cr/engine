@@ -53,6 +53,7 @@ module QueryFlow
       end
     end
 
+    # Yields every column name referenced in the input expressions, `FILTER`, and `ORDER BY` clauses.
     def each_referenced_column(&block : String ->) : Nil
       if e = @expr
         e.each_referenced_column(&block)
@@ -66,6 +67,7 @@ module QueryFlow
       @order_by.each { |oe, _, _| oe.each_referenced_column(&block) }
     end
 
+    # Returns all child `LogicalExpr` nodes (primary input, secondary input, filter, and sort keys).
     def children : Array(LogicalExpr)
       out = [] of LogicalExpr
       out << @expr.not_nil! if @expr
@@ -75,6 +77,7 @@ module QueryFlow
       out
     end
 
+    # Returns a new `AggregateExpr` with its child expressions replaced by `children` in `#children` order.
     def with_new_children(children : Array(LogicalExpr)) : LogicalExpr
       idx = 0
       new_expr = if @expr
@@ -99,12 +102,14 @@ module QueryFlow
       AggregateExpr.new(@func, new_expr, @quantile, @delimiter, new_second, new_filter, new_order, @udaf)
     end
 
+    # Resolves the aggregate's output `Arrow::DataType` given the input `schema`.
     def data_type(schema : Arrow::Schema) : Arrow::DataType
       arg_dt = @expr.try(&.data_type(schema))
       second_dt = @second_expr.try(&.data_type(schema))
       AccumulatorFactory.output_type(@func, arg_dt, @udaf, second_dt)
     end
 
+    # Returns `true` if this aggregate may produce `NULL` (non-count aggregates or nullable UDAFs).
     def nullable?(schema : Arrow::Schema) : Bool
       if u = @udaf
         nulls = [] of Bool
@@ -115,10 +120,12 @@ module QueryFlow
       !(@func.count_all? || @func.count? || @func.count_distinct? || @func.approx_count_distinct?)
     end
 
+    # Returns the default SQL-formatted column name for this aggregate expression.
     def output_name : String
       to_s
     end
 
+    # Returns `true` if `other` is an `AggregateExpr` with identical function, operands, modifiers, and UDAF.
     def ==(other : LogicalExpr) : Bool
       other.is_a?(AggregateExpr) && @func == other.func && @expr == other.expr &&
         @second_expr == other.second_expr && @quantile == other.quantile &&
@@ -126,6 +133,7 @@ module QueryFlow
         @order_by == other.order_by && @udaf.try(&.name) == other.udaf.try(&.name)
     end
 
+    # Formats this aggregate expression in SQL syntax (including `DISTINCT`, `ORDER BY`, and `FILTER`) to `io`.
     def to_s(io : IO) : Nil
       io << (@udaf.try(&.name) || @func.sql_name) << '('
       if @func.count_distinct? || @func.sum_distinct? || @func.avg_distinct?
@@ -190,6 +198,7 @@ module QueryFlow
     end
   end
 
+  # Aggregate expression helpers added to `QueryFlow::DSL`.
   module DSL
     # Creates a `COUNT(*)` aggregate expression.
     def count_all : AggregateExpr
@@ -233,6 +242,7 @@ module QueryFlow
       raise ArgumentError.new("TumbleWindow size must be positive, got #{@size_ns}") if @size_ns <= 0
     end
 
+    # Returns a human-readable description such as `"TUMBLE(ts, 60000000000ns)"`.
     def describe : String
       "TUMBLE(#{@time_column}, #{@size_ns}ns)"
     end
@@ -260,6 +270,7 @@ module QueryFlow
       raise ArgumentError.new("HopWindow slide (#{@slide_ns}) cannot exceed size (#{@size_ns})") if @slide_ns > @size_ns
     end
 
+    # Returns a human-readable description such as `"HOP(ts, size=60000000000ns, slide=10000000000ns)"`.
     def describe : String
       "HOP(#{@time_column}, size=#{@size_ns}ns, slide=#{@slide_ns}ns)"
     end

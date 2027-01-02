@@ -7,6 +7,12 @@ require "../physical_plan/sort"
 module QueryFlow
   # SQL-to-relational planning layer translating `SqlParser` AST nodes into
   # `QueryFlow::LogicalPlan` trees.
+  #
+  # ```
+  # session = QueryFlow::Session.new
+  # stmt = SqlParser::Parser.parse("SELECT 1 + 2 AS total")
+  # plan = QueryFlow::SQL::SqlToRel.new(session).plan_statement(stmt)
+  # ```
   module SQL
     # Translates a parsed `SqlParser::Statement` into a `QueryFlow::LogicalPlan`
     # using the active `Session`'s catalogs, schemas, and UDF registry.
@@ -18,69 +24,133 @@ module QueryFlow
     # plan.schema[0].name # => "total"
     # ```
     class SqlToRel
+      # Source span alias from `SqlParser`.
       private alias Span = SqlParser::Span
+      # Parse error exception alias from `SqlParser`.
       private alias ParseError = SqlParser::ParseError
+      # Base SQL expression AST node alias from `SqlParser`.
       private alias SqlExpr = SqlParser::SqlExpr
+      # Identifier AST node alias from `SqlParser`.
       private alias SqlIdent = SqlParser::SqlIdent
+      # Literal value AST node alias from `SqlParser`.
       private alias SqlLiteral = SqlParser::SqlLiteral
+      # Interval literal AST node alias from `SqlParser`.
       private alias SqlInterval = SqlParser::SqlInterval
+      # Extended binary operator enum alias from `SqlParser`.
       private alias SqlExtendedOp = SqlParser::SqlExtendedOp
+      # Extended binary expression AST node alias from `SqlParser`.
       private alias SqlExtendedBinary = SqlParser::SqlExtendedBinary
+      # `IS [NOT] TRUE/FALSE/UNKNOWN` expression AST node alias from `SqlParser`.
       private alias SqlIsBool = SqlParser::SqlIsBool
+      # Array literal expression AST node alias from `SqlParser`.
       private alias SqlArrayLiteral = SqlParser::SqlArrayLiteral
+      # Array/list subscript expression AST node alias from `SqlParser`.
       private alias SqlSubscript = SqlParser::SqlSubscript
+      # Grouping sets kind (`GROUPING SETS`, `ROLLUP`, `CUBE`) alias from `SqlParser`.
       private alias SqlGroupingSetsKind = SqlParser::SqlGroupingSetsKind
+      # Grouping sets AST node alias from `SqlParser`.
       private alias SqlGroupingSets = SqlParser::SqlGroupingSets
+      # Unary operator enum alias from `SqlParser`.
       private alias SqlUnaryOp = SqlParser::SqlUnaryOp
+      # Unary expression AST node alias from `SqlParser`.
       private alias SqlUnary = SqlParser::SqlUnary
+      # Binary expression AST node alias from `SqlParser`.
       private alias SqlBinary = SqlParser::SqlBinary
+      # `IS [NOT] NULL` expression AST node alias from `SqlParser`.
       private alias SqlIsNull = SqlParser::SqlIsNull
+      # `[NOT] BETWEEN` expression AST node alias from `SqlParser`.
       private alias SqlBetween = SqlParser::SqlBetween
+      # `[NOT] LIKE/ILIKE` expression AST node alias from `SqlParser`.
       private alias SqlLike = SqlParser::SqlLike
+      # `[NOT] IN (list)` expression AST node alias from `SqlParser`.
       private alias SqlInList = SqlParser::SqlInList
+      # `[NOT] IN (subquery)` expression AST node alias from `SqlParser`.
       private alias SqlInSubquery = SqlParser::SqlInSubquery
+      # `[NOT] EXISTS (subquery)` expression AST node alias from `SqlParser`.
       private alias SqlExists = SqlParser::SqlExists
+      # Scalar subquery expression AST node alias from `SqlParser`.
       private alias SqlSubquery = SqlParser::SqlSubquery
+      # `CAST` expression AST node alias from `SqlParser`.
       private alias SqlCast = SqlParser::SqlCast
+      # `CASE WHEN ... END` expression AST node alias from `SqlParser`.
       private alias SqlCase = SqlParser::SqlCase
+      # Window frame units (`ROWS`, `RANGE`, `GROUPS`) alias from `SqlParser`.
       private alias WindowFrameUnits = SqlParser::WindowFrameUnits
+      # Window frame bound kind alias from `SqlParser`.
       private alias WindowFrameBoundKind = SqlParser::WindowFrameBoundKind
+      # Window frame bound AST node alias from `SqlParser`.
       private alias WindowFrameBound = SqlParser::WindowFrameBound
+      # Window frame specification AST node alias from `SqlParser`.
       private alias SqlWindowFrame = SqlParser::SqlWindowFrame
+      # `OVER (...)` window specification AST node alias from `SqlParser`.
       private alias SqlWindowSpec = SqlParser::SqlWindowSpec
+      # Function call AST node alias from `SqlParser`.
       private alias SqlFunction = SqlParser::SqlFunction
+      # `SELECT` projection item base AST node alias from `SqlParser`.
       private alias SelectItem = SqlParser::SelectItem
+      # Wildcard (`*` or `alias.*`) `SELECT` item AST node alias from `SqlParser`.
       private alias WildcardItem = SqlParser::WildcardItem
+      # Expression `SELECT` item AST node alias from `SqlParser`.
       private alias ExprItem = SqlParser::ExprItem
+      # `FROM` table factor base AST node alias from `SqlParser`.
       private alias TableFactor = SqlParser::TableFactor
+      # Named table or CTE reference AST node alias from `SqlParser`.
       private alias NamedTable = SqlParser::NamedTable
+      # Streaming window TVF kind (`TUMBLE`, `HOP`) alias from `SqlParser`.
       private alias WindowTvfKind = SqlParser::WindowTvfKind
+      # Streaming window TVF AST node alias from `SqlParser`.
       private alias WindowTvf = SqlParser::WindowTvf
+      # Derived subquery table factor AST node alias from `SqlParser`.
       private alias SubqueryTable = SqlParser::SubqueryTable
+      # Inline `VALUES` table factor AST node alias from `SqlParser`.
       private alias ValuesTable = SqlParser::ValuesTable
+      # Table-valued function (`UDTF`) factor AST node alias from `SqlParser`.
       private alias TableFunctionFactor = SqlParser::TableFunctionFactor
+      # `UNNEST(...)` table factor AST node alias from `SqlParser`.
       private alias UnnestTable = SqlParser::UnnestTable
+      # `JOIN` clause AST node alias from `SqlParser`.
       private alias JoinClause = SqlParser::JoinClause
+      # `ORDER BY` item AST node alias from `SqlParser`.
       private alias OrderByItem = SqlParser::OrderByItem
+      # Common table expression (`WITH`) AST node alias from `SqlParser`.
       private alias Cte = SqlParser::Cte
+      # Set operation kind (`UNION`, `INTERSECT`, `EXCEPT`) alias from `SqlParser`.
       private alias SetOpKind = SqlParser::SetOpKind
+      # Set operation branch AST node alias from `SqlParser`.
       private alias SetOpBranch = SqlParser::SetOpBranch
+      # `SELECT` block AST node alias from `SqlParser`.
       private alias Select = SqlParser::Select
+      # Full query AST node alias from `SqlParser`.
       private alias Query = SqlParser::Query
+      # Top-level SQL statement base AST node alias from `SqlParser`.
       private alias Statement = SqlParser::Statement
+      # Query statement wrapper AST node alias from `SqlParser`.
       private alias QueryStatement = SqlParser::QueryStatement
+      # `EXPLAIN` statement AST node alias from `SqlParser`.
       private alias ExplainStatement = SqlParser::ExplainStatement
+      # Column definition AST node alias from `SqlParser`.
       private alias ColumnDef = SqlParser::ColumnDef
+      # `CREATE [EXTERNAL] TABLE` statement AST node alias from `SqlParser`.
       private alias CreateTableStatement = SqlParser::CreateTableStatement
+      # `CREATE [OR REPLACE] VIEW` statement AST node alias from `SqlParser`.
       private alias CreateViewStatement = SqlParser::CreateViewStatement
+      # `DROP TABLE` statement AST node alias from `SqlParser`.
       private alias DropTableStatement = SqlParser::DropTableStatement
+      # `DROP VIEW` statement AST node alias from `SqlParser`.
       private alias DropViewStatement = SqlParser::DropViewStatement
+      # `INSERT` statement AST node alias from `SqlParser`.
       private alias InsertStatement = SqlParser::InsertStatement
+      # `DELETE` statement AST node alias from `SqlParser`.
       private alias DeleteStatement = SqlParser::DeleteStatement
+      # `COPY` statement AST node alias from `SqlParser`.
       private alias CopyStatement = SqlParser::CopyStatement
+      # `SHOW` statement kind enum alias from `SqlParser`.
       private alias ShowKind = SqlParser::ShowKind
+      # `SHOW` statement AST node alias from `SqlParser`.
       private alias ShowStatement = SqlParser::ShowStatement
+      # `DESCRIBE` statement AST node alias from `SqlParser`.
       private alias DescribeStatement = SqlParser::DescribeStatement
+      # `SET` statement AST node alias from `SqlParser`.
       private alias SetStatement = SqlParser::SetStatement
 
       # Tracks table aliases -> available column names & remapping after joins.
@@ -92,6 +162,8 @@ module QueryFlow
         # precedence over columns of the same name in the plan schema.
         getter columns = {} of String => String
 
+        # Registers `alias_name` in this scope, mapping each field in `schema`
+        # to its resolved column name (optionally overridden by `name_map`).
         def register(alias_name : String, schema : Arrow::Schema, name_map : Hash(String, String)? = nil) : Nil
           map = {} of String => String
           schema.fields.each do |f|
@@ -100,6 +172,8 @@ module QueryFlow
           @aliases[alias_name] = map
         end
 
+        # Merges `left_scope` and `right_scope` into this scope, remapping right-side
+        # column names to the disambiguated output names produced by `join_plan`.
         def merge_join(left_scope : RelationScope, right_scope : RelationScope, join_plan : Plan::Join) : Nil
           left_scope.aliases.each { |k, v| @aliases[k] = v.dup }
           right_fields = join_plan.right.schema.fields
@@ -119,6 +193,8 @@ module QueryFlow
           end
         end
 
+        # Merges `left_scope` and `right_scope` into this scope, remapping right-side
+        # column names to the disambiguated output names produced by `cross_plan`.
         def merge_cross_join(left_scope : RelationScope, right_scope : RelationScope, cross_plan : Plan::CrossJoin) : Nil
           left_scope.aliases.each { |k, v| @aliases[k] = v.dup }
           right_fields = cross_plan.right.schema.fields
@@ -135,11 +211,15 @@ module QueryFlow
           end
         end
 
+        # Resolves a table-qualified column reference `qualifier.col_name` to its
+        # output column name in the current plan schema, raising `SchemaError` if unknown.
         def resolve_qualified(qualifier : String, col_name : String) : String
           table_map = @aliases[qualifier]? || raise SchemaError.new("Unknown table alias #{qualifier.inspect}")
           table_map[col_name]? || raise SchemaError.new("Column #{col_name.inspect} not found in #{qualifier.inspect}")
         end
 
+        # Returns the resolved plan column names belonging to table alias `qualifier`,
+        # used when expanding qualified wildcards (`alias.*`).
         def columns_for_alias(qualifier : String) : Array(String)
           table_map = @aliases[qualifier]? || raise SchemaError.new("Unknown table alias #{qualifier.inspect}")
           table_map.values
@@ -213,14 +293,18 @@ module QueryFlow
         end
       end
 
+      # Normalizes an identifier according to the session's `enable_ident_normalization`
+      # setting, downcasing unquoted names while preserving quoted ones.
       private def norm_name(name : String, quoted : Bool = false) : String
         (@session.config.enable_ident_normalization? && !quoted) ? name.downcase : name
       end
 
+      # Converts a `SqlParser::TableReference` into a `QueryFlow::TableReference`.
       private def map_table_ref(ref : SqlParser::TableReference) : TableReference
         TableReference.new(ref.table, ref.schema, ref.catalog)
       end
 
+      # Maps a `SqlParser::BinaryOp` to the corresponding logical `BinaryOp`.
       private def map_binary_op(op : SqlParser::BinaryOp) : BinaryOp
         case op
         when .add? then BinaryOp::Add
@@ -240,6 +324,7 @@ module QueryFlow
         end
       end
 
+      # Maps a `SqlParser::JoinType` to the corresponding logical `JoinType`.
       private def map_join_type(jt : SqlParser::JoinType) : JoinType
         case jt
         when .inner?     then JoinType::Inner
@@ -253,6 +338,7 @@ module QueryFlow
         end
       end
 
+      # Maps an optional streaming `SqlParser::EmitMode` to a logical `EmitMode`.
       private def map_emit_mode(em : SqlParser::EmitMode?) : EmitMode?
         return nil unless em
         case em
@@ -264,6 +350,7 @@ module QueryFlow
         end
       end
 
+      # Maps a `SqlParser::TimeUnit` to an `Arrow::TimeUnit`.
       private def map_time_unit(unit : SqlParser::TimeUnit) : Arrow::TimeUnit
         case unit
         when .second?      then Arrow::TimeUnit::Second
@@ -274,6 +361,7 @@ module QueryFlow
         end
       end
 
+      # Maps a parsed `SqlParser::DataType` to its corresponding `Arrow::DataType`.
       private def map_data_type(dt : SqlParser::DataType) : Arrow::DataType
         case dt.kind
         when .boolean?   then Arrow::DataType.boolean
@@ -299,10 +387,13 @@ module QueryFlow
         end
       end
 
+      # Converts a parsed `SqlInterval` into an `Arrow::IntervalMonthDayNano`.
       private def map_interval(iv : SqlInterval) : Arrow::IntervalMonthDayNano
         Arrow::IntervalMonthDayNano.new(iv.months, iv.days, iv.nanoseconds)
       end
 
+      # Returns a normalized `TableReference`, lowercasing catalog/schema/table
+      # names when identifier normalization is enabled.
       private def norm_ref(ref : SqlParser::TableReference) : TableReference
         return map_table_ref(ref) unless @session.config.enable_ident_normalization?
         TableReference.new(
@@ -312,6 +403,8 @@ module QueryFlow
         )
       end
 
+      # Resolves `ref` against the session catalog, retrying with a normalized
+      # reference when identifier normalization is enabled.
       private def resolve_table_with_norm(ref : SqlParser::TableReference) : TableProvider
         qref = map_table_ref(ref)
         if @session.config.enable_ident_normalization?
@@ -324,6 +417,8 @@ module QueryFlow
         @session.resolve_table(qref)
       end
 
+      # Finds the actual field name in `schema` matching `name`, falling back to
+      # case-insensitive matching for unquoted identifiers when normalization is enabled.
       private def lookup_schema_column(schema : Arrow::Schema, name : String, quoted : Bool = false) : String?
         return name if schema.index_of?(name)
         if @session.config.enable_ident_normalization? && !quoted
@@ -335,6 +430,8 @@ module QueryFlow
         nil
       end
 
+      # Plans and executes a `CREATE [EXTERNAL] TABLE` (including CTAS) statement,
+      # registering the resulting table provider in the active session.
       private def plan_create_table(stmt : CreateTableStatement) : LogicalPlan
         ref = stmt.name_quoted? ? map_table_ref(stmt.name) : norm_ref(stmt.name)
         if @session.table_exists?(ref)
@@ -371,6 +468,8 @@ module QueryFlow
         Plan::EmptyRelation.new(Arrow::Schema.new([] of Arrow::Field))
       end
 
+      # Plans and registers a `CREATE [OR REPLACE] VIEW` statement as a `ViewTable`
+      # in the active session.
       private def plan_create_view(stmt : CreateViewStatement) : LogicalPlan
         ref = stmt.name_quoted? ? map_table_ref(stmt.name) : norm_ref(stmt.name)
         if @session.table_exists?(ref) && !stmt.or_replace?
@@ -382,6 +481,8 @@ module QueryFlow
         Plan::EmptyRelation.new(Arrow::Schema.new([] of Arrow::Field))
       end
 
+      # Plans and executes a `DROP TABLE [IF EXISTS]` statement, deregistering the
+      # table and releasing its memory.
       private def plan_drop_table(stmt : DropTableStatement) : LogicalPlan
         ref = stmt.name_quoted? ? map_table_ref(stmt.name) : norm_ref(stmt.name)
         unless @session.table_exists?(ref)
@@ -392,6 +493,8 @@ module QueryFlow
         Plan::EmptyRelation.new(Arrow::Schema.new([] of Arrow::Field))
       end
 
+      # Plans and executes a `DROP VIEW [IF EXISTS]` statement, deregistering the
+      # view from the active session.
       private def plan_drop_view(stmt : DropViewStatement) : LogicalPlan
         ref = stmt.name_quoted? ? map_table_ref(stmt.name) : norm_ref(stmt.name)
         unless @session.table_exists?(ref)
@@ -402,6 +505,9 @@ module QueryFlow
         Plan::EmptyRelation.new(Arrow::Schema.new([] of Arrow::Field))
       end
 
+      # Plans and executes an `INSERT INTO` statement from `VALUES` or a `SELECT`
+      # query, aligning columns and casting types to the target table schema, and
+      # returns a single-row plan containing the inserted row `count`.
       private def plan_insert(stmt : InsertStatement) : LogicalPlan
         provider = resolve_table_with_norm(stmt.table)
         target_schema = provider.schema
@@ -460,6 +566,9 @@ module QueryFlow
         Plan::Values.new([[LiteralExpr.new(ScalarValue.from(inserted)).as(LogicalExpr)]], count_schema)
       end
 
+      # Plans and executes a `COPY ... TO` statement exporting a query or table to
+      # CSV, Arrow IPC, NDJSON, or a custom registered format, returning the written
+      # row `count`.
       private def plan_copy(stmt : CopyStatement) : LogicalPlan
         source_plan : LogicalPlan = if q = stmt.source_query
           plan_query(q)
@@ -497,6 +606,8 @@ module QueryFlow
         Plan::Values.new([[LiteralExpr.new(ScalarValue.from(written)).as(LogicalExpr)]], count_schema)
       end
 
+      # Infers a storage format name (`PARQUET`, `VORTEX`, `IPC`, `NDJSON`, or
+      # `CSV` by default) from the file extension of `uri`.
       private def infer_format_from_uri(uri : String) : String
         low = uri.downcase
         return "PARQUET" if low.ends_with?(".parquet") || low.ends_with?(".pq")
@@ -506,6 +617,8 @@ module QueryFlow
         "CSV"
       end
 
+      # Plans a `SHOW` statement (`TABLES`, `COLUMNS`, `FUNCTIONS`, `ALL`, or a
+      # single configuration setting) as an inline `Plan::Values` relation.
       private def plan_show(stmt : ShowStatement) : LogicalPlan
         case stmt.kind
         when .tables?
@@ -587,6 +700,8 @@ module QueryFlow
         end
       end
 
+      # Formats the configurable fields of `cfg` into a name-to-value string map
+      # for `SHOW ALL` and `SHOW <setting>`.
       private def config_entries(cfg : SessionConfig) : Hash(String, String)
         {
           "target_partitions"            => cfg.target_partitions.to_s,
@@ -602,10 +717,13 @@ module QueryFlow
         }
       end
 
+      # Plans a `DESCRIBE` statement for the target table or view.
       private def plan_describe(stmt : DescribeStatement) : LogicalPlan
         plan_describe_schema(resolve_table_with_norm(stmt.target).schema)
       end
 
+      # Builds a `Plan::Values` relation describing the `column_name`, `data_type`,
+      # and `is_nullable` attributes of each field in `sch`.
       private def plan_describe_schema(sch : Arrow::Schema) : LogicalPlan
         out_schema = Arrow::Schema.new([
           Arrow::Field.new("column_name", Arrow::DataType.utf8_view, nullable: false),
@@ -622,6 +740,8 @@ module QueryFlow
         Plan::Values.new(rows, out_schema)
       end
 
+      # Parses a boolean configuration value string (`true`/`false`, `1`/`0`,
+      # `yes`/`no`, `on`/`off`), raising `ArgumentError` on unrecognized input.
       private def parse_bool_setting(v : String) : Bool
         case v.downcase
         when "true", "1", "yes", "on"  then true
@@ -630,6 +750,7 @@ module QueryFlow
         end
       end
 
+      # Plans and applies a `SET` statement to update the active `SessionConfig`.
       private def plan_set(stmt : SetStatement) : LogicalPlan
         cfg = @session.config
         key = stmt.name.downcase.lchop("queryflow.")
@@ -677,6 +798,8 @@ module QueryFlow
         Plan::EmptyRelation.new(Arrow::Schema.new([] of Arrow::Field))
       end
 
+      # Wraps `plan` in a `Plan::Projection` that renames its output columns to
+      # `aliases` when non-empty, raising `SchemaError` if the widths differ.
       private def apply_column_aliases(plan : LogicalPlan, aliases : Array(String)) : LogicalPlan
         return plan if aliases.empty?
         unless aliases.size == plan.schema.size
@@ -688,6 +811,7 @@ module QueryFlow
         Plan::Projection.new(plan, exprs)
       end
 
+      # Plans a `VALUES` clause into a `Plan::Values` node with optional `column_aliases`.
       private def plan_values(rows : Array(Array(SqlExpr)), column_aliases : Array(String) = [] of String) : Plan::Values
         empty_schema = Arrow::Schema.new([] of Arrow::Field)
         empty_scope = RelationScope.new
@@ -758,6 +882,8 @@ module QueryFlow
         end
       end
 
+      # Returns `true` when `cte` is a single `UNION [ALL]` whose right branch
+      # references the CTE's own name.
       private def is_recursive_cte?(cte : Cte) : Bool
         q = cte.query
         return false unless q.set_ops.size == 1 && q.set_ops[0].kind.union?
@@ -767,6 +893,8 @@ module QueryFlow
         counts.values.sum > 0
       end
 
+      # Plans a recursive CTE into a `Plan::RecursiveCte` with an anchor branch,
+      # a working table scan for self-references, and a recursive step branch.
       private def plan_recursive_cte(cte : Cte, cte_name : String) : LogicalPlan
         q = cte.query
         anchor_query = Query.new(q.select, left_query: q.left_query, values: q.values)
@@ -800,6 +928,9 @@ module QueryFlow
         end
       end
 
+      # Counts how many times each CTE defined in `query` is referenced across
+      # later CTEs, the main query body, and any set operation branches so
+      # multi-referenced CTEs can be wrapped in `Plan::SharedCte`.
       private def count_cte_references(query : Query) : Hash(String, Int32)
         counts = Hash(String, Int32).new(0)
         cte_names = query.ctes.map(&.name).to_set
@@ -819,6 +950,7 @@ module QueryFlow
         counts
       end
 
+      # Recursively counts references to unshadowed CTE `names` inside `q`.
       private def count_refs_in_query(q : Query, names : Set(String), counts : Hash(String, Int32)) : Nil
         shadowed = names - q.ctes.map(&.name).to_set
         q.ctes.each { |c| count_refs_in_query(c.query, shadowed, counts) }
@@ -830,6 +962,8 @@ module QueryFlow
         q.set_ops.each { |br| count_refs_in_query(br.right, shadowed, counts) }
       end
 
+      # Counts references to CTE `names` across all clauses (`FROM`, `JOIN`,
+      # `WHERE`, `SELECT`, `HAVING`) of `sel`.
       private def count_refs_in_select(sel : Select, names : Set(String), counts : Hash(String, Int32)) : Nil
         if f = sel.from
           count_refs_in_factor(f, names, counts)
@@ -851,6 +985,7 @@ module QueryFlow
         end
       end
 
+      # Counts references to CTE `names` within a `FROM` or `JOIN` table `factor`.
       private def count_refs_in_factor(factor : TableFactor, names : Set(String), counts : Hash(String, Int32)) : Nil
         case factor
         when NamedTable
@@ -864,6 +999,8 @@ module QueryFlow
         end
       end
 
+      # Recursively counts references to CTE `names` inside subqueries nested
+      # within `expr`.
       private def count_refs_in_expr(expr : SqlExpr, names : Set(String), counts : Hash(String, Int32)) : Nil
         case expr
         when SqlSubquery
@@ -914,6 +1051,8 @@ module QueryFlow
         end
       end
 
+      # Plans a chain of `UNION`, `INTERSECT`, and `EXCEPT` branches respecting
+      # standard SQL precedence (`INTERSECT` binds tighter than `UNION`/`EXCEPT`).
       private def plan_set_op_query(query : Query) : LogicalPlan
         # Respect SQL precedence: INTERSECT binds tighter than UNION / EXCEPT
         terms = [] of LogicalPlan
@@ -976,6 +1115,9 @@ module QueryFlow
         {plan, scope, window_spec}
       end
 
+      # Plans a `SELECT` query end-to-end (`FROM`/`JOIN`, `WHERE` with subquery
+      # decorrelation, scalar subqueries, `UNNEST`, aggregation or windowing,
+      # `DISTINCT`, `ORDER BY`, and `LIMIT`/`OFFSET`).
       private def plan_select_with_modifiers(query : Query) : LogicalPlan
         sel = query.select
         plan, scope, window_spec = plan_from(sel)
@@ -1115,6 +1257,8 @@ module QueryFlow
         end
       end
 
+      # Applies `ORDER BY` (supporting 1-based positional ordinals and, for
+      # non-aggregate projections, pre-projection columns) followed by `LIMIT`/`OFFSET`.
       private def apply_order_and_limit(
         plan : LogicalPlan,
         query : Query,
@@ -1182,6 +1326,9 @@ module QueryFlow
         plan
       end
 
+      # Plans a `CROSS JOIN UNNEST(...)` table factor by projecting non-column
+      # arguments into a temporary column, wrapping in `Plan::Unnest`, and
+      # updating the active `RelationScope`.
       private def plan_cross_unnest(
         left : LogicalPlan,
         scope : RelationScope,
@@ -1212,6 +1359,8 @@ module QueryFlow
         {unnested, new_scope}
       end
 
+      # Applies a `WHERE` predicate to `plan`, evaluating plain conjuncts first
+      # and then lowering `IN`, `EXISTS`, and scalar subqueries into joins/filters.
       private def apply_where_with_subqueries(
         plan : LogicalPlan,
         scope : RelationScope,
@@ -1240,11 +1389,15 @@ module QueryFlow
         filter_by(plan, scalar_preds)
       end
 
+      # Combines `predicates` with `AND` and wraps `plan` in a `Plan::Filter`
+      # when non-empty, returning `plan` unchanged otherwise.
       private def filter_by(plan : LogicalPlan, predicates : Array(LogicalExpr)) : LogicalPlan
         combined = LogicalExpr.combine_conjuncts(predicates)
         combined ? Plan::Filter.new(plan, combined) : plan
       end
 
+      # Returns `true` if `expr` contains an `IN (subquery)`, `EXISTS`, or scalar
+      # subquery anywhere in its AST.
       private def contains_subquery?(expr : SqlExpr) : Bool
         case expr
         when SqlInSubquery, SqlExists then true
@@ -1305,6 +1458,8 @@ module QueryFlow
         CorrelatedInput.new(inner_plan, inner_scope, pairs, residual)
       end
 
+      # Extracts an `{outer_col, inner_col}` equality pair from a binary `=`
+      # predicate if one side resolves in the outer query and the other in the inner.
       private def correlated_equality(
         expr : SqlExpr,
         inner_schema : Arrow::Schema,
@@ -1385,6 +1540,9 @@ module QueryFlow
         Plan::Projection.new(joined, outer.schema.fields.map { |f| ColumnExpr.new(f.name).as(LogicalExpr) })
       end
 
+      # Plans an `IN (subquery)` or `NOT IN (subquery)` predicate, attempting
+      # correlated decorrelation first and otherwise lowering to a semi/anti join
+      # (with SQL 3-valued logic handling for `NULL`s in `NOT IN`).
       private def apply_in_subquery(
         outer : LogicalPlan,
         scope : RelationScope,
@@ -1460,6 +1618,9 @@ module QueryFlow
         result
       end
 
+      # Attempts to decorrelate a correlated `IN` / `NOT IN` subquery into a
+      # `LeftSemi` or `LeftAnti` join, returning `nil` if the subquery is
+      # uncorrelated or not eligible.
       private def try_decorrelate_in_subquery(
         outer : LogicalPlan,
         outer_scope : RelationScope,
@@ -1510,6 +1671,9 @@ module QueryFlow
         result
       end
 
+      # Plans an `EXISTS` or `NOT EXISTS` subquery, lowering correlated subqueries
+      # to a `LeftSemi`/`LeftAnti` join and uncorrelated ones to a `LIMIT 1` count
+      # check cross-joined with `outer`.
       private def apply_exists_subquery(
         outer : LogicalPlan,
         outer_scope : RelationScope,
@@ -1542,6 +1706,7 @@ module QueryFlow
         Plan::Projection.new(filtered, trim)
       end
 
+      # Returns `true` if `expr` contains a nested `SqlSubquery` expression.
       private def contains_scalar_subquery?(expr : SqlExpr) : Bool
         case expr
         when SqlSubquery       then true
@@ -1564,6 +1729,10 @@ module QueryFlow
         end
       end
 
+      # Rewrites all scalar subqueries in `expr` into `LEFT JOIN`ed columns on
+      # `plan` (decorrelating correlated subqueries and enforcing single-row
+      # cardinality on uncorrelated ones), returning the rewritten expression and
+      # augmented plan.
       private def rewrite_scalar_subqueries(
         expr : SqlExpr,
         plan : LogicalPlan,
@@ -1661,6 +1830,9 @@ module QueryFlow
         end
       end
 
+      # Attempts to decorrelate a correlated scalar subquery (with or without
+      # aggregates) into a grouped `LEFT JOIN` on the correlated equality keys,
+      # returning `{replacement_ident, augmented_plan}` or `nil` if not eligible.
       private def try_decorrelate_scalar_subquery(
         subq : Query,
         outer : LogicalPlan,
@@ -1732,6 +1904,9 @@ module QueryFlow
         {SqlIdent.new([val_col]).as(SqlExpr), new_plan.as(LogicalPlan)}
       end
 
+      # Plans a `FROM` table factor (named table/CTE, derived subquery, inline
+      # `VALUES`, table-valued function, or streaming `TUMBLE`/`HOP` window TVF),
+      # returning `{plan, scope, optional_window_spec}`.
       private def plan_table_factor(factor : TableFactor) : {LogicalPlan, RelationScope, WindowSpec?}
         scope = RelationScope.new
         case factor
@@ -1787,6 +1962,8 @@ module QueryFlow
         end
       end
 
+      # Evaluates a constant SQL expression (literal, negated literal, or interval)
+      # into a `ScalarValue` for table-valued function arguments.
       private def eval_const_scalar(expr : SqlExpr) : ScalarValue
         case expr
         when SqlLiteral
@@ -1811,6 +1988,9 @@ module QueryFlow
         end
       end
 
+      # Plans a `JOIN` clause (including `NATURAL`, `USING`, equi-joins, streaming
+      # event-time interval bounds, and non-equi/residual `ON` predicates),
+      # returning the joined plan and merged `RelationScope`.
       private def plan_join(
         left : LogicalPlan,
         left_scope : RelationScope,
@@ -1969,6 +2149,9 @@ module QueryFlow
         {result, merged_scope}
       end
 
+      # Inserts temporary cast projections on `left` and/or `right` whenever
+      # corresponding `equi_keys` have differing Arrow data types, returning the
+      # coerced plans, updated key pairs, and set of temporary column names.
       private def coerce_join_keys(
         left : LogicalPlan,
         right : LogicalPlan,
@@ -2023,6 +2206,7 @@ module QueryFlow
         {work_left, work_right, new_keys, temp_cols}
       end
 
+      # Projects out temporary helper columns in `temp_cols` from `plan`.
       private def trim_temp_columns(plan : LogicalPlan, temp_cols : Set(String)) : LogicalPlan
         keep = [] of LogicalExpr
         plan.schema.fields.each do |f|
@@ -2031,6 +2215,8 @@ module QueryFlow
         Plan::Projection.new(plan, keep)
       end
 
+      # Flattens a conjunction tree (`a AND b AND c`) into an array of leaf SQL
+      # predicate expressions.
       private def split_sql_and(expr : SqlExpr) : Array(SqlExpr)
         if expr.is_a?(SqlBinary) && expr.op.and?
           split_sql_and(expr.left) + split_sql_and(expr.right)
@@ -2039,6 +2225,9 @@ module QueryFlow
         end
       end
 
+      # Extracts a `{left_col, right_col}` equi-join key pair from a binary `=`
+      # expression when one identifier resolves on the left side and the other on
+      # the right side.
       private def try_extract_equi_pair(
         expr : SqlExpr,
         left_schema : Arrow::Schema,
@@ -2087,6 +2276,8 @@ module QueryFlow
         {lcol, rcol, expr.op.gte?, offset}
       end
 
+      # Extracts `{col_name, offset_ns}` from `col`, `col + INTERVAL`, or
+      # `col - INTERVAL`, returning `{nil, 0}` if `expr` does not match.
       private def extract_col_plus_interval(
         expr : SqlExpr,
         schema : Arrow::Schema,
@@ -2108,6 +2299,8 @@ module QueryFlow
         end
       end
 
+      # Resolves a 1- or 2-part `SqlIdent` against a single join side's `schema`
+      # and `scope`, returning `nil` if the identifier does not belong to that side.
       private def resolve_ident_in_side(
         ident : SqlIdent,
         schema : Arrow::Schema,
@@ -2131,6 +2324,8 @@ module QueryFlow
         end
       end
 
+      # Resolves a 1-based integer literal (e.g. `ORDER BY 2`) to the
+      # corresponding `ColumnExpr` in `schema`, raising `SchemaError` if out of range.
       private def resolve_ordinal_column(expr : SqlExpr, schema : Arrow::Schema) : LogicalExpr?
         return nil unless expr.is_a?(SqlLiteral)
         v = expr.value
@@ -2145,6 +2340,9 @@ module QueryFlow
         ColumnExpr.new(schema.fields[ord - 1].name)
       end
 
+      # Plans an aggregating `SELECT` (including `GROUP BY` ordinals/aliases,
+      # `GROUPING SETS`/`ROLLUP`/`CUBE`, streaming windows, `HAVING`, post-aggregate
+      # window functions, and final projection).
       private def plan_aggregate_select(
         input : LogicalPlan,
         scope : RelationScope,
@@ -2305,6 +2503,8 @@ module QueryFlow
         Plan::Projection.new(filtered, agg_plan.schema.fields.map { |f| ColumnExpr.new(f.name).as(LogicalExpr) })
       end
 
+      # Expands `GROUP BY` items containing `GROUPING SETS`, `ROLLUP`, or `CUBE`
+      # into the Cartesian product of concrete grouping-expression sets.
       private def expand_grouping_sets(group_by : Array(SqlExpr)) : Array(Array(SqlExpr))
         # Cartesian product across each element in GROUP BY
         sets : Array(Array(SqlExpr)) = [[] of SqlExpr]
@@ -2357,6 +2557,9 @@ module QueryFlow
         sets
       end
 
+      # Lowers a `GROUPING SETS` / `ROLLUP` / `CUBE` query into a `UNION ALL` of
+      # individual `Plan::Aggregate` branches with `NULL` placeholders for inactive
+      # grouping columns and evaluated `GROUPING(...)` bitmasks.
       private def plan_grouping_sets_select(
         input : LogicalPlan,
         scope : RelationScope,
@@ -2448,6 +2651,8 @@ module QueryFlow
         acc
       end
 
+      # Derives a stable output column name for an unaliased projection item
+      # across `GROUPING SETS` branches.
       private def default_grouping_item_name(expr : SqlExpr, schema : Arrow::Schema, scope : RelationScope, idx : Int32) : String
         case expr
         when SqlIdent
@@ -2461,6 +2666,8 @@ module QueryFlow
         end
       end
 
+      # Walks `expr` to collect all distinct aggregate function calls into
+      # `agg_exprs`, recording their synthetic output column names in `agg_by_key`.
       private def extract_aggregates(
         expr : SqlExpr,
         schema : Arrow::Schema,
@@ -2524,6 +2731,8 @@ module QueryFlow
         end
       end
 
+      # Walks `expr` to collect window functions evaluated over aggregated groups
+      # into `win_exprs`, recording their synthetic output column names in `win_by_key`.
       private def extract_windows_post_agg(
         expr : SqlExpr,
         in_schema : Arrow::Schema,
@@ -2573,6 +2782,8 @@ module QueryFlow
         end
       end
 
+      # Builds a `WindowExpr` whose arguments, `PARTITION BY`, and `ORDER BY`
+      # expressions are resolved in the post-aggregation schema.
       private def build_window_expr_post_agg(
         fn : SqlFunction,
         over : SqlWindowSpec,
@@ -2592,6 +2803,8 @@ module QueryFlow
         WindowExpr.new(wfunc, args, parts, orders, frame: over.frame, udwf: udwf)
       end
 
+      # Resolves a SQL window function name to its built-in `WindowFunc` enum
+      # variant or a session-registered `WindowUDF`.
       private def resolve_window_func(fn : SqlFunction) : {WindowFunc, WindowUDF?}
         udwf : WindowUDF? = nil
         wfunc = case fn.name.upcase
@@ -2622,6 +2835,9 @@ module QueryFlow
         {wfunc, udwf}
       end
 
+      # Plans an expression in the post-aggregation scope (`SELECT` / `HAVING`),
+      # substituting group keys, extracted aggregates, `GROUPING(...)` bitmasks,
+      # post-aggregate window columns, and `NULL`s for inactive grouping sets.
       private def plan_post_agg_expr(
         expr : SqlExpr,
         in_schema : Arrow::Schema,
@@ -2762,6 +2978,8 @@ module QueryFlow
         end
       end
 
+      # Expands `SELECT` items (wildcards, qualified wildcards, and expressions
+      # with optional aliases) into a list of `LogicalExpr` projections.
       private def build_projection_list(
         items : Array(SelectItem),
         schema : Arrow::Schema,
@@ -2784,6 +3002,8 @@ module QueryFlow
         out
       end
 
+      # Maps a `SqlParser::SqlExtendedOp` (modulo, string concat, bitwise, shift,
+      # `IS [NOT] DISTINCT FROM`) to an `ExtendedBinaryOp`.
       private def map_extended_op(op : SqlExtendedOp) : ExtendedBinaryOp
         case op
         when .mod?                  then ExtendedBinaryOp::Mod
@@ -2800,6 +3020,8 @@ module QueryFlow
         end
       end
 
+      # Translates a `SqlParser::SqlExpr` AST node into a `LogicalExpr` resolved
+      # against `schema` and `scope`.
       private def plan_expr(
         expr : SqlExpr,
         schema : Arrow::Schema,
@@ -2886,6 +3108,9 @@ module QueryFlow
         end
       end
 
+      # Resolves a 1- or multi-part `SqlIdent` against `scope`, `schema` (including
+      # `Struct` field traversal via `GetFieldExpr`), and any session-level
+      # compound identifier resolver.
       private def plan_ident(
         ident : SqlIdent,
         schema : Arrow::Schema,
@@ -2958,6 +3183,8 @@ module QueryFlow
         end
       end
 
+      # Returns `true` if `expr` contains any aggregate function call outside of
+      # a window `OVER (...)` specification (or nested inside one).
       private def contains_aggregate?(expr : SqlExpr) : Bool
         case expr
         when SqlFunction
@@ -2987,6 +3214,7 @@ module QueryFlow
         end
       end
 
+      # Returns `true` if `expr` contains any window function call (`OVER (...)`).
       private def contains_window?(expr : SqlExpr) : Bool
         case expr
         when SqlFunction
@@ -3011,6 +3239,8 @@ module QueryFlow
         end
       end
 
+      # Plans a non-aggregate `SELECT` containing window functions by extracting
+      # window expressions into a `Plan::Window` node followed by final projection.
       private def plan_window_select(
         input : LogicalPlan,
         scope : RelationScope,
@@ -3044,6 +3274,8 @@ module QueryFlow
         Plan::Projection.new(win_plan, proj_exprs)
       end
 
+      # Walks `expr` to collect distinct window function calls into `win_exprs`,
+      # recording their synthetic output column names in `win_by_key`.
       private def extract_windows(
         expr : SqlExpr,
         schema : Arrow::Schema,
@@ -3089,6 +3321,8 @@ module QueryFlow
         end
       end
 
+      # Plans an expression against the output of `Plan::Window`, replacing
+      # window function calls with `ColumnExpr` references to their computed columns.
       private def plan_post_window_expr(
         expr : SqlExpr,
         schema : Arrow::Schema,
@@ -3130,6 +3364,8 @@ module QueryFlow
         end
       end
 
+      # Builds a `WindowExpr` from a `SqlFunction` and its `OVER (...)` clause
+      # resolved against `schema` and `scope`.
       private def build_window_expr(
         fn : SqlFunction,
         over : SqlWindowSpec,
@@ -3151,6 +3387,8 @@ module QueryFlow
         WindowExpr.new(wfunc, args, parts, orders, frame: over.frame, udwf: udwf)
       end
 
+      # Plans a scalar SQL function call, lowering `COALESCE` and `NULLIF` to
+      # `CaseExpr` and resolving other names via the session's scalar UDF registry.
       private def plan_scalar_function(name : String, args : Array(LogicalExpr)) : LogicalExpr
         up = name.upcase
         if up == "COALESCE"
@@ -3171,6 +3409,8 @@ module QueryFlow
         ScalarUdfExpr.new(udf, args)
       end
 
+      # Returns `true` if `name` matches a built-in SQL aggregate function or a
+      # session-registered UDAF.
       private def aggregate_name?(name : String) : Bool
         case name.upcase
         when "COUNT", "SUM", "AVG", "MIN", "MAX", "FIRST", "LAST", "ANY_VALUE",
@@ -3188,6 +3428,8 @@ module QueryFlow
         end
       end
 
+      # Extracts and validates the numeric quantile literal (second argument) of
+      # a percentile aggregate function (`PERCENTILE_CONT`, `PERCENTILE_DISC`, etc.).
       private def extract_quantile_literal(fn : SqlFunction) : Float64
         raise ParseError.new("#{fn.name.upcase} expects 2 arguments (expr, quantile)", Span.new(1, 1, 0)) unless fn.args.size == 2
         q_arg = fn.args[1]
@@ -3206,6 +3448,9 @@ module QueryFlow
         end
       end
 
+      # Attempts to build an `AggregateExpr` for `fn` (including `DISTINCT`,
+      # `FILTER (WHERE ...)`, `ORDER BY`, and custom UDAFs), returning `nil` if
+      # `fn` is not an aggregate function.
       private def try_build_aggregate(
         fn : SqlFunction,
         schema : Arrow::Schema,

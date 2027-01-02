@@ -117,14 +117,23 @@ module QueryFlow
         @input.describe(io, indent + 1)
       end
 
+      # Cursor over a single sorted run (either in-memory or backed by a streaming
+      # `SpillReader`), holding one loaded batch and its evaluated sort keys at a time.
       private class RunCursor
+        # Currently loaded sorted `RecordBatch` for this run.
         getter batch : Arrow::RecordBatch
+
+        # Evaluated sort key arrays corresponding to `#batch`.
         getter key_cols : Array(Arrow::ColumnArray)
+
+        # Current row index within `#batch`.
         property pos : Int32 = 0
 
         @reader : SpillReader?
         @eof : Bool
 
+        # Creates a `RunCursor` starting at row `0` of `batch` with `key_cols`
+        # and an optional `reader` for subsequent spilled batches.
         def initialize(
           @batch : Arrow::RecordBatch,
           @key_cols : Array(Arrow::ColumnArray),
@@ -133,14 +142,17 @@ module QueryFlow
           @eof = @reader.nil?
         end
 
+        # Returns `true` if `#pos` has reached or passed the end of `#batch`.
         def batch_exhausted? : Bool
           @pos >= @batch.row_count
         end
 
+        # Returns `true` if the underlying `SpillReader` may still yield more batches.
         def has_more_batches? : Bool
           !@eof
         end
 
+        # Returns `true` when both the current batch and any underlying spill reader are exhausted.
         def exhausted? : Bool
           batch_exhausted? && @eof
         end
@@ -179,6 +191,7 @@ module QueryFlow
           false
         end
 
+        # Releases key columns, the current batch (if not already released), and any open spill reader.
         def release : Nil
           @key_cols.each(&.release)
           @key_cols.clear
@@ -189,10 +202,12 @@ module QueryFlow
 
         @batch_released = false
 
+        # Returns `true` if `#batch` has already been released.
         private def released_batch? : Bool
           @batch_released
         end
 
+        # Unconditionally releases `#key_cols`, `#batch` (once), and closes any `SpillReader`.
         def release_all : Nil
           @key_cols.each(&.release)
           @key_cols.clear
@@ -205,6 +220,8 @@ module QueryFlow
           @eof = true
         end
 
+        # Advances this cursor to the next non-empty batch from its `SpillReader`,
+        # releasing the previous batch once and re-evaluating sort keys via `eval_keys`.
         def advance_stream!(&eval_keys : Arrow::RecordBatch -> Array(Arrow::ColumnArray)) : Bool
           return false unless batch_exhausted?
           reader = @reader
@@ -242,6 +259,8 @@ module QueryFlow
         end
       end
 
+      # Pull-based stream implementing spillable external merge sort with bounded
+      # memory buffering and streaming k-way merge across spilled runs.
       private class ExternalSortStream < RecordBatchStream
         @input : RecordBatchStream
         @exprs : Array(PhysicalSortExpr)
@@ -258,13 +277,17 @@ module QueryFlow
         @closed = false
         @wm_sent = false
 
+        # Creates an `ExternalSortStream` sorting `input` by `exprs` under memory `budget`.
         def initialize(@input, @exprs, @disk, @budget, @out_batch_size, @pool, @cancellation = CancellationToken.new)
         end
 
+        # Returns the output `Arrow::Schema` inherited from the upstream stream.
         def schema : Arrow::Schema
           @input.schema
         end
 
+        # Pulls the next sorted `RecordBatch`, preparing runs on first pull and
+        # merging active runs into chunks of up to `@out_batch_size` rows.
         def next_message : StreamMessage
           return EndOfStream.new if @closed || @finished
           @cancellation.check!
@@ -301,6 +324,7 @@ module QueryFlow
           emit_merged_chunk
         end
 
+        # Releases all active run cursors, deletes temporary spill files, and closes upstream.
         def close : Nil
           return if @closed
           @closed = true
@@ -308,6 +332,8 @@ module QueryFlow
           @input.close
         end
 
+        # Consumes the entire upstream stream, sorting and spilling runs whenever
+        # buffered bytes reach `@budget`, then opens streaming `SpillReader` cursors.
         private def prepare_runs : Nil
           @prepared = true
           buffered = [] of Arrow::RecordBatch
@@ -373,6 +399,7 @@ module QueryFlow
           end
         end
 
+        # Slices `sorted` into `@out_batch_size`-row chunks and writes them to a `SpillFile`.
         private def spill_in_chunks(sorted : Arrow::RecordBatch) : SpillFile
           total = sorted.row_count
           if total <= @out_batch_size
@@ -392,6 +419,8 @@ module QueryFlow
           end
         end
 
+        # Performs one k-way min-heap merge step across active runs, emitting up
+        # to `@out_batch_size` sorted rows and refilling any exhausted cursors.
         private def emit_merged_chunk : Arrow::RecordBatch
           @cancellation.check!
           # Binary min-heap over active run indices for O(N log K) k-way merge.
@@ -441,11 +470,13 @@ module QueryFlow
           Arrow::RecordBatch.new(@input.schema, cols, picks.size, nil)
         end
 
+        # Builds a binary min-heap in-place over active run indices in `heap`.
         private def build_min_heap(heap : Array(Int32)) : Nil
           return if heap.size <= 1
           ((heap.size // 2) - 1).downto(0) { |i| sift_down_runs(heap, i) }
         end
 
+        # Restores the min-heap invariant in `heap` starting from index `start`.
         private def sift_down_runs(heap : Array(Int32), start : Int32) : Nil
           size = heap.size
           pos = start
@@ -465,6 +496,7 @@ module QueryFlow
           heap[pos] = item
         end
 
+        # Materializes all output columns for the selected `{run_idx, row_idx}` `picks`.
         private def materialize_picked_rows(picks : Array({Int32, Int32})) : Array(Arrow::ColumnArray)
           out_len = picks.size
           cols = Array(Arrow::ColumnArray).new(@input.schema.size)
@@ -479,6 +511,8 @@ module QueryFlow
           end
         end
 
+        # Gathers a single column of type `dt` at `col_idx` across active runs
+        # according to `picks`.
         private def gather_column_across_runs(
           dt : Arrow::DataType,
           col_idx : Int32,
@@ -619,6 +653,8 @@ module QueryFlow
           end
         end
 
+        # Gathers a fixed-width primitive column of element type `T` across active
+        # runs according to `picks`.
         private def gather_prim(
           type : T.class,
           dt : Arrow::DataType,
@@ -641,6 +677,7 @@ module QueryFlow
           Arrow::PrimitiveArray(T).new(buf, out_len, vb.finish, dt)
         end
 
+        # Concatenates `chunks` into a dense batch and sorts its rows by `@exprs`.
         private def sort_chunks(chunks : Array(Arrow::RecordBatch)) : Arrow::RecordBatch
           dense = Arrow::Kernels.concat_batches(chunks, @input.schema, @pool)
           begin
@@ -663,11 +700,13 @@ module QueryFlow
           end
         end
 
+        # Evaluates sort keys on `batch` and wraps it in a `RunCursor`.
         private def build_cursor(batch : Arrow::RecordBatch, reader : SpillReader? = nil) : RunCursor
           keys = eval_sort_keys(batch)
           RunCursor.new(batch, keys, reader)
         end
 
+        # Evaluates all sort expressions in `@exprs` against `batch`, materializing constants.
         private def eval_sort_keys(batch : Arrow::RecordBatch) : Array(Arrow::ColumnArray)
           key_cols = Array(Arrow::ColumnArray).new(@exprs.size)
           begin
@@ -690,10 +729,13 @@ module QueryFlow
           end
         end
 
+        # Compares the current rows of `a` and `b` according to `@exprs`.
         private def compare_cursors(a : RunCursor, b : RunCursor) : Int32
           compare_key_cols(a.key_cols, a.pos, b.key_cols, b.pos)
         end
 
+        # Compares row `row_a` in `cols_a` against row `row_b` in `cols_b` using
+        # `@exprs` directions and null ordering.
         private def compare_key_cols(
           cols_a : Array(Arrow::ColumnArray),
           row_a : Int32,
@@ -717,6 +759,7 @@ module QueryFlow
           0
         end
 
+        # Compares two non-null cells at `(ca, ra)` and `(cb, rb)`.
         @[AlwaysInline]
         private def compare_cells(ca : Arrow::ColumnArray, ra : Int32, cb : Arrow::ColumnArray, rb : Int32) : Int32
           case ca
@@ -764,6 +807,7 @@ module QueryFlow
           end
         end
 
+        # Total-order comparison for floating-point values, sorting `NaN` last.
         @[AlwaysInline]
         private def compare_float(a : Float64 | Float32, b : Float64 | Float32) : Int32
           if a.nan? || b.nan?
@@ -773,10 +817,12 @@ module QueryFlow
           a < b ? -1 : (a > b ? 1 : 0)
         end
 
+        # Estimates the in-memory byte size of `batch` for spill budget accounting.
         private def estimate_batch_bytes(batch : Arrow::RecordBatch) : Int64
           ColumnarSpillCodec.estimate_batch_bytes(batch)
         end
 
+        # Releases all run cursors and deletes every temporary spill file from disk.
         private def cleanup_resources : Nil
           @runs.each(&.release_all)
           @runs.clear

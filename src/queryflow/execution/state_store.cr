@@ -35,6 +35,7 @@ module QueryFlow
     @data = {} of {UInt64, String, Int32} => Bytes
     @committed = [] of UInt64
 
+    # Stores a defensive copy of `payload` for `(epoch, operator_id, partition)`.
     def put(epoch : UInt64, operator_id : String, partition : Int32, payload : Bytes) : Nil
       copy = Bytes.new(payload.size)
       payload.copy_to(copy)
@@ -43,12 +44,14 @@ module QueryFlow
       end
     end
 
+    # Returns the snapshot bytes stored for `(epoch, operator_id, partition)`, or `nil` if absent.
     def get(epoch : UInt64, operator_id : String, partition : Int32) : Bytes?
       @mutex.read do
         @data[{epoch, operator_id, partition}]?
       end
     end
 
+    # Records `epoch` as committed in sorted order.
     def commit_epoch(epoch : UInt64) : Nil
       @mutex.write do
         @committed << epoch unless @committed.includes?(epoch)
@@ -56,10 +59,12 @@ module QueryFlow
       end
     end
 
+    # Returns the highest committed epoch, or `nil` if none have been committed.
     def latest_epoch : UInt64?
       @mutex.read { @committed.last? }
     end
 
+    # Removes all stored payloads and commit markers for epochs strictly less than `epoch`.
     def prune_before(epoch : UInt64) : Nil
       @mutex.write do
         @data.reject! { |k, _| k[0] < epoch }
@@ -87,6 +92,7 @@ module QueryFlow
       Dir.mkdir_p(@base_dir)
     end
 
+    # Atomically writes `payload` via a temporary file and rename for `(epoch, operator_id, partition)`.
     def put(epoch : UInt64, operator_id : String, partition : Int32, payload : Bytes) : Nil
       @mutex.write do
         dir = epoch_dir(epoch)
@@ -98,6 +104,7 @@ module QueryFlow
       end
     end
 
+    # Reads and returns the snapshot file bytes for `(epoch, operator_id, partition)`, or `nil` if absent.
     def get(epoch : UInt64, operator_id : String, partition : Int32) : Bytes?
       @mutex.read do
         path = snapshot_path(epoch, operator_id, partition)
@@ -106,6 +113,7 @@ module QueryFlow
       end
     end
 
+    # Atomically writes the `_committed` marker file for `epoch`.
     def commit_epoch(epoch : UInt64) : Nil
       @mutex.write do
         dir = epoch_dir(epoch)
@@ -117,6 +125,7 @@ module QueryFlow
       end
     end
 
+    # Scans `base_dir` and returns the highest epoch directory containing a `_committed` marker.
     def latest_epoch : UInt64?
       @mutex.read do
         best : UInt64? = nil
@@ -132,6 +141,7 @@ module QueryFlow
       end
     end
 
+    # Recursively deletes epoch directories strictly older than `epoch`.
     def prune_before(epoch : UInt64) : Nil
       @mutex.write do
         return unless Dir.exists?(@base_dir)
@@ -144,10 +154,12 @@ module QueryFlow
       end
     end
 
+    # Returns the directory path storing snapshots for `epoch`.
     private def epoch_dir(epoch : UInt64) : String
       File.join(@base_dir, "epoch_#{epoch}")
     end
 
+    # Returns the sanitized snapshot file path for `(epoch, operator_id, partition)`.
     private def snapshot_path(epoch : UInt64, operator_id : String, partition : Int32) : String
       safe_op = operator_id.gsub(/[^A-Za-z0-9_\-]/, "_")
       File.join(epoch_dir(epoch), "#{safe_op}_p#{partition}.chk")
@@ -214,6 +226,7 @@ module QueryFlow
       @blocked.fill(false)
     end
 
+    # Records arrival of `barrier` on `channel_idx` and triggers alignment completion if all channels are ready.
     private def handle_barrier(channel_idx : Int32, barrier : CheckpointBarrier, &) : Nil
       if ep = @active_epoch
         if barrier.epoch == ep
@@ -234,6 +247,7 @@ module QueryFlow
       end
     end
 
+    # Emits the aligned `CheckpointBarrier` and replays buffered messages once every input channel has aligned.
     private def maybe_complete_alignment(&) : Nil
       return unless @blocked.all?
       ep = @active_epoch.not_nil!

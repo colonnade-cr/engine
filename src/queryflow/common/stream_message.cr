@@ -10,7 +10,9 @@ module QueryFlow
 
   # Whether a table, plan, or stream is finite (`Bounded`) or continuous (`Unbounded`).
   enum Boundedness : UInt8
+    # Finite input or plan that terminates with `EndOfStream`.
     Bounded
+    # Continuous streaming input or plan that may produce data indefinitely.
     Unbounded
   end
 

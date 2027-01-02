@@ -47,6 +47,11 @@ module QueryFlow
     end
 
     # Returns `true` if `source_type` can be safely widened to `target_type`.
+    #
+    # ```
+    # QueryFlow::SchemaEvolution.can_widen?(Arrow::DataType.int32, Arrow::DataType.int64) # => true
+    # QueryFlow::SchemaEvolution.can_widen?(Arrow::DataType.int64, Arrow::DataType.int32) # => false
+    # ```
     def self.can_widen?(source_type : Arrow::DataType, target_type : Arrow::DataType) : Bool
       return true if source_type == target_type
       return true if source_type.kind.null?
@@ -151,6 +156,8 @@ module QueryFlow
       ScalarValue.null(data_type).to_array(length, pool)
     end
 
+    # Validates and widens `src_col` to match `field.data_type`, materializing
+    # constant arrays when necessary and raising `TypeError` on incompatible types.
     private def self.widen_column(
       src_col : Arrow::ColumnArray,
       field : Arrow::Field,
@@ -179,6 +186,8 @@ module QueryFlow
       widen_materialized(src_col, target_type, pool)
     end
 
+    # Widens a non-constant `src_col` to `target_type`, dispatching dictionary
+    # decoding, date-to-timestamp promotion, timestamp unit scaling, and numeric casts.
     private def self.widen_materialized(
       src_col : Arrow::ColumnArray,
       target_type : Arrow::DataType,
@@ -213,6 +222,7 @@ module QueryFlow
       end
     end
 
+    # Performs a strict numeric widening cast on primitive array `src` to `target_type`.
     private def self.widen_primitive(
       src : Arrow::PrimitiveArray(S),
       target_type : Arrow::DataType,
@@ -232,6 +242,8 @@ module QueryFlow
       end
     end
 
+    # Promotes a `Date32` array (days since epoch) to an `Int64` timestamp array
+    # scaled to `target_type.time_unit`.
     private def self.widen_date32_to_timestamp(
       src : Arrow::Int32Array,
       target_type : Arrow::DataType,
@@ -260,6 +272,8 @@ module QueryFlow
       end
     end
 
+    # Scales an `Int64` timestamp array from a coarser `Arrow::TimeUnit` to the
+    # finer unit specified by `target_type`.
     private def self.widen_timestamp_unit(
       src : Arrow::Int64Array,
       target_type : Arrow::DataType,
@@ -285,6 +299,7 @@ module QueryFlow
       end
     end
 
+    # Maps an `Arrow::TimeUnit` to its ordinal precision rank (`0` for second through `3` for nanosecond).
     private def self.time_unit_rank(unit : Arrow::TimeUnit?) : Int32
       case (unit || Arrow::TimeUnit::Nanosecond)
       when .second?      then 0
@@ -333,6 +348,7 @@ module QueryFlow
         @input.output_partitioning
       end
 
+      # Returns `#input`'s table statistics unchanged.
       def statistics : TableStatistics?
         @input.statistics
       end
@@ -365,15 +381,21 @@ module QueryFlow
         @input.describe(io, indent + 1)
       end
 
+      # Streaming wrapper that aligns each incoming `RecordBatch` to `#schema`
+      # while forwarding non-batch control messages untouched.
       private class SchemaEvolutionStream < RecordBatchStream
+        # Target `Arrow::Schema` produced by this stream.
         getter schema : Arrow::Schema
 
         @input : RecordBatchStream
         @pool : Arrow::MemoryPool
 
+        # Creates a stream aligning batches from `input` to `schema` using `pool`.
         def initialize(@input : RecordBatchStream, @schema : Arrow::Schema, @pool : Arrow::MemoryPool)
         end
 
+        # Pulls the next message from `#input`, aligning `RecordBatch` messages
+        # to `#schema` and releasing each original batch.
         def next_message : StreamMessage
           msg = @input.next_message
           return msg unless msg.is_a?(Arrow::RecordBatch)
@@ -385,6 +407,7 @@ module QueryFlow
           end
         end
 
+        # Closes the underlying input stream.
         def close : Nil
           @input.close
         end

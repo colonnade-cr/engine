@@ -3,7 +3,9 @@ require "../physical_expr/physical_expr"
 require "../physical_plan/runtime_filter"
 
 module QueryFlow
+  # Reopens `IOFormat` for Parquet filtered row-group reading internals.
   module IOFormat
+    # Reopens `Parquet` to define `FilteredRowGroupReader`.
     module Parquet
       # Reads row groups while decoding as little as possible: filters run one
       # after another on the columns they need, each on the rows left by those
@@ -19,8 +21,11 @@ module QueryFlow
           # Above this share of passing rows, a filter that is not required is dropped.
           USELESS = 0.9
 
+          # File column indices read by this filter step.
           getter columns : Array(Int32)
+          # Compiled physical predicate evaluated by this step, or `nil` for runtime filters.
           getter predicate : PhysicalExpr?
+          # Join runtime filter evaluated by this step, or `nil` for row predicates.
           getter runtime_filter : Physical::RuntimeFilter?
           # Schema of the batches that `predicate` is evaluated on.
           getter schema : Arrow::Schema
@@ -30,19 +35,23 @@ module QueryFlow
           @seen = ASSUMED_ROWS
           @passed : Float64
 
+          # Creates a filter step over `columns` seeded with an initial `selectivity` estimate.
           def initialize(@columns, @schema, @predicate, @runtime_filter, selectivity : Float64, @fallible = false)
             @passed = ASSUMED_ROWS * selectivity
           end
 
+          # Records observed row counts to update this step's empirical selectivity.
           def record(seen : Int32, passed : Int32) : Nil
             @seen += seen
             @passed += passed
           end
 
+          # Returns the estimated fraction of rows passing this filter step.
           def selectivity : Float64
             @passed / @seen
           end
 
+          # Returns `true` if this optional runtime filter passes too many rows to be worth evaluating.
           def useless? : Bool
             !@runtime_filter.nil? && @seen > ASSUMED_ROWS && selectivity > USELESS
           end
@@ -69,6 +78,7 @@ module QueryFlow
           add_predicates(row_filter) if row_filter
         end
 
+        # Releases the reusable Parquet reader scratch buffers.
         def close : Nil
           @scratch.close
         end
@@ -134,6 +144,7 @@ module QueryFlow
           end
         end
 
+        # Decodes column chunk `ci` of `rg`, restricting decoding to `rows` when a selection vector is active.
         private def read_column(io : IO, rg : Arrow::Parquet::RowGroupMeta, ci : Int32, rows : Arrow::SelectionVector?) : Arrow::ColumnArray
           Arrow::Parquet::Reader.read_column_chunk(io, rg.columns[ci], @full_schema[ci], @pool, @scratch, selection: rows.try(&.to_slice))
         end
@@ -222,6 +233,7 @@ module QueryFlow
           fallible.try { |expr| add_predicate(column_indices(expr), expr, true) }
         end
 
+        # Constructs a `Step` with the projected sub-schema for `columns`.
         private def step(
           columns : Array(Int32),
           predicate : PhysicalExpr?,
@@ -232,6 +244,7 @@ module QueryFlow
           Step.new(columns, @full_schema.project(columns), predicate, runtime_filter, selectivity, fallible)
         end
 
+        # Remaps `expr`'s column indices to a compact local schema and appends it as a filter `Step`.
         private def add_predicate(columns : Array(Int32), expr : PhysicalExpr, fallible : Bool) : Nil
           mapping = {} of Int32 => Int32
           columns.each_with_index { |column, i| mapping[column] = i }
@@ -239,17 +252,20 @@ module QueryFlow
           @steps << step(columns.map { |column| @col_indices[column] }, remapped, nil, 0.3, fallible)
         end
 
+        # Returns the sorted unique output column indices referenced by `expr`.
         private def column_indices(expr : PhysicalExpr) : Array(Int32)
           columns = Set(Int32).new
           QueryFlow.collect_column_indices(expr, columns)
           columns.to_a.sort!
         end
 
+        # Combines `left` and `right` with `BinaryOp::And`, or returns `right` when `left` is `nil`.
         private def both(left : PhysicalExpr?, right : PhysicalExpr) : PhysicalExpr
           return right unless left
           PhysicalBinary.new(left, BinaryOp::And, right, Arrow::DataType.boolean, left.nullable? || right.nullable?)
         end
 
+        # Yields each top-level `AND`-separated conjunct of `expr`.
         private def each_conjunct(expr : PhysicalExpr, &block : PhysicalExpr ->) : Nil
           if expr.is_a?(PhysicalBinary) && expr.op.and?
             each_conjunct(expr.left, &block)
