@@ -11,6 +11,7 @@ require "object-store"
 require "sql-parser"
 require "./queryflow/io/object_store_compat"
 
+require "./queryflow/common/linker"
 require "./queryflow/common/workers"
 require "./queryflow/common/stream_message"
 require "./queryflow/common/tree_node"
