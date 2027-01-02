@@ -1432,10 +1432,11 @@ module QueryFlow
       private def eliminate_in_projection(proj : Plan::Projection) : LogicalPlan
         counts = Hash(String, Int32).new(0)
         expr_by_key = {} of String => LogicalExpr
+        key_cache = {} of UInt64 => String
 
         proj.exprs.each do |e|
           unwrapped = e.is_a?(AliasExpr) ? e.expr : e
-          count_subexprs(unwrapped, counts, expr_by_key)
+          count_subexprs(unwrapped, counts, expr_by_key, key_cache)
         end
 
         # Pick repeated non-trivial candidates (preferring largest / deepest first)
@@ -1459,14 +1460,14 @@ module QueryFlow
           # Count current occurrences in working_exprs
           occ = 0
           working_exprs.each do |we|
-            occ += count_occurrences(we.is_a?(AliasExpr) ? we.expr : we, key)
+            occ += count_occurrences(we.is_a?(AliasExpr) ? we.expr : we, key, key_cache)
           end
           next if occ < 2
           col_name = "__cse_#{cse_defs.size}"
           cse_map[key] = col_name
           cse_defs << {col_name, candidate}
           working_exprs = working_exprs.map do |we|
-            replace_key_preserving_alias(we, key, col_name)
+            replace_key_preserving_alias(we, key, col_name, key_cache)
           end
         end
 
@@ -1530,30 +1531,30 @@ module QueryFlow
         has_volatile
       end
 
-      private def count_occurrences(expr : LogicalExpr, key : String) : Int32
-        if eligible_cse?(expr) && expr.to_s == key
+      private def count_occurrences(expr : LogicalExpr, key : String, key_cache : Hash(UInt64, String)) : Int32
+        if eligible_cse?(expr) && expr_key(expr, key_cache) == key
           return 1
         end
         total = 0
-        expr.children.each { |c| total += count_occurrences(c, key) }
+        expr.children.each { |c| total += count_occurrences(c, key, key_cache) }
         total
       end
 
-      private def replace_key_preserving_alias(expr : LogicalExpr, key : String, col_name : String) : LogicalExpr
+      private def replace_key_preserving_alias(expr : LogicalExpr, key : String, col_name : String, key_cache : Hash(UInt64, String)) : LogicalExpr
         if expr.is_a?(AliasExpr)
-          replaced = replace_key(expr.expr, key, col_name)
+          replaced = replace_key(expr.expr, key, col_name, key_cache)
           replaced.alias(expr.name)
         else
           orig_name = expr.output_name
-          replaced = replace_key(expr, key, col_name)
+          replaced = replace_key(expr, key, col_name, key_cache)
           replaced.output_name == orig_name ? replaced : replaced.alias(orig_name)
         end
       end
 
-      private def replace_key(expr : LogicalExpr, key : String, col_name : String) : LogicalExpr
-        return ColumnExpr.new(col_name) if eligible_cse?(expr) && expr.to_s == key
+      private def replace_key(expr : LogicalExpr, key : String, col_name : String, key_cache : Hash(UInt64, String)) : LogicalExpr
+        return ColumnExpr.new(col_name) if eligible_cse?(expr) && expr_key(expr, key_cache) == key
         expr.transform_up do |n|
-          (eligible_cse?(n) && n.to_s == key) ? ColumnExpr.new(col_name) : n
+          (eligible_cse?(n) && expr_key(n, key_cache) == key) ? ColumnExpr.new(col_name) : n
         end
       end
     end
